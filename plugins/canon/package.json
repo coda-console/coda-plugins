@@ -7,7 +7,7 @@
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "categories": [
     "工作流程"
@@ -141,6 +141,6 @@
         "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/target-branch.mjs\""
       }
     ],
-    "instructions": "合入默认分支前，每需求 workflow_run 带 confirm: true、message 写需求开工，或用户从「＋」发起。多仓从入口开 deliver（title、expected），成员开 develop（delivery、handoffRef、handoffHead、base），不 confirm；单仓开 develop（title）。查目标分支 canon-target-branch"
+    "instructions": "用户只提需求：合入默认分支前每需求 workflow_run 带 confirm: true、message 写需求。多仓从入口开 deliver（title、expected），成员 develop（delivery、handoffRef、handoffHead、base），不 confirm；单仓 develop（title）。有提交带 report。查 canon-target-branch"
   }
 }

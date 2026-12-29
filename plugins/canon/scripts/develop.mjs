@@ -1,5 +1,5 @@
 // 单仓开发（develop.bpmn）的各步：准备分支、推送、开 PR、记下核验并决定去向、批准与合并、给交付交出 memberReady。
-// 主 Agent 提交的分支与 PR 的分支都是 canon/<运行 ID>。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
+// 本地分支每条运行独占：canon/<运行 ID>，主 Agent 提交到它。远端分支（也是 PR 的分支）单仓与它同名；交付的成员是 canon/<交付>，同一交付在同一仓重开时推到同一条、沿用同一个 PR。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
 // 核验结论只认它核验过的那个提交。因核验而返工至多一次：处理卡（triage）只开一次，之后没解的条目直接交机主。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,9 +12,13 @@ import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
 import { attached, byOwner, fail, followers, gh, ghOrigin, git, isSha, json, mergedDrift, mergeMethod, now, output, outputs, ownEnv, parsePrUrl, prDrift, queued, recordLive, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
 import { deviationsText, evidenceText, isClean, openText, recordText, selfReported } from './verify-lib.mjs';
 
-const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, delivery = env.DELIVERY ?? '', branch = `canon/${runId}`;
+const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, delivery = env.DELIVERY ?? '';
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
+// 分支名定在「准备分支」落盘的那一刻：别的步骤没有 DELIVERY，一律用落盘的。
+// 旧版的运行没有 remote：它的本地与远端分支同名。
+const branch = state?.branch ?? `canon/${runId}`, remote = state ? state.remote ?? state.branch : delivery ? `canon/${delivery}` : branch;
+const remoteHead = () => git('ls-remote', 'origin', `refs/heads/${remote}`).split('\t')[0];
 const save = (changes = {}) => saveAtomic(statePath, Object.assign(state, changes));
 // 要主 Agent 改的地方，下一张「修改后答复」读它。
 const ask = (text, changes = {}) => save({ ...changes, feedback: text });
@@ -39,24 +43,43 @@ function bodyText({ card = false } = {}) {
 }
 
 switch (action) {
-  // 改动交在哪条分支上。交付交来的是一个精确的提交：按引用取、核对提交号，就从它开；否则从目标分支的最新提交开。只开分支，主 Agent 自己开工作树。
+  // 开本运行自己的本地分支。交接来的（交付的成员，或单仓已有提交再开工）是一个精确的提交：按引用取、核对提交号，就从它开；同一交付没带交接再发起的，接着远端分支上还没合并的上一版做；其余从目标分支的最新提交开。只开分支，主 Agent 自己开工作树。
+  // 发起时就带了合规的汇报、分支上也已有新提交：汇报落盘，直接去推送，不出「交上改动」。
   case 'lane': {
     const ref = env.HANDOFF_REF ?? '', head = env.HANDOFF_HEAD ?? '';
     if (delivery) {
       const found = self('run', { run: delivery });
       if (!found.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) fail(`交付 ${delivery} 不是本机进行中的 canon/deliver 运行`);
     }
-    if (!ref !== !head || ref && !delivery) fail('handoffRef 与 handoffHead 须同时给出，并给所属的 delivery');
-    if (ref && (!isSha(head) || ref !== `refs/heads/delivery/${delivery}/${head}`)) fail(`交接引用须是 refs/heads/delivery/${delivery}/<40 位小写提交>，且与 handoffHead 一致：${ref}`);
+    if (!ref !== !head) fail('handoffRef 与 handoffHead 须同时给出');
+    const place = delivery ? `refs/heads/delivery/${delivery}` : 'refs/heads/canon/handoff';
+    if (ref && (!isSha(head) || ref !== `${place}/${head}`)) fail(`交接引用须是 ${place}/<40 位小写提交>，且与 handoffHead 一致：${ref}`);
     const base = env.BASE || targetBranch();
-    git('fetch', '--quiet', 'origin', ref || base);
-    if (ref && git('rev-parse', 'FETCH_HEAD') !== head) fail(`${ref} 的提交不是 handoffHead ${head}`);
-    if (tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`) === null) git('branch', '--no-track', branch, 'FETCH_HEAD');
-    if (!state) saveAtomic(statePath, { branch, base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: '', notes: [], pushSeq: 1, pushedSeq: 0, noProtectedChanges: false, reworks: 0, triaged: false, attempt: 0, awaits: 'report', feedback: '' });
-    outputs({ branch, base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')), handed: Boolean(ref), policy: Boolean(currentPolicy()?.until) && !delivery });
+    // 分支只开一次，恢复重跑不动已有的提交。
+    if (tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`) === null) {
+      let from = ref || base;
+      const last = !ref && delivery ? remoteHead() : '';
+      if (last) {
+        // 上一版已经合并的不能接着做：squash 之后它相对目标分支永远有「新提交」。
+        const merged = JSON.parse(ghOrigin('pr', 'list', '--head', remote, '--base', base, '--state', 'merged', '--json', 'headRefOid,isCrossRepository')).some(pr => !pr.isCrossRepository && pr.headRefOid === last);
+        if (!merged) from = `refs/heads/${remote}`;
+      }
+      git('fetch', '--quiet', 'origin', from);
+      if (ref && git('rev-parse', 'FETCH_HEAD') !== head) fail(`${ref} 的提交不是 handoffHead ${head}`);
+      git('branch', '--no-track', branch, 'FETCH_HEAD');
+    }
+    if (!state) {
+      git('fetch', '--quiet', 'origin', base);
+      const start = git('rev-parse', `refs/heads/${branch}`), given = String(env.REPORT ?? '').trim(), ahead = git('rev-list', '--count', `FETCH_HEAD..${start}`) !== '0', direct = ahead && Boolean(selfReported(given));
+      const feedback = !given || direct ? '' : `发起时带的 report 没有用上：${ahead ? '里面没有「### 自报未做与未验」这一节，或它是空的' : `分支 ${branch} 上还没有比 ${base} 新的提交`}。请在这里交上改动。`;
+      // handoffHead 是发起时带来的汇报说的那个提交，第一次推送要对得上；汇报走「交上改动」卡的，以那时的分支为准。
+      saveAtomic(statePath, { branch, remote, handoffHead: direct ? ref ? head : start : '', origin: ref ? '交接来的提交' : !ahead ? `${base} 的最新提交` : delivery ? `远端 ${remote} 的上一版` : '已有的提交', base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: direct ? given : '', notes: [], pushSeq: 1, pushedSeq: 0, noProtectedChanges: direct && !delivery && env.NO_PROTECTED === 'true', reworks: 0, triaged: false, attempt: 0, awaits: direct ? '' : 'report', feedback });
+    }
+    const { awaits, feedback, origin } = state ?? JSON.parse(readFileSync(statePath, 'utf8'));
+    outputs({ route: awaits === 'report' ? 'report' : 'push', feedback, branch, origin: origin ?? '准备分支时的提交', base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')), policy: Boolean(currentPolicy()?.until) && !delivery });
     break;
   }
-  // 每次交回改动都从这里走。汇报不全、分支上没有新提交就交回去；推上去的是新提交时，核验后选的「已修改」才算一次返工。
+  // 每次交回改动都从这里走。发起时已带汇报的（awaits 为空）不读「交上改动」的答复。汇报不全、分支上没有新提交就交回去；推上去的是新提交时，核验后选的「已修改」才算一次返工。
   case 'push': {
     // 这一轮已经推上去并落盘、出口还没记下就中断后重跑：照原出口去检查。没推过的一轮（交回改动的步骤会开新的一轮）往下照常核对。
     if (state.pushedSeq === state.pushSeq && state.head) { outputs({ route: 'checks', feedback: '', head: state.head }); break; }
@@ -69,12 +92,13 @@ switch (action) {
     git('fetch', '--quiet', 'origin', state.base);
     const head = tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
     if (!head) back(`读不到分支 ${branch}：请把改动提交到这个分支再答复。`);
+    if (state.handoffHead && head !== state.handoffHead) back(`发起时带的汇报说的是 ${state.handoffHead}，分支 ${branch} 现在却是 ${head}，没有推送。核对多出来的改动是不是你的：是就在备注写明它们再答复，不是就先把分支改回去。`, 'fix');
     if (git('rev-list', '--count', `FETCH_HEAD..${head}`) === '0') back(`分支 ${branch} 上没有比 ${state.base} 新的提交：请提交后再答复。`);
     if (head === state.head) back(`分支 ${branch} 上没有新的提交（还是 ${head}）：请修改并提交后再答复。`, 'fix');
-    // 流程自己的分支：主 Agent 可能变基过，所以强推。
-    git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${branch}`);
+    // 流程自己的远端分支：主 Agent 可能变基过，所以强推。推的是上面读到的那个提交。
+    git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${remote}`);
     const { pendingRework, reworks } = state, reworked = pendingRework && pendingRework !== head;
-    save({ head, pushedSeq: state.pushSeq, awaits: '', feedback: '', reworks: reworks + (reworked ? 1 : 0), pendingRework: reworked ? null : pendingRework,
+    save({ head, pushedSeq: state.pushSeq, awaits: '', feedback: '', handoffHead: '', reworks: reworks + (reworked ? 1 : 0), pendingRework: reworked ? null : pendingRework,
       title: state.title || git('log', '--reverse', '--format=%s', `FETCH_HEAD..${head}`).split('\n')[0] });
     outputs({ route: 'checks', feedback: '', head });
     break;
@@ -88,13 +112,20 @@ switch (action) {
   // 「修改后答复」：说明留给核验者对照。
   case 'fixed': {
     const answer = json('ANSWER', {});
-    save({ ...nextPush(), notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
+    save({ ...nextPush(), handoffHead: '', notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
     break;
   }
   // 开 PR 或更新正文，再说接下来做什么：现在的提交还没核验就去核验。
   case 'pr': {
-    const known = state.pr || JSON.parse(ghOrigin('pr', 'list', '--head', branch, '--base', state.base, '--state', 'open', '--json', 'url,headRefName,baseRefName,isCrossRepository'))
-      .find(pr => !pr.isCrossRepository && pr.headRefName === branch && pr.baseRefName === state.base)?.url;
+    // 同一交付的另一条运行可能已经把同一条远端分支推成它的提交：这时不动 PR，免得把这边的汇报写到那边的提交上。
+    const there = state.delivery ? remoteHead() : state.head;
+    if (there !== state.head) {
+      ask(`远端分支 ${remote} 现在是 ${there || '空的'}，不是本运行推的 ${state.head}：同一交付的另一条运行推过它，PR 没有改动。只能留一条：以那条为准就取消本运行；以这条为准就先取消那条，再选「已修改」，流程会重新推送 ${branch}。`, { head: '' });
+      output('route', 'fix');
+      break;
+    }
+    const known = state.pr || JSON.parse(ghOrigin('pr', 'list', '--head', remote, '--base', state.base, '--state', 'open', '--json', 'url,headRefName,baseRefName,isCrossRepository'))
+      .find(pr => !pr.isCrossRepository && pr.headRefName === remote && pr.baseRefName === state.base)?.url;
     const base = known && viewPr(known).baseRefName;
     if (base && base !== state.base) {
       ask(`PR ${known} 的目标分支现在是 ${base}，应是 ${state.base}：用 gh pr edit ${known} --base ${state.base} 改回后答复。`, { pr: known, head: '' });
@@ -104,7 +135,7 @@ switch (action) {
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, bodyText());
     if (known) gh('pr', 'edit', known, '--body-file', path);
-    save({ pr: known || ghOrigin('pr', 'create', '--base', state.base, '--head', branch, '--title', state.title, '--body-file', path) });
+    save({ pr: known || ghOrigin('pr', 'create', '--base', state.base, '--head', remote, '--title', state.title, '--body-file', path) });
     outputs({ route: state.verify?.head !== state.head ? 'verify' : env.DEVICES === 'true' && !delivery && state.deviceHead !== state.head ? 'device' : 'gates', url: state.pr, head: state.head });
     break;
   }
@@ -157,7 +188,7 @@ switch (action) {
     output('route', 'fix');
     break;
   }
-  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，冲突才交回。交付的成员在这里交出 memberReady。
+  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，冲突才交回。交付的成员在这里交出 memberReady，运行随即成功结束，批准与合并归交付。
   case 'gate': {
     const { project } = self('run', { run: runId }), taken = followers(project, state.pr);
     if (taken) fail(`PR ${state.pr} 已被进行中的 pull-request 运行接管：${taken}。先处理它（流程不会替你取消），再从这一步恢复。`);
@@ -263,17 +294,5 @@ switch (action) {
   case 'live':
     recordLive(json('ANSWER', {}));
     break;
-  // 交付退回修改：下次交出的 attempt 加一。
-  case 'revise':
-    ask(`交付要求修改：${noted(json('ANSWER', {}))}`, { ready: null });
-    break;
-  // 交付说已经合并了：只读核实。还开着就回去等；对不上或关掉了，这一版作废，带着原因交回。
-  case 'acknowledged': {
-    const pr = viewPr(state.pr), drift = pr.state === 'OPEN' ? prDrift(pr, expected()) : mergedDrift(pr, expected());
-    if (!drift.length) { outputs(pr.state === 'MERGED' ? { route: 'done', feedback: '', commit: pr.mergeCommit.oid } : { route: 'retry', feedback: `PR ${state.pr} 还没合并：等交付合并后再选「确认已合并」。` }); break; }
-    ask(`确认已合并时核对不上：${drift.join('；')}。这一版作废，处理好并提交后答复${pr.state === 'OPEN' ? '' : '，流程会另开一个 PR'}。`, { ready: null, head: '', ...pr.state !== 'OPEN' && { pr: '' } });
-    outputs({ route: 'fix', feedback: '' });
-    break;
-  }
   default: fail(`未知的开发步骤：${action}`);
 }

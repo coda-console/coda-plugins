@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 环境交付（README「多仓交付」）：读冻结环境各目录的改动，登记停在「待交付」的 canon/develop 成员，按阶段签署一次，逐仓串行合并，
-     在每仓真实的合并提交上运行批准过的合并后流程，有依赖发布时核实回执再进下一阶段，最后做真实环境验证。
+<!-- 环境交付（README「多仓交付」）：读冻结环境各目录的改动，登记过了门禁、成功结束的 canon/develop 成员，按阶段签署一次，逐仓串行合并，
+     在每仓真实的合并提交上运行批准过的合并后流程，有依赖发布时自动核验发布运行与 npm，核实了再进下一阶段，最后做真实环境验证。
      台账是产物 deliver.json；接下来做什么都由「下一步」（hook-next）从台账推出来，中断后重跑任何一步都不会重复合并。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/canon">
@@ -81,10 +81,11 @@
 
 {{context.text}}
 
-各仓的 develop 停在「待交付」之后选「登记」，备注每行一个成员运行 ID，被依赖的仓在前。
-要先发包、下游再更新依赖时写 JSON 分阶段：{"stages":[{"members":["上游运行"],"after":[{"kind":"npm-published","member":"上游运行","package":"@scope/pkg","version":"1.2.3"}]},{"members":["下游运行"]}]}。同一阶段一个项目只能有一个 PR。
+各仓的 develop 过了门禁、成功结束后选「登记」，备注每行一个成员运行 ID，被依赖的仓在前。某个仓要换新版本时，写它新的运行 ID，会换掉还没合并的旧条目。
+要先发包、下游再更新依赖时写 JSON 分阶段：{"stages":[{"members":["上游运行"],"after":[{"kind":"npm-published","member":"上游运行","package":"@scope/pkg","version":"1.2.3","dependents":["下游运行"]}]},{"members":["下游运行","无关的运行"]}]}。同一阶段一个项目只能有一个 PR。
+`dependents` 只写后续阶段里发布后要更新这个依赖的成员：发布核实后只有它们作废、要交新版本，没写的直接进下一阶段。
 登记前逐仓看这次实际的改动：没有任何须用户本人批准的，才勾「已逐仓排除」；有就只勾涉及的类别，两边不能同时勾；拿不准都不勾，会由用户批准。
-没有任何改动也没有成员时选「无待交付成员」。「放弃」结束这次交付，已合并的不回滚。</documentation>
+没有任何改动也没有成员，或登记过的都合并了、没有别的了，选「无待交付成员」。「放弃」结束这次交付，已合并的不回滚。</documentation>
       <extensionElements>
         <coda:choice id="register" name="登记" primary="true" note="required">
           <coda:option id="noProtectedChanges" name="已逐仓排除须本人批准的改动" default="false" />
@@ -150,7 +151,7 @@
     <sequenceFlow id="next-merge" sourceRef="after-next" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "merge"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-sync" sourceRef="after-next" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-run" sourceRef="after-next" targetRef="run-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="next-release" sourceRef="after-next" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "release"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="next-release" sourceRef="after-next" targetRef="release-auto"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-done" sourceRef="after-next" targetRef="summary" />
 
     <!-- 本阶段的设备验收，绑定各成员的提交。 -->
@@ -436,19 +437,39 @@
     <sequenceFlow id="hook-stuck-again" sourceRef="after-hook-stuck" targetRef="hook-stuck"><conditionExpression xsi:type="tFormalExpression">=hook-stuck-result.route = "stuck"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-stuck-next" sourceRef="after-hook-stuck" targetRef="hook-next" />
 
-    <!-- 依赖发布：回执核实后，后续阶段的旧凭据作废，须更新依赖版本、重新过门禁再登记。 -->
+    <!-- 依赖发布：先自动核验合并提交上的发布运行（GitHub Actions 与本机 Coda）与 npm，核实了就落盘；失败、超时或这一步出错才请主 Agent 交回执。
+         出错时可能已经落盘：「整理依赖发布」看台账，不欠了就走核实后的出口，不出卡。
+         核实后只作废 dependents 点名的成员，它们更新依赖版本、重新过门禁再登记；没有作废的、预计目录也登记全了，就直接进下一阶段。 -->
+    <scriptTask id="release-auto" name="自动核验依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="15" coda:status="自动核验依赖发布">
+      <extensionElements>
+        <coda:output name="route" /><coda:output name="feedback" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-auto</script>
+    </scriptTask>
+    <boundaryEvent id="release-auto-broke" attachedToRef="release-auto"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="release-auto-error" sourceRef="release-auto-broke" targetRef="release-ask" />
+    <sequenceFlow id="release-auto-how" sourceRef="release-auto" targetRef="after-release-auto" />
+    <exclusiveGateway id="after-release-auto" name="核实了吗" default="release-auto-ask" />
+    <sequenceFlow id="release-auto-next" sourceRef="after-release-auto" targetRef="hook-next"><conditionExpression xsi:type="tFormalExpression">=release-auto.route = "next"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-auto-collect" sourceRef="after-release-auto" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-auto.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-auto-ask" sourceRef="after-release-auto" targetRef="release-ask" />
     <scriptTask id="release-ask" name="整理依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="stage" /><coda:output name="text" />
+        <coda:output name="route" /><coda:output name="stage" /><coda:output name="text" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-ask</script>
     </scriptTask>
-    <sequenceFlow id="release-ask-wait" sourceRef="release-ask" targetRef="release" />
+    <sequenceFlow id="release-ask-how" sourceRef="release-ask" targetRef="after-release-ask" />
+    <exclusiveGateway id="after-release-ask" name="还欠回执吗" default="release-ask-wait" />
+    <sequenceFlow id="release-ask-next" sourceRef="after-release-ask" targetRef="hook-next"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "next"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-ask-collect" sourceRef="after-release-ask" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-ask-wait" sourceRef="after-release-ask" targetRef="release" />
     <userTask id="release" name="等依赖发布" coda:noteLabel="发布回执（每行一个 JSON）">
       <documentation>本阶段已合并，进下一阶段前要核实这些发布：
 {{release-ask.text}}
 
-发到 npm 后答复，备注每项一行：{"member":"发布它的成员运行","package":"…","version":"…","integrity":"sha512-…","sourceRun":"发布它的运行"}
+流程自动核验过，没有通过：{{if release-auto.feedback = null then "这一步出错，见运行日志" else release-auto.feedback}}
+先查明原因，发布失败就修好重发。发到 npm 后答复，备注每项一行：{"member":"发布它的成员运行","package":"…","version":"…","integrity":"sha512-…","sourceRun":"发布它的运行"}
 sourceRun 是那个合并提交上跑成功的 GitHub Actions 运行（数字 ID）或本机 Coda 运行；integrity 用 npm view &lt;包>@&lt;版本> dist.integrity 查。流程会逐项向 GitHub、Coda 与 npm 核对。
 {{if release-result.route = "release" then release-result.feedback else ""}}</documentation>
       <extensionElements>
@@ -483,7 +504,7 @@ sourceRun 是那个合并提交上跑成功的 GitHub Actions 运行（数字 ID
 各仓都已合并：
 {{summary.text}}
 
-先在每个成员运行的「待交付」选「确认已合并」收尾，再从真实入口把整个需求走一遍，然后选一个，备注都必填：
+从真实入口把整个需求走一遍，然后选一个，备注都必填：
 - 「通过」：写在哪个真实入口验的、看到的产物或结果。
 - 「没验到（写明原因）」：当前环境实测不了就如实选它，写为什么、还差什么。不要当成通过。
 - 「有问题」：写实际现象和没达到的地方。
