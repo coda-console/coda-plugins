@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { dropToken, sdkEnvironment, storeToken } from '../../../plugins/claude/agent/auth.mjs';
@@ -204,6 +206,92 @@ test('an isolated CLI is replaced for the next input once the lender signs in ot
   login = undefined;
   assert.equal((await turn('sixth')).stopReason, 'end_turn');
   assert.equal(launches.length, 3);
+  assert.deepEqual(ends, []);
+});
+
+test('a lent isolated session keeps its hot CLI after self-refresh during startup or a turn, while still restarting on external login changes and ignoring late callbacks from retired CLIs', { timeout: 5000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'claude-lent-login-'));
+  const fixture = fixtureSdk(), launches = [], ends = [];
+  let login = 'hash-t0';
+  const sdk = { ...fixture, query(input) {
+    const query = fixture.query(input);
+    const child = input.options.spawnClaudeCodeProcess({ command: '/sdk/claude', args: [], cwd: directory, env: process.env });
+    const close = query.close.bind(query);
+    query.close = () => { close(); child.kill(); };
+    launches.at(-1).query = query;
+    return query;
+  } };
+  const session = new ClaudeSession({ sdk, isolation: 'nocturne', onEnded: error => ends.push(error), borrowed: {
+    directory, login: async () => login, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
+    isolated: { signal: new AbortController().signal },
+    initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: directory } } } }),
+    layer: {
+      linux: false,
+      unready: async () => ({ supported: true, identity: { provider: 'nocturne', implementation: 'nocturne' },
+        release: { path: '/manifest', sha256: '0'.repeat(64) }, sha256: '1'.repeat(64), supportsExecRead: false, untimed: true, gitRead: false }),
+      spawn(_launch, _onRunning, chosen) {
+        const child = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), killed: false,
+          kill() { if (!this.killed) { this.killed = true; this.emit('exit', 0, null); } return true; },
+        });
+        const entry = { child, onLogin: chosen.onLogin };
+        launches.push(entry);
+        // Simulate OAuth self-refresh during session/new before the first prompt.
+        if (launches.length === 1) {
+          login = 'hash-t1';
+          chosen.onLogin?.('hash-t1');
+        }
+        return child;
+      },
+    },
+  } });
+  t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
+  session.client = { notify: async () => {} };
+  const { sessionId } = await session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: ['coda'] } } });
+  const turn = text => session.prompt(messages(text));
+
+  // Self-refresh during startup does not kill the hot sandbox before the first prompt.
+  assert.equal((await turn('first')).stopReason, 'end_turn');
+  assert.equal(launches.length, 1);
+
+  // Self-refresh during a running turn does not kill the hot sandbox before the next prompt.
+  const active = turn('manual');
+  await until(t, () => launches[0].query.received.length === 2 && launches[0].query.inputId === launches[0].query.received[1].uuid);
+  login = 'hash-t2';
+  launches[0].onLogin?.('hash-t2');
+  launches[0].query.emit({ type: 'result', subtype: 'success', stop_reason: 'end_turn', user_message_uuids: [launches[0].query.inputId] });
+  assert.equal((await active).stopReason, 'end_turn');
+  launches[0].query.system('session_state_changed', { state: 'idle' });
+  await until(t, () => session.sessionState({ sessionId }).execution === 'idle');
+  assert.equal((await turn('after turn refresh')).stopReason, 'end_turn');
+  assert.equal(launches.length, 1);
+
+  // External login change while idle still restarts the CLI.
+  login = 'hash-ext';
+  assert.equal((await turn('after external change')).stopReason, 'end_turn');
+  assert.equal(launches.length, 2);
+
+  // A late onLogin callback from the retired CLI does not pollute the new CLI's login mark.
+  launches[0].onLogin?.('hash-stale');
+  assert.equal((await turn('after late retired callback')).stopReason, 'end_turn');
+  assert.equal(launches.length, 2);
+
+  // External logout while idle still restarts the CLI.
+  login = undefined;
+  assert.equal((await turn('after external logout')).stopReason, 'end_turn');
+  assert.equal(launches.length, 3);
+
+  // When a long-lived Coda setup-token is active, onLogin must not overwrite storedLogin.
+  const state = await mkdtemp(join(tmpdir(), 'claude-lent-stored-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  session.env = { CODA_PLUGIN_STATE: state };
+  session.environment = sdkEnvironment;
+  await storeToken('sk-ant-oat01-stored', session.env);
+  assert.equal((await turn('with setup token')).stopReason, 'end_turn');
+  assert.equal(launches.length, 4);
+  launches[3].onLogin?.('hash-ignored');
+  assert.equal((await turn('still setup token')).stopReason, 'end_turn');
+  assert.equal(launches.length, 4);
   assert.deepEqual(ends, []);
 });
 

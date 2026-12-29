@@ -322,6 +322,89 @@ test('a fallback file commit updates only the original file and refuses deletion
   assert.equal(await readFile(file, 'utf8'), '{"login":2}');
 });
 
+test('lendProcess reports login marks matching currentLogin on read and committed writeback only', { timeout: 30_000 }, async t => {
+  onMac(t);
+  const dir = await scratch(), home = join(dir, 'home'), storage = join(dir, 'storage');
+  await mkdir(home);
+  await mkdir(storage);
+  const runnerScript = `#!${process.execPath}
+import { Socket } from 'node:net';
+import { createInterface } from 'node:readline';
+if (process.argv[2] === 'version') {
+  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(FEATURES)} }));
+  process.exit(0);
+}
+const channel = new Socket({ fd: 4 }), send = message => channel.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+const outcomes = [];
+let rev1, rev2;
+createInterface({ input: channel }).on('line', line => {
+  const { id, result } = JSON.parse(line);
+  if (id === 1) {
+    if (!result.data) { console.log(JSON.stringify({ read: result })); process.exit(0); }
+    rev1 = result.revision;
+    send({ id: 2, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: rev1,
+      data: Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: 'two' }, mcpOAuth: { a: 2 } })).toString('base64') } });
+  } else if (id === 2) {
+    outcomes.push(result.result);
+    rev2 = result.revision;
+    send({ id: 3, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: rev1,
+      data: Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: 'stale' } })).toString('base64') } });
+  } else if (id === 3) {
+    outcomes.push(result.result);
+    send({ id: 4, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: rev2, data: null } });
+  } else if (id === 4) {
+    outcomes.push(result.result);
+    console.log(JSON.stringify({ outcomes }));
+    process.exit(0);
+  }
+});
+send({ method: 'readiness', params: { installed: true } });
+send({ id: 1, method: 'credential.read', params: { id: 'login', version: 'v1' } });
+`;
+  await writeFile(join(dir, 'nocturne-lend'), runnerScript, { mode: 0o755 });
+  await writeFile(join(dir, 'nocturne'), 'nocturne', { mode: 0o755 });
+  const artifact = async name => {
+    const bytes = await readFile(join(dir, name));
+    return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  };
+  const manifestText = JSON.stringify({ schema: 'nocturne-release@1', artifacts: [await artifact('nocturne-lend'), await artifact('nocturne')] });
+  await writeFile(join(dir, 'manifest.json'), manifestText);
+  const manifest = { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifestText) };
+
+  let item = JSON.stringify({ claudeAiOauth: { accessToken: 'one' }, mcpOAuth: { a: 1 } });
+  const security = async (_args, _signal, input) => {
+    if (!input) {
+      if (item !== null) return item;
+      throw Object.assign(new Error('not found'), { code: 44 });
+    }
+    const hex = input.match(/-X "([0-9a-f]+)"/i)?.[1];
+    item = Buffer.from(hex, 'hex').toString('utf8');
+  };
+  const env = { HOME: home, USER: 'lender', CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_SECURESTORAGE_CONFIG_DIR: storage };
+  const runOnce = async () => {
+    const reported = [];
+    let out = '';
+    const child = lendProcess({ command: '/sdk/claude', args: [], env }, { manifest, callback: 'http://127.0.0.1:9/callback',
+      home, onLogin: mark => reported.push(mark), security, stderr: quiet, ...mac });
+    child.stdout.on('data', chunk => { out += chunk; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 0);
+    return { reported, payload: JSON.parse(out.trim()) };
+  };
+
+  const expectedFirst = await currentLogin(env, undefined, security);
+  const firstRun = await runOnce();
+  const expectedSecond = await currentLogin(env, undefined, security);
+  assert.deepEqual(firstRun.payload.outcomes, ['committed', 'conflict', 'rejected']);
+  assert.notEqual(expectedSecond, expectedFirst);
+  assert.deepEqual(firstRun.reported, [expectedFirst, expectedSecond]);
+
+  item = null;
+  const loggedOutRun = await runOnce();
+  assert.deepEqual(loggedOutRun.payload.read, { data: null });
+  assert.deepEqual(loggedOutRun.reported, [undefined]);
+});
+
 test('cloud credentials keep Claude out of Nocturne unless a setup token overrides them', async t => {
   const { manifest } = await fakeRelease(t, FEATURES, '/');
   for (const name of ['Bedrock', 'Vertex', 'Foundry']) {

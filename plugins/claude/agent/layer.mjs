@@ -88,13 +88,20 @@ function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
 }
 
+function loginMark(data) {
+  if (!data) return;
+  try {
+    return createHash('sha256').update(JSON.stringify(JSON.parse(Buffer.from(data, 'base64')).claudeAiOauth)).digest('hex');
+  } catch {}
+}
+
 // A mark of the lender's native login as it is now, another once that is renewed or replaced; none where there is no login, it
 // cannot be read, or Claude Code is given its credentials. `security`: as lendAuth's.
 export async function currentLogin(env, signal, security) {
   if (!nativeLogin(env)) return;
   try {
     const { data } = await lendAuth(env, process.stderr, security).readCredential(signal);
-    return createHash('sha256').update(JSON.stringify(JSON.parse(Buffer.from(data, 'base64')).claudeAiOauth)).digest('hex');
+    return loginMark(data);
   } catch {}
 }
 
@@ -294,11 +301,24 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
 // workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
 // linux.mjs reads and writes its history.
-export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
+export function lendProcess(launch, { manifest, callback, home, onRunning, onLogin, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
   execRead, untimed, gitRead, tmp }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
   const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, untimed, gitRead, tmp });
-  const adapter = { descriptor, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
+  const auth = descriptor.credentials && lendAuth(launch.env, stderr, security);
+  const adapter = { descriptor, ...auth && {
+    async readCredential(signal) {
+      const result = await auth.readCredential(signal);
+      onLogin?.(loginMark(result?.data));
+      return result;
+    },
+    async commitCredential(params, signal) {
+      const outcome = await auth.commitCredential(params, signal);
+      const mark = outcome?.result === 'committed' && loginMark(params?.data);
+      if (mark) onLogin?.(mark);
+      return outcome;
+    },
+  } };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);
   let grace, ended = false;
