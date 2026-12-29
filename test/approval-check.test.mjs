@@ -60,7 +60,7 @@ test('ordinary plugin changes and a patch or minor release need no approval', t 
 test('gates, release scripts and agent instructions are protected, renames included', t => {
   for (const path of ['.coda/workflows/new.bpmn', '.coda/review.md', '.github/workflows/publish.yml', 'scripts/approval-check.mjs', 'scripts/wait-release.mjs',
     'scripts/check-plugins.mjs', 'scripts/check-versions.mjs', 'scripts/publish-npm.mjs', 'scripts/stage-nocturne.mjs', 'scripts/lib/platform-package.mjs',
-    'scripts/ci-tests.mjs', 'Scripts/Approval-Check.test.mjs']) {
+    'scripts/ci-tests.mjs', 'Scripts/Approval-Check.test.mjs', 'test/approval-check.test.mjs', 'test/wait-release.test.mjs', 'test/helpers/git-repo.mjs']) {
     only(t, { [path]: 'changed\n' }, '门禁或发布通道有改动');
   }
   for (const path of ['AGENTS.md', 'plugins/demo/CLAUDE.md', '.coda/construction-rules.md']) only(t, { [path]: 'rules\n' }, '项目约定文档有改动', path);
@@ -107,6 +107,52 @@ test('storage formats: schema, migrations and fixed-width records, not ordinary 
   assert.ok(found.some(reason => reason.startsWith(storage)), JSON.stringify(found));
   const query = reasons(t, { 'plugins/friends/lib/packet-store.mjs': PACKETS.replace('SELECT *', 'SELECT id') });
   assert.ok(!query.some(reason => reason.startsWith(storage)), JSON.stringify(query));
+});
+
+// 302173af 的形状：migrate 的签名不动，只在函数体里加一条登记分支。
+const ENVIRONMENTS = `export function createEnvironments(coda) {
+  async function register(project) { return coda.put(project); }
+  async function migrate(input, { caller }) {
+    if (!caller) throw new Error('{');
+    const pattern = /[)}]/, label = \`\${input.id} }\`;
+    return serial(async () => ({ pattern, label }));
+  }
+  return { operations: { migrate: { run: migrate } } };
+}
+`;
+
+test('a change inside an existing migrate function or method counts even when its signature does not move', t => {
+  const storage = '数据存储格式或迁移有改动';
+  const base = { ...BASE, 'plugins/env/lib/environments.mjs': ENVIRONMENTS,
+    'plugins/env/lib/grants.mjs': 'const migrateGrants = () => serial(async () => {\n  await save(1);\n});\n',
+    'plugins/env/lib/box.ts': 'class Box {\n  async runMigrations(from: number): Promise<void> {\n    await step(from);\n  }\n}\n',
+    'plugins/env/lib/labels.mjs': "export const LABELS = { dataMigration: '数据迁移' };\nconst migrationSql = 'UPDATE rows SET a = 1';\n" };
+  const hit = (path, from, to) => {
+    const found = reasons(t, { [path]: base[path].replace(from, to) }, base);
+    assert.ok(found.some(reason => reason.startsWith(storage) && reason.includes(path)), `${to}: ${JSON.stringify(found)}`);
+  };
+  hit('plugins/env/lib/environments.mjs', '    return serial(', '    if (input.project) return serial(() => register(input.project));\n    return serial(');
+  hit('plugins/env/lib/environments.mjs', '({ pattern, label })', '({ pattern })');
+  hit('plugins/env/lib/environments.mjs', "new Error('{')", "new Error('}')");
+  hit('plugins/env/lib/grants.mjs', 'save(1)', 'save(2)');
+  hit('plugins/env/lib/box.ts', 'step(from)', 'step(from + 1)');
+  hit('plugins/env/lib/labels.mjs', 'a = 1', 'a = 2');
+  // 属性上的纯文案改了不算。
+  assert.deepEqual(reasons(t, { 'plugins/env/lib/labels.mjs': base['plugins/env/lib/labels.mjs'].replace("'数据迁移'", "'存储变更'") }, base), []);
+  // 注释、空白与 migrate 之外的改动不算。
+  assert.deepEqual(reasons(t, {
+    'plugins/env/lib/environments.mjs': ENVIRONMENTS
+      .replace('    if (!caller)', '    // migrate(input) 只认宿主。\n\n    if (!caller)')
+      .replace('coda.put(project)', 'coda.put(project, 1)'),
+    'plugins/env/lib/grants.mjs': `${base['plugins/env/lib/grants.mjs']}export const size = 1;\n`,
+  }, base), []);
+});
+
+test('files that are migrations by their path count, tests and notes do not', t => {
+  for (const path of ['plugins/demo/migrations/001.json', 'plugins/demo/lib/migrate-rows.mjs', 'scripts/Migration.mjs']) {
+    only(t, { [path]: '{}\n' }, '数据存储格式或迁移有改动', path);
+  }
+  assert.deepEqual(reasons(t, { 'test/plugins/demo/migrate.test.mjs': 'x\n', 'docs/migration.md': 'x\n', 'plugins/demo/MIGRATION.md': 'x\n' }), []);
 });
 
 test('major releases and protocol majors, but not 0.x minors', t => {

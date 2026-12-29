@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 等一个已合入的提交带来的 npm 版本发布出来（scripts/wait-release.mjs）：覆盖它的 publish.yml 运行成功，且 npm 上
-     有该版本的 integrity。发布运行排队时认更晚提交的运行；覆盖它的运行都结束了也不会再发时失败。 -->
+<!-- 等一个已合入 main 的提交带来的 npm 版本发布出来（scripts/wait-release.mjs）：覆盖它的 publish.yml 运行成功，且
+     npm 上有该版本的 integrity。未合入 main 的提交直接失败。发布运行排队时认更晚提交的运行；运行失败后继续等重跑或
+     新运行，版本已被后续提交改掉、包被删除时才提前失败。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   id="wait-release-definitions" targetNamespace="https://coda.pub/workflows/coda-plugins">
   <process id="wait-release" name="等待包发布" isExecutable="true">

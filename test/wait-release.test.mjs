@@ -22,8 +22,9 @@ function release(t) {
   return { repo, before, commit };
 }
 
-// 按轮次回答的 gh 与 npm：第 n 轮的运行列表取 rounds[n]（最后一项一直用），registry 里有哪些版本看 published(round)。
-function world(t, { repo, rounds = [[]], published = () => [], npm, gh }) {
+// 按轮次回答的 gh 与 npm：第 n 轮的运行列表取 rounds[n]（最后一项一直用），registry 里有哪些版本看 published(round)；
+// 按提交补查（--commit）回 byCommit[sha]，不算一轮。
+function world(t, { repo, rounds = [[]], published = () => [], npm, gh, byCommit = {} }) {
   let time = 0, round = -1;
   const calls = [], logs = [];
   const options = {
@@ -35,6 +36,8 @@ function world(t, { repo, rounds = [[]], published = () => [], npm, gh }) {
       if (command === 'git') return spawnSync(command, args, opts);
       calls.push([command, ...args]);
       if (command === 'gh') {
+        const only = args.indexOf('--commit');
+        if (only >= 0) return { status: 0, stdout: JSON.stringify(byCommit[args[only + 1]] ?? []), stderr: '' };
         round++;
         return gh?.(round) ?? { status: 0, stdout: JSON.stringify(rounds[Math.min(round, rounds.length - 1)]), stderr: '' };
       }
@@ -104,17 +107,87 @@ test('a later commit fetched from origin counts as covering', async t => {
   assert.equal((await waitRelease({ commit, ...w.options })).receipts[0].sourceRun, 9);
 });
 
-test('a failed run with nothing left to publish the version fails at once', async t => {
+// 真实事故的样子：首个发布运行失败结束，九十多秒后才有人补触发出新运行。
+test('a failed run keeps waiting until a rerun or a new run appears and publishes', async t => {
   const { repo, commit } = release(t);
-  const failed = world(t, { repo, rounds: [[run(4, commit, 'failure')]] });
-  await assert.rejects(waitRelease({ commit, ...failed.options }), /发布失败.*alpha@1\.0\.1.*runs\/4（failure）/);
-  assert.equal(failed.elapsed(), 0);
+  const failed = run(4, commit, 'failure');
+  const w = world(t, { repo, published: round => round >= 3 ? ALL : [],
+    rounds: [[failed], [failed], [run(5, commit, null), failed], [run(5, commit), failed]] });
+  const { receipts } = await waitRelease({ commit, intervalMs: 1000, ...w.options });
+  assert.deepEqual([...new Set(receipts.map(receipt => receipt.sourceRun))], [5]);
+  assert.equal(w.rounds(), 4);
+  assert.equal(w.elapsed(), 3000);
 
+  // 一直没有新运行：等到超时，错误里带上失败运行。
+  const never = world(t, { repo, rounds: [[failed]] });
+  await assert.rejects(waitRelease({ commit, intervalMs: 1000, timeoutMs: 3000, ...never.options }), /没等到.*alpha@1\.0\.1（npm 还没有）.*runs\/4（failure）/);
+  assert.equal(never.elapsed(), 3000);
+});
+
+test('fails at once only when the version can no longer be published', async t => {
+  const { repo, commit } = release(t);
   // 后续提交又改了版本：它的运行成功也不会再发 1.0.1。
-  const later = repo.commit(plugins({ alpha: '1.0.2' }));
-  const replaced = world(t, { repo, rounds: [[run(4, commit, 'cancelled'), run(5, later)]], published: () => ALL.slice(1) });
-  await assert.rejects(waitRelease({ commit, ...replaced.options }), /发布失败.*alpha@1\.0\.1/);
+  const bumped = repo.commit(plugins({ alpha: '1.0.2' }));
+  const replaced = world(t, { repo, rounds: [[run(4, commit, 'cancelled'), run(5, bumped)]], published: () => ALL.slice(1) });
+  await assert.rejects(waitRelease({ commit, ...replaced.options }), /发布失败.*alpha@1\.0\.1.*runs\/4（cancelled）/);
   assert.equal(replaced.elapsed(), 0);
+
+  // 版本改了但那次运行还没成功：原来的运行仍可能重跑，继续等。
+  const unsure = world(t, { repo, rounds: [[run(4, commit, 'failure'), run(5, bumped, 'failure')]] });
+  await assert.rejects(waitRelease({ commit, intervalMs: 1000, timeoutMs: 1000, ...unsure.options }), /没等到/);
+
+  for (const gone of [{ 'plugins/alpha/package.json': null }, { 'plugins/alpha/package.json': manifest('alpha', '1.0.2', { private: true }) }]) {
+    const { repo: other, commit: released } = release(t);
+    other.commit(gone);
+    const removed = world(t, { repo: other, rounds: [[run(4, released, 'failure')]] });
+    await assert.rejects(waitRelease({ commit: released, packages: '@coda-console/alpha', ...removed.options }), /发布失败.*alpha@1\.0\.1/);
+    assert.equal(removed.elapsed(), 0);
+  }
+});
+
+test('sourceRun is a run that carries the version, looked up by commit when it dropped off the list', async t => {
+  const { repo, commit } = release(t);
+  const bumped = repo.commit(plugins({ alpha: '1.0.2' }));
+  const alpha = '@coda-console/alpha';
+  const only = { repo, rounds: [[run(50, bumped)]], published: () => ALL };
+  const found = world(t, { ...only, byCommit: { [commit]: [run(3, commit)] } });
+  assert.equal((await waitRelease({ commit, packages: alpha, ...found.options })).receipts[0].sourceRun, 3);
+  // 哪里都找不到带着 1.0.1 的成功运行：不拿升过版本的运行顶替。
+  const none = world(t, { ...only, byCommit: { [commit]: [run(3, commit, 'failure')] } });
+  await assert.rejects(waitRelease({ commit, packages: alpha, intervalMs: 1000, timeoutMs: 2000, ...none.options }), /没等到.*npm 已有/);
+});
+
+test('a commit that is not on main fails before asking anyone', async t => {
+  const { repo, commit } = release(t);
+  repo.git('checkout', '--quiet', '-b', 'candidate');
+  // 没有升版本也不能当成「已发布」。
+  const docs = repo.commit({ 'README.md': 'candidate\n' });
+  const bumped = repo.commit(plugins({ alpha: '9.0.0' }));
+  const w = world(t, { repo, published: () => ALL });
+  for (const candidate of [docs, bumped]) await assert.rejects(waitRelease({ commit: candidate, ...w.options }), /尚未合入 main/);
+  assert.deepEqual(w.calls, []);
+  assert.equal((await waitRelease({ commit, packages: '@coda-console/delta', ...world(t, { repo, rounds: [[run(1, commit)]], published: () => ['@coda-console/delta@2.0.0'] }).options })).outcome, 'published');
+});
+
+test('main is the one on origin, fetched again, not the local branch', async t => {
+  const origin = gitRepo(t), repo = gitRepo(t);
+  origin.commit(plugins({ alpha: '1.0.0' }));
+  repo.git('remote', 'add', 'origin', origin.dir);
+  repo.git('fetch', '--quiet', 'origin', 'main');
+  repo.git('reset', '--quiet', '--hard', 'origin/main');
+  // 只在本地 main 上的提交不算合入。
+  const local = repo.commit({ 'README.md': 'local only\n' });
+  await assert.rejects(waitRelease({ commit: local, ...world(t, { repo }).options }), /尚未合入 main/);
+  // origin 上别的分支也不算。
+  origin.git('checkout', '--quiet', '-b', 'side');
+  const side = origin.commit({ 'README.md': 'side\n' });
+  await assert.rejects(waitRelease({ commit: side, ...world(t, { repo }).options }), /尚未合入 main/);
+  // 本地记的 origin/main 落后：重新取了才认得。
+  origin.git('checkout', '--quiet', 'main');
+  const merged = origin.commit({ 'README.md': 'merged\n' });
+  assert.deepEqual(await waitRelease({ commit: merged, ...world(t, { repo }).options }), { outcome: 'published', receipts: [] });
+  repo.git('remote', 'set-url', 'origin', join(origin.dir, 'missing'));
+  await assert.rejects(waitRelease({ commit: merged, ...world(t, { repo }).options }), /git fetch/);
 });
 
 test('a failed run followed by a successful covering run succeeds', async t => {

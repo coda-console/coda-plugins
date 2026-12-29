@@ -18,6 +18,8 @@ const GATE = [
   /^scripts\/(approval-check|wait-release|check-plugins|publish-npm|stage-)/i,
   // 上面这些脚本和块检查流程实际执行、引用的部分：版本与测试门禁、首发与废弃通道、发布前的归档核对与二进制锁定。
   /^scripts\/(check-versions|ci-tests|build-views|install-plugins|npm-|observe-vm-lock\.json$|lib\/)/i,
+  // 这两道流程自己的回归单测与它们用的临时仓。
+  /^test\/((approval-check|wait-release)\.test|helpers\/git-repo)\.mjs$/i,
 ];
 const DOCS = [/(^|\/)(AGENTS|CLAUDE)(\.local)?\.md$/i, /^\.coda\/construction-rules\.md$/i];
 const EXTERNAL_AUTH = [
@@ -37,19 +39,97 @@ const MERGE_GATE = [
   /^plugins\/review\/(\.coda\/|scripts\/(approval|checks|merge|release|owner-decisions)\.mjs$)/i,
 ];
 // memory 的定宽日志：全部读写与编解码都在这两个文件。
-const STORAGE = [/^plugins\/memory\/lib\/(store|optmem)\.mjs$/i];
+const STORAGE = [/^plugins\/memory\/lib\/(store|optmem)\.mjs$/i,
+  // 路径上写明是迁移的文件（migrate*.mjs、migrations/ 下的任何文件）；测试与说明不算。
+  /^(?!(test|docs)\/)(?!.*\.md$).*migrat(e|ion)/i];
 
 // 以下按内容看，只看插件的后端代码（页面与说明文字不算）。
 const SOURCE = /^plugins\/[^/]+\/(?!node_modules\/|view\/).*\.(mjs|cjs|js|ts)$/i;
 const PERSISTENCE = /(^|[/-])(store|db|journal|state|queue|records?|json-file|recorder|audit)\.mjs$/i;
 const changedLines = pattern => text => text.split('\n').filter(line => pattern.test(line)).map(line => line.trim());
 const matches = pattern => text => [...text.matchAll(pattern)].map(match => match[0].replace(/\s+/g, ' ').trim());
-// 每条给出文件里「要紧的那部分」，分叉点与待验提交上不一样才算改了。
+// JS 源码去掉注释得 code；mask 与 code 等长，另把字符串、模板与正则的内容抹成空格，括号只在 mask 上配对。
+const TOKEN = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?)|([\p{L}\p{N}_$]+)|(\s+)|([\s\S])/uy;
+const TEMPLATE = /(?:\\[\s\S]|\$(?!\{)|[^`\\$])*(?:`|\$\{)?/y;
+const REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/y;
+// 前一个记号是这些时，「/」开的是正则而不是除号。
+const BEFORE_REGEX = /^([(,=:[!&|?{};+\-*%<>~^}]|return|typeof|case|of|in|delete|void|throw|instanceof|new|yield|await|else|do)?$/;
+
+export function scanSource(text) {
+  let code = '', mask = '', last = '', depth = 0;
+  const open = []; // 每个还没收尾的模板插值 ${ 所在的大括号层数
+  const blank = chunk => chunk.replace(/[^\n]/g, ' ');
+  const emit = (chunk, masked = chunk) => { code += chunk; mask += masked; };
+  const at = (pattern, index) => { pattern.lastIndex = index; return pattern.exec(text); };
+  for (let i = 0; i < text.length;) {
+    if (text[i] === '`' || text[i] === '}' && open.at(-1) === depth) {
+      if (text[i] === '}') open.pop();
+      const chunk = text[i] + at(TEMPLATE, i + 1)[0];
+      emit(chunk, blank(chunk));
+      i += chunk.length;
+      if (chunk.length > 1 && chunk.endsWith('${')) { open.push(depth); last = '{'; } else last = ')';
+      continue;
+    }
+    const regex = text[i] === '/' && text[i + 1] !== '/' && text[i + 1] !== '*' && BEFORE_REGEX.test(last) && at(REGEX, i);
+    if (regex) { emit(regex[0], blank(regex[0])); i += regex[0].length; last = ')'; continue; }
+    const [token, comment, string, word, space, other] = at(TOKEN, i);
+    i += token.length;
+    if (comment) emit(blank(token));
+    else if (string) { emit(token, blank(token)); last = ')'; }
+    else {
+      emit(token);
+      if (word) last = word;
+      else if (!space) { last = other; depth += other === '{' ? 1 : other === '}' ? -1 : 0; }
+    }
+  }
+  return { code, mask };
+}
+
+// 从 from 起括号配平：是开括号时返回与它配对的闭括号位置；否则返回同一层里第一个 ; , 或外层闭括号的位置。
+function endOf(mask, from) {
+  const paired = '([{'.includes(mask[from]);
+  for (let i = from, depth = 0; i < mask.length; i++) {
+    if ('([{'.includes(mask[i])) depth++;
+    else if (')]}'.includes(mask[i])) {
+      if (depth === 0) return i;
+      if (--depth === 0 && paired) return i;
+    } else if (depth === 0 && (mask[i] === ';' || mask[i] === ',')) return i;
+  }
+  return mask.length;
+}
+
+// 名字里带 migrate / migration 的函数、方法、类、变量与属性的整个定义：只改函数体、签名不动也看得出来。
+export function migrationBlocks({ code, mask }) {
+  const skip = index => index + /^\s*/.exec(mask.slice(index))[0].length;
+  const blocks = [];
+  for (const found of mask.matchAll(/[\p{L}\p{N}_$]*migrat(?:e|ion)[\p{L}\p{N}_$]*/giu)) {
+    let next = skip(found.index + found[0].length), end;
+    if (mask[next] === '(') {
+      let body = skip(endOf(mask, next) + 1);
+      if (mask[body] === ':') body = mask.indexOf('{', body); // TypeScript 的返回类型
+      if (mask[body] === '{') end = endOf(mask, body) + 1; // 没有函数体的是调用
+    } else if (mask[next] === '=' && mask[next + 1] !== '=') end = endOf(mask, next + 1);
+    else if (mask[next] === ':') {
+      // 值只是一段文字的属性是名称、说明一类的文案，不是迁移的实现。
+      const value = endOf(mask, next + 1);
+      if (mask.slice(next + 1, value).trim()) end = value;
+    }
+    else if (/\bclass\s+$/.test(mask.slice(0, found.index))) {
+      next = mask.indexOf('{', next);
+      if (next >= 0) end = endOf(mask, next) + 1;
+    }
+    if (end !== undefined) blocks.push(code.slice(found.index, end).replace(/\s+/g, ' ').trim());
+  }
+  return blocks;
+}
+
+// 每条给出文件里「要紧的那部分」，分叉点与待验提交上不一样才算改了。吃的是 scanSource 的结果，注释不算改动。
+const inCode = part => source => part(source.code);
 const SCHEMA_PARTS = [
-  matches(/\b(CREATE\s+((UNIQUE|VIRTUAL)\s+)?(TABLE|INDEX|TRIGGER|VIEW)|ALTER\s+TABLE|DROP\s+(TABLE|INDEX|TRIGGER|VIEW)|PRAGMA\s+user_version)\b[^;`]*/g),
-  // 整个迁移表：追加的一步可能只有 UPDATE，没有建表语句。
-  matches(/\bMIGRATIONS\s*=\s*\[[\s\S]*?\n\s*\];/g),
-  changedLines(/\bmigrat(e|ion)\w*\s*\(/i),
+  inCode(matches(/\b(CREATE\s+((UNIQUE|VIRTUAL)\s+)?(TABLE|INDEX|TRIGGER|VIEW)|ALTER\s+TABLE|DROP\s+(TABLE|INDEX|TRIGGER|VIEW)|PRAGMA\s+user_version)\b[^;`]*/g)),
+  // 迁移的定义整块比；迁移表追加一步 UPDATE 也在里面。
+  migrationBlocks,
+  inCode(changedLines(/\bmigrat(e|ion)\w*\s*\(/i)),
 ];
 const FORMAT_PARTS = matches(/\bv\s*:\s*\d+\b|\bschema\w*\s*[:=]\s*['"`][\w./-]+@\d+|[\w.-]*[.-]v\d+\.(json|ndjson|jsonl|sqlite|log)\b|['"`/][\w.-]+-v\d+(\.discarded)?['"`/]/gi);
 const AUDIENCE_PARTS = changedLines(/\bdelegatedFriend\b|\bcaller\??\.(friend|guest|visitor)\b|\baudiences?\s*:|resource-grant@1|friend-?shares/i);
@@ -165,7 +245,8 @@ export function approvalCheck({ base = '', head, cwd = process.cwd() }) {
     if (SOURCE.test(path)) {
       if (differs(AUDIENCE_PARTS, was, is)) hits.auth.push(path);
       if (differs(SIGNING_PARTS, was, is)) hits.merge.push(path);
-      if (SCHEMA_PARTS.some(part => differs(part, was, is)) || PERSISTENCE.test(path) && old !== undefined && now !== undefined && differs(FORMAT_PARTS, was, is)) hits.storage.push(path);
+      const [scanned, rescanned] = [scanSource(was), scanSource(is)];
+      if (SCHEMA_PARTS.some(part => differs(part, scanned, rescanned)) || PERSISTENCE.test(path) && old !== undefined && now !== undefined && differs(FORMAT_PARTS, was, is)) hits.storage.push(path);
       if (/^plugins\/memory\/lib\/definitions\.mjs$/i.test(path) && differs(changedLines(/\b(LOG_REC|TREE_REC|LOG_FILE|TREE_DIR|CONFIG_FILE|ENTRY_MAX|RAW_MAX)\b/), was, is)) hits.storage.push(path);
     }
     if (!MANIFEST.test(path) && path !== 'package.json') continue;
