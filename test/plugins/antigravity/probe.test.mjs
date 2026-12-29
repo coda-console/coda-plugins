@@ -105,7 +105,7 @@ const withoutId = ({ sessionId, ...rest }) => rest;
 test('initialize declares the probe capability beside what agy declares', async t => {
   const { entry } = machine(t);
   const { agentCapabilities } = await entry().init();
-  assert.deepEqual(agentCapabilities._meta, { coda: { probe: {}, waits: {} } });
+  assert.deepEqual(agentCapabilities._meta, { coda: { probe: {}, waits: {}, compactCommand: false } });
   assert.equal(agentCapabilities.loadSession, true);
   assert.deepEqual(agentCapabilities.sessionCapabilities.delete, {}, 'the entry declares the delete it answers itself');
   assert.deepEqual(agentCapabilities.session_capabilities.delete, {});
