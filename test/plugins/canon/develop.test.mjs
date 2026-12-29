@@ -43,7 +43,7 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   // 核验提示词带机主原话、根会话引用与原样的自报；只留档的进 PR 正文的折叠块与产物。
   const [{ prompt, args }] = f.w.read().prompts;
   for (const text of ['五种型号都要支持', 'coda://threads/root', '型号 E 没有实机验过', '没有合并裁决权', '全集数量核对']) assert.ok(prompt.includes(text), text);
-  assert.doesNotMatch(prompt, /\{\{/);
+  assert.doesNotMatch(prompt, /\{\{|整单需求：|本仓分工：/);
   assert.equal(args[args.indexOf('--agent') + 1], 'codex');
   assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
   assert.match(f.pr().body, /已实测。跑了 app/);
@@ -102,6 +102,42 @@ test('原话分歧只认机主本人：放行后只剩反例回到处理卡；�
   const fixed = await g.go({ triage: [{ choice: 'ask-owner', note: '分歧' }], 'owner-ruling': [{ choice: 'require-fix', note: '五种都要' }], fix: [g.work()], approve: [{ choice: 'merge' }] });
   assert.match(fixed.cards('fix')[0].text, /机主要求按原话补齐：五种都要[\s\S]*漏了 D 和 E/);
   assert.deepEqual([fixed.end, fixed.times('triage'), g.w.artifact('develop').reworks], ['done', 1, 1]);
+});
+
+test('窄复核用已放行的编号报新的原话偏离：不当成旧条目略过，请核验者换编号后落成 W2，交机主决定', async t => {
+  const resolutions = [{ id: 'C1', status: 'resolved', evidence: '好了' }], other = { ...deviation, quote: '旧数据要保留', detail: '升级时清空了' };
+  const f = setup(t, { policy: true, answers: [block({ wordDeviations: [deviation], counterexamples: [counter] }), block({ resolutions, wordDeviations: [other] }), block({ resolutions, wordDeviations: [{ ...other, id: 'W2' }] })] });
+  const result = await f.go({ triage: [{ choice: 'ask-owner', note: '原话说的是三种常用的' }, f.work({ choice: 'fixed', note: '修了时序' })], 'owner-ruling': [{ choice: 'allow', note: '先做三种' }], approve: [{ choice: 'stop' }] });
+  assert.deepEqual([result.end, result.times('approve'), result.times('merge')], ['stopped', 1, 0], '不能自动签署');
+  const [, narrow, again] = f.w.read().prompts;
+  assert.match(narrow.prompt, /编号从 W2、C2 往后编。已占用、不可复用的编号：C1、W1/);
+  assert.match(narrow.prompt, /"id": "W2"[\s\S]*"id": "C2"/, '示例里也是没用过的编号');
+  assert.ok(again.args.includes('--continue'));
+  assert.match(again.prompt, /wordDeviations\[0\]\.id 的编号 W1 已经被以前的条目占用/);
+  const verify = f.w.artifact('verify');
+  assert.deepEqual([verify.wordDeviations.map(w => [w.id, w.detail]), verify.waived.map(w => w.id), verify.counterexamples], [[['W2', '升级时清空了']], ['W1'], []]);
+  assert.match(result.cards('approve')[0].text, /W2[\s\S]*升级时清空了/);
+
+  // 没有要逐条判的旧条目时也写明占用的编号；改正后仍撞号就失败，不当作通过。
+  const g = setup(t, { answers: [block({ wordDeviations: [deviation] }), block({ wordDeviations: [other] }), block({ wordDeviations: [other] })] });
+  let red = 0;
+  await assert.rejects(g.go({ triage: [{ choice: 'ask-owner', note: '分歧' }], 'owner-ruling': [{ choice: 'allow' }], fix: [g.work()] }, { actions: { 'run-workflows': ({ hook }) => { if (hook === 'premerge' && !red++) throw new Error('没过'); return { runs: [] }; } } }), /改正一次后仍读不出来[\s\S]*W1 已经被以前的条目占用/);
+  assert.match(g.w.read().prompts[1].prompt, /编号从 W2、C1 往后编。已占用、不可复用的编号：W1/);
+});
+
+test('自动签署后、合并前再看 GitHub 检查：变红就作废签署、交回修改；又在跑就回去等；签署作废后中断重跑也不直接合并', async t => {
+  const url = 'https://github.com/acme/app/pull/1', list = bucket => [{ name: 'CI', bucket }], merges = f => f.w.calls().filter(call => call.tool === 'gh' && call.args[1] === 'merge').length;
+  for (const replay of [[], ['merge']]) await t.test(replay.length ? '作废后中断' : '变红', async t => {
+    const f = setup(t, { policy: true, answers: [block(), block()], checks: { [url]: ['pass', 'fail', ...replay.length ? ['fail'] : [], 'fail', 'pass'].map(list) } });
+    const result = await f.go({ fix: [() => { assert.deepEqual([merges(f), f.w.artifact('develop').approval], [0, null]); return f.work()(); }] }, { replay });
+    assert.deepEqual([result.end, result.times('fix'), result.times('approve'), merges(f)], ['done', 1, 0, 1]);
+    assert.match(result.cards('fix')[0].text, /GitHub 检查没通过[\s\S]*CI：没通过/);
+    assert.equal(result.path[result.path.indexOf('fix') - 4], 'github-checks');
+  });
+  await t.test('又在跑', async t => {
+    const f = setup(t, { policy: true, answers: [block()], checks: { [url]: ['pass', 'pending', 'pending', 'pass'].map(list) } }), result = await f.go({});
+    assert.deepEqual([result.end, result.times('merge'), result.times('github-checks'), result.times('fix'), result.times('approve'), merges(f)], ['done', 2, 2, 0, 0, 1]);
+  });
 });
 
 test('核验结果格式不对时在同一会话里请它改正一次；仍不对这一步失败，不当作通过', async t => {
@@ -182,7 +218,8 @@ test('设备验收：不行就退回修改，新提交要重新验收', async t 
 
 test('交付成员：从交接提交开分支，门禁后交出 memberReady，退回修改后 attempt 加一，合并后只读核实', async t => {
   const deliver = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: {}, status: {} };
-  const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })], runs: { [DELIVERY]: deliver } });
+  const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })], runs: { [DELIVERY]: deliver },
+    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '只做 app 里的五种型号', deliveryRequirement: 'api 加字段，app 支持五种型号' } });
   f.repo.git('checkout', '--quiet', '-b', 'work');
   const head = f.repo.commit('冻结工作树里的改动');
   const ref = `refs/heads/delivery/${DELIVERY}/${head}`;
@@ -195,6 +232,12 @@ test('交付成员：从交接提交开分支，门禁后交出 memberReady，�
   const result = await f.go(answers, { inputs });
   assert.deepEqual([result.end, result.commit, result.times('preview'), result.times('approve'), result.times('merge')], ['delivered', 'e'.repeat(40), 0, 0, 0]);
   const [first, second] = seen;
+  // 核验者两段都拿到：整单需求只作背景，本仓分工定范围；复核时也一样。
+  for (const { prompt } of f.w.read().prompts) {
+    assert.match(prompt, /整单需求：[\s\S]*只作背景[\s\S]*api 加字段，app 支持五种型号[\s\S]*本仓分工：[\s\S]*判定范围的依据[\s\S]*只做 app 里的五种型号/);
+    assert.match(prompt, /只对本仓分工范围内应做的事判定 `wordDeviations`[\s\S]*没有违背整单目标和机主在根会话里的原话。明确归其他成员仓的工作不算本仓偏离/);
+  }
+  assert.match(f.w.read().prompts[0].prompt, /应有数量只数本仓分工范围内的/);
   assert.deepEqual([first.v, first.source, first.delivery, first.runId, first.projectId, first.repo, first.pr.number, first.base, first.head, first.method], [1, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', head, 'squash']);
   assert.deepEqual([first.attempt, first.cleanVerify, first.openCounterexamples.length, first.declinedReason, first.ownerDecisions], [1, false, 1, '到不了', { head, items: [], unknown: [] }]);
   assert.deepEqual([second.attempt, second.cleanVerify, second.openCounterexamples, second.declinedReason, second.checks.githubHead], [2, true, [], '', second.head]);

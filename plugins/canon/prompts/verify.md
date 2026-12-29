@@ -29,14 +29,14 @@
 ```canon-verify
 {
   "mainPath": { "status": "verified", "summary": "在真实入口跑了什么命令，看到什么结果；没验到就写 unverified 和原因", "screenshots": ["/绝对路径.png"] },
-  "wordDeviations": [{ "id": "W1", "quote": "机主原话或确认过的要求", "expectedCount": 5, "actualCount": 3, "detail": "偏离或漏做的事实" }],
-  "counterexamples": [{ "id": "C1", "title": "一句话", "location": "文件:行", "trigger": "不靠故障注入就能到达的具体输入或时序，或写盘失败导致静默错乱的路径", "consequence": "用户能感知的错误结果、丢数据、越权或静默吞错", "baseline": "在 base 提交上怎样对照，证明是这次新增的" }],
+  "wordDeviations": [{ "id": "{{nextW}}", "quote": "机主原话或确认过的要求", "expectedCount": 5, "actualCount": 3, "detail": "偏离或漏做的事实" }],
+  "counterexamples": [{ "id": "{{nextC}}", "title": "一句话", "location": "文件:行", "trigger": "不靠故障注入就能到达的具体输入或时序，或写盘失败导致静默错乱的路径", "consequence": "用户能感知的错误结果、丢数据、越权或静默吞错", "baseline": "在 base 提交上怎样对照，证明是这次新增的" }],
   "recordOnly": [{ "title": "一句话", "location": "文件:行", "note": "说明" }]
 }
 ```
 
 - `mainPath`：从用户真正会走的入口跑，不能只跑单测就写 verified。前端视觉改动要给运行态截图；给不出就在 summary 写明缺图的原因。
-- `wordDeviations`：只收与机主原话或确认要求对不上的事实，`quote` 必须能在上面的需求或机主的消息里找到。数不出数量时两个 Count 写 null。
+- `wordDeviations`：只收与机主原话或确认要求对不上的事实，`quote` 必须能在上面的需求或机主的消息里找到。数不出数量时两个 Count 写 null。上面分开给了整单需求与本仓分工时，只收本仓分工范围内的，明确归其他成员仓的工作不写进来。
 - `counterexamples`：`trigger`、`consequence`、`baseline` 三样都要有实据。缺任何一样，流程会自动把它降为只留档。
 - `recordOnly`：既有的老问题、低频无害的边角、中长期重构建议都放这里，它们不会让作者返工。
 {{resolutions}}

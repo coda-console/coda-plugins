@@ -40,7 +40,7 @@ test('两个仓：给出交接命令，一张卡批准，串行合并并逐项�
   const result = await f.go({ collect: [register('run-api\ncoda://workflow-runs/run-app')], approve: [{ choice: 'approve', options: { o_0_0: true } }, { choice: 'approve', options: { o_0_0: true, o_1_0: true }, inputs: { i_0_0_0: '新接口' } }] });
   assert.equal(result.end, 'done');
   const [collect] = result.cards('collect'), ref = `refs/heads/delivery/${RUN}/${sha('a')}`;
-  for (const part of [`push --force-with-lease=${ref}: origin ${sha('a')}:${ref}`, 'workflow="develop"', `"handoffRef":"${ref}"`, `"handoffHead":"${sha('a')}"`, `"delivery":"${RUN}"`, '"base":"main"', '"title":"跨仓需求"']) assert.ok(collect.text.includes(part), part);
+  for (const part of [`push --force-with-lease=${ref}: origin ${sha('a')}:${ref}`, 'workflow="develop"', 'message="<本仓分工：', `"handoffRef":"${ref}"`, `"handoffHead":"${sha('a')}"`, `"delivery":"${RUN}"`, '"base":"main"', '"title":"跨仓需求"']) assert.ok(collect.text.includes(part), part);
   assert.equal(collect.choices.register.length, 7);
   assert.match(result.cards('approve')[1].text, /还缺文字（\[1\] api: 部署 的「更新说明」）/);
   assert.deepEqual(result.cards('approve')[0].choices.approve.map(o => [o.id, o.name]), [['o_0_0', '[1] api: 部署'], ['o_1_0', '[2] app: 预览']]);
@@ -232,6 +232,23 @@ test('超过 12 个合并后流程先分页，单卡至多 12 项，最后一张
   assert.deepEqual([...result.cards('configure').map(card => card.choices.save.length), result.cards('approve').length, result.cards('approve')[0].choices.approve.length], [12, 1, 1, 0]);
   assert.match(result.cards('approve')[0].text, /合并后运行：流程 2、流程 12/);
   assert.deepEqual(f.ran.map(run => run.only), ['["flow-2"]', '["flow-12"]']);
+});
+
+test('签署落盘后中断、重跑「记下签署」：照原来的签署去合并，分页选的不丢，不重新请人批准', async t => {
+  const list = Array.from({ length: 14 }, (_, i) => ({ id: `flow-${i}`, name: `流程 ${i}`, default: i === 3 })), one = { inputs: { title: 'x', expected: 'api' }, replay: ['approval'] };
+  const paged = setup(t, { members: [ready('api')], joiners: { 'p-api': list } });
+  const result = await paged.go({ collect: [register('run-api')], configure: [{ choice: 'save', options: { o_0_2: true } }, { choice: 'save', options: { o_0_13: true } }], approve: [{ choice: 'approve' }] }, one);
+  assert.deepEqual([result.end, result.times('configure'), result.times('approve'), paged.merges(), paged.ran.map(run => run.only)], ['done', 2, 1, ['api'], ['["flow-2"]', '["flow-13"]']]);
+  assert.match(result.merged, /你批准/);
+  const auto = setup(t, { members: [ready('api')], policy: true, joiners: { 'p-api': list } });
+  const signed = await auto.go({ collect: [register('run-api', clear)] }, one);
+  assert.deepEqual([signed.end, signed.times('approve'), auto.merges(), auto.ran.map(run => run.only)], ['done', 0, ['api'], ['["flow-3"]']]);
+  // 重放「暂不合并」仍是退回登记，不会当成批准。
+  const stopped = setup(t, { members: [ready('api')], joiners: { 'p-api': list } });
+  const left = await stopped.go({ collect: [register('run-api'), { choice: 'stop' }], configure: [{ choice: 'save' }, { choice: 'save' }], approve: [{ choice: 'stop' }] }, one);
+  assert.deepEqual([left.end, stopped.merges()], ['stopped', []]);
+  // 重放也只认机主本人。
+  await assert.rejects(setup(t, { members: [ready('api')] }).go({ collect: [register('run-api')], approve: [{ choice: 'approve', ...agent }] }, one), /只认机主本人/);
 });
 
 test('统一设备验收绑定本阶段的提交：不行退回登记，再登记要重新验收', async t => {

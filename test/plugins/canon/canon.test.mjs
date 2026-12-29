@@ -8,7 +8,7 @@ import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/pro
 import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { activate, deactivate } from '../../../plugins/canon/main.mjs';
 import { currentPolicy, mergePolicy } from '../../../plugins/canon/scripts/policy.mjs';
-import { isClean, openText, pickReviewer, readBlock, recordText, selfReported, settle } from '../../../plugins/canon/scripts/verify-lib.mjs';
+import { isClean, openText, pickReviewer, readBlock, recordText, selfReported, settle, usedIds } from '../../../plugins/canon/scripts/verify-lib.mjs';
 import { later, PLUGIN, repository, world } from './engine.mjs';
 
 const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8')), lock = JSON.parse(readFileSync(join(PLUGIN, 'package-lock.json'), 'utf8'));
@@ -108,10 +108,27 @@ test('窄复核：上次没解的逐条判，漏判按格式错误；编号不�
   assert.match(readBlock(block(found({ resolutions: [{ id: 'W1', status: 'resolved', evidence: '有了' }, { id: 'C1', status: 'maybe', evidence: 'x' }] })), earlier).errors.join(), /C1[\s\S]*C2/);
   const second = settle(found({ counterexamples: [{ ...counter, title: '新的' }], resolutions: [{ id: 'W1', status: 'resolved', evidence: '有了' }, { id: 'C1', status: 'resolved', evidence: '好了' }, { id: 'C2', status: 'open', evidence: '还在' }] }), first);
   assert.deepEqual([second.wordDeviations, second.counterexamples.map(c => [c.id, c.title])], [[], [['C2', '第二个'], ['C3', '新的']]]);
+  // 没判 resolved 的留着；列出来的每一条都算新的，撞了旧编号也不会被丢掉。
   const waived = { ...first, wordDeviations: [], waived: first.wordDeviations };
-  assert.deepEqual(settle(found({ wordDeviations: [{ id: 'W1', quote: '五种', detail: '漏了' }] }), waived).wordDeviations, []);
+  const third = settle(found({ wordDeviations: [{ id: 'W1', quote: '保留旧数据', detail: '清空了' }], counterexamples: [{ ...counter, id: 'C1', title: '又一个' }], resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] }), waived);
+  assert.deepEqual([third.wordDeviations.map(w => [w.id, w.quote]), third.waived.map(w => w.id), third.counterexamples.map(c => [c.id, c.title])], [[['W2', '保留旧数据']], ['W1'], [['C2', '第二个'], ['C3', '又一个']]]);
   const verify = { head: 'a', wordDeviations: [], counterexamples: [] };
   assert.deepEqual([isClean({ verify, head: 'a' }), isClean({ verify, head: 'b' }), isClean({ verify: null, head: 'a' }), isClean({ verify: { ...verify, counterexamples: [counter] }, head: 'a' })], [true, false, false, false]);
+});
+
+test('新条目不能用以前的编号：没解的、放行过的、已经解决的都算占用，同一数组里也不能重复', () => {
+  const previous = { wordDeviations: [], counterexamples: [{ id: 'C2' }], waived: [{ id: 'W1' }], numbered: { W: 2, C: 2 } };
+  assert.deepEqual(usedIds(null), []);
+  assert.deepEqual(usedIds(previous).sort(), ['C1', 'C2', 'W1', 'W2']);
+  assert.deepEqual(usedIds({ wordDeviations: [], counterexamples: [], waived: [{ id: 'W1' }] }), ['W1'], '没有计数时按条目算');
+  const word = id => ({ id, quote: '保留旧数据', detail: '清空了' }), resolutions = [{ id: 'C2', status: 'resolved', evidence: '好了' }];
+  const errors = (over, earlier = previous.counterexamples, reserved = usedIds(previous)) => readBlock(block(found({ resolutions, ...over })), earlier, reserved).errors;
+  for (const id of ['W1', 'W2', ' W1 ', 'C1']) assert.match(errors({ wordDeviations: [word(id)] }).join(), /wordDeviations\[0\]\.id 的编号 \w+ 已经被以前的条目占用/, id);
+  for (const id of ['C1', 'C2']) assert.match(errors({ counterexamples: [{ ...counter, id }] }).join(), /counterexamples\[0\]\.id 的编号 C\d 已经被以前的条目占用/, id);
+  assert.match(errors({ counterexamples: [{ ...counter, id: 'C2' }] }, previous.counterexamples, undefined).join(), /C2 已经被以前的条目占用/, '两个参数时没解的也算占用');
+  assert.match(errors({ wordDeviations: [word('W3'), word('W3')] }).join(), /wordDeviations\[1\]\.id 的编号 W3 在这个数组里重复了/);
+  assert.deepEqual(errors({ wordDeviations: [word('W3'), word(''), word(undefined)], counterexamples: [{ ...counter, id: 'C3' }] }), []);
+  assert.deepEqual(readBlock(block(found({ wordDeviations: [word('W1')] }))).errors, [], '首次核验没有占用的编号');
 });
 
 test('自报一节的读取与核验者的选择', () => {

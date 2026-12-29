@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { closeFences } from './details.mjs';
+import { checksProblem } from './github-checks.mjs';
 import { defaults, missingText, pagesOf, ticked } from './hooks.mjs';
 import { ownerDecisions } from './owner-decisions.mjs';
 import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
@@ -221,8 +222,10 @@ switch (action) {
     const drift = [before.state !== 'OPEN' && `状态 ${before.state}`, ...prDrift(before, expected())].filter(Boolean);
     if (drift.length) fail(`PR ${state.pr} 与批准的不符，没有合并：${drift.join('；')}`);
     if (queued(before)) fail(`PR ${state.pr} 已在合并队列里或开了自动合并：等 GitHub 合并后恢复运行，会从这一步核实。`);
-    // 签署后策略到期或清掉了：重新签署，这时会出批准卡。
-    if (state.approval.by === 'merge-policy' && !currentPolicy()?.until) { output('route', 'sign'); break; }
+    // 签署不在（作废后中断、重跑这一步）或不是这个提交的：重新签署，绝不直接合并。
+    // 自动签署后可能隔了很久：策略到期或清掉就重新签署（这时会出批准卡）；GitHub 检查变红或又在跑，就回到检查门禁再等一次，没过照常交回修改。
+    const lapse = state.approval?.head !== state.head ? 'sign' : state.approval.by !== 'merge-policy' ? '' : !currentPolicy()?.until ? 'sign' : checksProblem(state.pr) && 'checks';
+    if (lapse) { save({ approval: null }); output('route', lapse); break; }
     const done = spawnSync('gh', ['pr', 'merge', state.pr, '--repo', parsePrUrl(state.pr).repo, `--${mergeMethod()}`, '--match-head-commit', state.head, '--delete-branch'], { encoding: 'utf8', env: ownEnv() });
     process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
     const after = viewPr(state.pr);

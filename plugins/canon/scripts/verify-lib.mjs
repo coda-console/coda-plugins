@@ -20,9 +20,13 @@ export function pickReviewer({ picked, reviewers = {}, impl, session }) {
 // 汇报里「### 自报未做与未验」那一节的正文，没有这一节或没写字是空串。
 export const selfReported = report => (/^### 自报未做与未验[ \t]*\r?\n([\s\S]*?)(?=^#{1,3} |$(?![\s\S]))/m.exec(report ?? '')?.[1] ?? '').trim();
 
-// 回复里最后一个 canon-verify 代码块。earlier 是上次没解的条目（窄复核），每条都要在 resolutions 里判一次。
+// 这次运行里用过的编号：没解的、机主放行过的，以及已经解决、只剩计数的。新条目一律不能再用，否则分不清说的是哪一条。
+export const usedIds = previous => previous ? [...new Set([...['wordDeviations', 'counterexamples', 'waived'].flatMap(key => (previous[key] ?? []).map(item => item.id)),
+  ...['W', 'C'].flatMap(prefix => Array.from({ length: previous.numbered?.[prefix] ?? 0 }, (_, i) => `${prefix}${i + 1}`))])] : [];
+
+// 回复里最后一个 canon-verify 代码块。earlier 是上次没解的条目（窄复核），每条都要在 resolutions 里判一次；reservedIds 是新条目不能用的编号，earlier 的自动算在内。
 // 错误逐项列出，用来请核验者在同一会话里改正。缺 trigger、consequence、baseline 的反例不是格式错误：sift 把它降级。
-export function readBlock(answer, earlier = []) {
+export function readBlock(answer, earlier = [], reservedIds = []) {
   const block = [...String(answer ?? '').matchAll(/^```canon-verify[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm)].at(-1);
   if (!block) return { errors: ['回复末尾没有 canon-verify 代码块'] };
   let value;
@@ -37,12 +41,22 @@ export function readBlock(answer, earlier = []) {
     if (!Array.isArray(value[key])) errors.push(`${key} 须是数组，没有就写 []`);
     else value[key].forEach((item, i) => isObject(item) ? check(item, `${key}[${i}]`) : errors.push(`${key}[${i}] 须是对象`));
   };
+  const reserved = new Set([...reservedIds, ...earlier.map(item => item.id)]);
+  const unused = () => { const seen = new Set(); return ({ id }, at) => {
+    const own = words(id);
+    if (!own) return;
+    need(!reserved.has(own), `${at}.id 的编号 ${own} 已经被以前的条目占用：新发现保留内容、换一个没用过的编号；说的就是以前那一条，就从这里去掉，上次没解的只在 resolutions 里判`);
+    need(!seen.has(own), `${at}.id 的编号 ${own} 在这个数组里重复了，每条各用一个编号`);
+    seen.add(own);
+  }; };
+  const freshWord = unused(), freshCounter = unused();
   each('wordDeviations', (w, at) => {
+    freshWord(w, at);
     need(isText(w.quote), `${at}.quote 须引机主原话或确认要求`);
     need(isText(w.detail), `${at}.detail 须写偏离或漏做的事实`);
     need(isCount(w.expectedCount) && isCount(w.actualCount), `${at} 的 expectedCount、actualCount 须是非负整数或 null`);
   });
-  each('counterexamples', (c, at) => need(isText(c.title), `${at}.title 须非空`));
+  each('counterexamples', (c, at) => { freshCounter(c, at); need(isText(c.title), `${at}.title 须非空`); });
   each('recordOnly', (r, at) => need(isText(r.title), `${at}.title 须非空`));
   if (earlier.length) {
     const judged = Array.isArray(value.resolutions) ? value.resolutions : [];
@@ -68,16 +82,15 @@ export function sift({ mainPath, wordDeviations, counterexamples, recordOnly }) 
   };
 }
 
-// 一次核验落成的结论。previous 是上一次的（没有是首次核验）：上次没解的只在明确判 resolved、且没再列出时才算解决；机主放行过的（waived）不再算偏离。
-// 新条目接着原来的编号往下排，编号不重复；只留档的跨次累计。
+// 一次核验落成的结论。previous 是上一次的（没有是首次核验）：上次没解的只在明确判 resolved 时才算解决；机主放行过的（waived）原样留着，不算偏离。
+// 列出来的每一条都算新条目，接着原来的编号往下排，绝不因为编号相同就丢掉（撞号由 readBlock 拦下）；只留档的跨次累计。
 export function settle(value, previous = null) {
   const found = sift(value), waived = previous?.waived ?? [], judged = new Map((value.resolutions ?? []).map(r => [r?.id, r]));
   const merge = (key, prefix) => {
-    const earlier = previous?.[key] ?? [], known = [...earlier, ...key === 'wordDeviations' ? waived : []].map(item => item.id);
     let last = previous?.numbered?.[prefix] ?? 0;
-    const open = earlier.filter(({ id }) => judged.get(id)?.status !== 'resolved' || value[key].some(item => item.id === id))
+    const open = (previous?.[key] ?? []).filter(({ id }) => judged.get(id)?.status !== 'resolved')
       .map(item => ({ ...item, ...judged.get(item.id)?.evidence && { evidence: words(judged.get(item.id).evidence) } }));
-    const fresh = found[key].filter(({ id }) => !previous || !known.includes(id)).map(item => ({ ...item, id: `${prefix}${++last}` }));
+    const fresh = found[key].map(item => ({ ...item, id: `${prefix}${++last}` }));
     return [[...open, ...fresh], last];
   };
   const [wordDeviations, W] = merge('wordDeviations', 'W'), [counterexamples, C] = merge('counterexamples', 'C');

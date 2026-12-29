@@ -60,7 +60,7 @@ else if (args[1] === 'create') {
   world.prs[url] = { url, number, state: 'OPEN', branch: value('--head'), title: value('--title'), body: readFileSync(value('--body-file'), 'utf8'), baseRefName: value('--base'), baseRefOid: 'b'.repeat(40), mergeCommit: null, mergeable: 'MERGEABLE' };
   save(); say(url);
 } else if (args[1] === 'edit') { world.prs[args[2]].body = readFileSync(value('--body-file'), 'utf8'); save(); }
-else if (args[1] === 'checks') { const checks = world.checks[args[2]] ?? [{ name: 'test', bucket: 'pass', state: 'SUCCESS' }]; say(checks); process.exit(checks.some(c => c.bucket === 'fail') ? 1 : 0); }
+else if (args[1] === 'checks') { let checks = world.checks[args[2]] ?? [{ name: 'test', bucket: 'pass', state: 'SUCCESS' }]; if (Array.isArray(checks[0])) { const queue = checks; checks = queue[0]; if (queue.length > 1) { queue.shift(); save(); } } say(checks); process.exit(checks.some(c => c.bucket === 'fail') ? 1 : 0); }
 else if (args[1] === 'merge') {
   const url = /^http/.test(args[2]) ? args[2] : 'https://' + value('--repo') + '/pull/' + args[2], pr = live(world.prs[url]);
   if (world.merge === 'fail') no('merge failed');
@@ -113,7 +113,8 @@ export function repository(w) {
 
 const text = value => value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 // 走一条流程，直到结束事件。answers[任务] 是答复或 (任务) => 答复，一个任务出几次就给几项的数组；actions[动作或节点] 是 (参数) => 输出，抛错就走错误边界。
-export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, limit = 400 } = {}) {
+// replay 里的脚本步骤第一次走到时跑两遍、丢掉第一遍的输出：状态已落盘、输出还没记下就中断，恢复后重跑这一步。gh pr checks 的替身给的是列表的列表时，每读一次用掉一项，最后一项留着。
+export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], limit = 400 } = {}) {
   const { root, problem } = await readWorkflow(readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8'), name);
   assert.ok(!problem, problem);
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
@@ -122,7 +123,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
   const context = { inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'claude-sdk', model: 'opus', effort: 'high' }, sessionAgentImpl: 'claude-sdk' } } } };
   const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluateTyped(raw.slice(1), { ...context, ...local }) : raw;
   const render = (raw, local = {}) => String(raw ?? '').replace(/\{\{([\s\S]*?)\}\}/g, (_, expression) => text(value(`=${expression}`, local)));
-  const asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
+  const interrupted = new Set(replay), asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
 
   const answerOf = (node, local) => {
     const card = { id: node.id, name: node.name, text: render(node.documentation?.[0]?.text, local), owner: node.assignee === 'user',
@@ -157,7 +158,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
       path.push(node.id);
       let from = node;
       try {
-        if (node.$type === 'bpmn:ScriptTask') context[node.id] = await script(node);
+        if (node.$type === 'bpmn:ScriptTask') { if (interrupted.delete(node.id)) await script(node); context[node.id] = await script(node); }
         else if (['bpmn:ServiceTask', 'bpmn:CallActivity'].includes(node.$type)) context[node.id] = act(node);
         else if (node.$type === 'bpmn:SubProcess') context[node.id] = await scope(node);
         else if (node.$type === 'bpmn:UserTask' && node.loopCharacteristics) context[node.id] = value(node.loopCharacteristics.inputCollection).map((item, i) => answerOf(node, { loopCounter: i + 1, [node.loopCharacteristics.inputElement]: item }));

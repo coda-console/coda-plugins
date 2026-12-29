@@ -435,6 +435,7 @@ PR：{{pr.url}}
     <exclusiveGateway id="after-merge" name="合并了吗" default="merge-sync" />
     <sequenceFlow id="merge-fix" sourceRef="after-merge" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=merge.route = "fix"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-resign" sourceRef="after-merge" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=merge.route = "sign"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="merge-checks" sourceRef="after-merge" targetRef="github-checks"><conditionExpression xsi:type="tFormalExpression">=merge.route = "checks"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-sync" sourceRef="after-merge" targetRef="sync-local" />
 
     <!-- 宿主快进本机托管克隆：跳过或出错都不影响已完成的合并，结果写进结束输出。 -->

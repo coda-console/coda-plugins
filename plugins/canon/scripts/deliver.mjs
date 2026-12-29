@@ -93,13 +93,13 @@ function contextText() {
         const ref = `refs/heads/delivery/${runId}/${m.head}`;
         const inputs = { ...env.TITLE && { title: env.TITLE }, delivery: runId, handoffRef: ref, handoffHead: m.head, base: m.baseRef || '', ...plan.reviewer && { reviewer: plan.reviewer } };
         lines.push(`- **${m.mount}**（${m.repo}）${m.head}`, `  1. 推送：\`git -C "${m.mount}" push --force-with-lease=${ref}: origin ${m.head}:${ref}\`（引用已指向这个提交也算成功，指向别的就停下交用户）`,
-          `  2. 发起：workflow_run(project=${JSON.stringify(m.projectId)}, workflow="develop", inputs=${JSON.stringify(inputs)})`);
+          `  2. 发起：workflow_run(project=${JSON.stringify(m.projectId)}, workflow="develop", message="<本仓分工：这个仓要做哪些、哪些归别的仓>", inputs=${JSON.stringify(inputs)})`);
       }
       lines.push('', '成员返工出了新提交时：核实原工作树没有额外改动，再把它快进到成员交出的提交，然后「重新扫描」。登记只认与盘面一致的提交，不要强制重置。');
     }
     if (!blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
   } else if (mode === 'plain') lines.push('这不是多仓环境的会话：请在各项目分别发起 canon 的 develop，inputs 带 '
-    + `delivery="${runId}" 与 title，等它们停在「待交付」再登记。别的项目的成员只合并，不跑合并后流程；要跑请从多仓环境的会话发起交付。`);
+    + `delivery="${runId}" 与 title，message 写本仓分工，等它们停在「待交付」再登记。别的项目的成员只合并，不跑合并后流程；要跑请从多仓环境的会话发起交付。`);
   else lines.push(`读取冻结环境失败，不能登记，也不能按没有改动结束：${ledger.error}\n排查后选「重新扫描」。`);
   if (ledger.members.length) lines.push('', '### 已登记', ...ledger.members.map(({ id, name, ready, merge, stale: old }) =>
     `- ${name} ${ready.pr.url}（运行 ${id}，attempt ${ready.attempt}，${short(ready.head)}）${merge ? `已合并 ${merge.oid}` : old ? `须交出新版本：${old.reason}` : ''}`));
@@ -299,7 +299,8 @@ switch (action) {
   case 'sign': {
     const members = stageMembers(), options = cardOptions(members), policy = currentPolicy(), blocks = policy?.until ? autoBlocks(members, ticked(options, defaults(options)).missing) : [];
     if (policy?.until && !blocks.length) { output('route', 'auto'); break; }
-    if (!holds(ledger.sign)) save({ sign: bind({ pages: [] }) });
+    // 要重新出卡，之前的签署就不算了：「记下签署」凭它认出是不是重放。
+    if (!holds(ledger.sign)) save({ sign: bind({ pages: [] }), approval: null });
     const pages = pagesOf(options), done = ledger.sign.pages.length;
     if (pages.length > 1 && done < pages.length) {
       outputs({ route: 'page', page: done, options: await checked(pages[done]), body: `合并后要跑哪些流程（第 ${done + 1}/${pages.length} 页，共 ${options.length} 项，[编号] 是成员的合并顺序）。都选好后在一张卡上统一批准。${ledger.sign.feedback ? `\n\n**${ledger.sign.feedback}**` : ''}` });
@@ -318,15 +319,20 @@ switch (action) {
   }
   // 签署落盘：谁批的、覆盖哪些提交、每个成员合并后跑什么。自动签署在这里再判一次策略。
   case 'approval': {
-    const members = stageMembers(), options = cardOptions(members), auto = env.AUTO === 'true', given = auto ? defaults(options) : answer;
+    const members = stageMembers(), options = cardOptions(members), auto = env.AUTO === 'true', by = auto ? 'merge-policy' : 'user', given = auto ? defaults(options) : answer;
     if (!auto && !byOwner(given)) fail('批准交付只认机主本人的答复');
+    // 签署已落盘、出口还没记下就中断后重放：照原出口去合并，不重复记签署。合并前仍会逐项核对。
+    if (given.choice !== 'stop' && holds(ledger.approval) && ledger.approval.by === by && members.every(m => m.selected)) { output('route', 'merge'); break; }
     if (given.choice === 'stop') { collect(`用户选了暂不合并。${note ? `\n${note}` : ''}`, { deferred: true }); break; }
     if (auto && !currentPolicy()?.until) { output('route', 'sign'); break; }
-    const { picked, missing } = !auto && pagesOf(options).length > 1 ? { picked: ledger.sign.pages.flat(), missing: [] } : ticked(options, given);
+    const paged = !auto && pagesOf(options).length > 1;
+    // 分页选的不在了或不是这一版的：回去重新选，不能当作什么都没选。
+    if (paged && !holds(ledger.sign)) { output('route', 'sign'); break; }
+    const pages = paged ? ledger.sign.pages : null, { picked, missing } = paged ? { picked: pages.flat(), missing: [] } : ticked(options, given);
     if (missing.length) { ledger.sign.feedback = `没有批准：勾上的流程还缺文字（${missingText(missing)}）。请补上或取消勾选。`; save(); output('route', 'sign'); break; }
     byMember(members, picked).forEach((hooks, i) => { members[i].selected = hooks.map(hook => ({ ...hook, state: 'pending' })); });
-    for (const m of members) m.approvedBy = auto ? 'merge-policy' : 'user';
-    save({ approval: bind({ by: auto ? 'merge-policy' : 'user' }), sign: null });
+    for (const m of members) m.approvedBy = by;
+    save({ approval: bind({ by, ...paged && { pages } }), sign: null });
     output('route', 'merge');
     break;
   }

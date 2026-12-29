@@ -1,4 +1,4 @@
-// 等 PR 的 GitHub 检查跑完（scripts/github-checks.mjs 直接运行，develop.bpmn「等 GitHub 检查」），以及不等待地读一次（deliver.mjs 自动签署前）。
+// 等 PR 的 GitHub 检查跑完（scripts/github-checks.mjs 直接运行，develop.bpmn「等 GitHub 检查」），以及不等待地读一次（deliver.mjs 自动签署前，以及两条流程自动签署后、合并前）。
 // 检查还没登记时等 120 秒，仍没有就按没有 CI 通过。
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
