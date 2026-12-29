@@ -95,6 +95,13 @@ export function integrityOf({ call, why }, name, version) {
   throw new Error(`读取 ${name}@${version} 失败：${problem}`);
 }
 
+// 回执里的运行编号：正整数或非空文字；别的（没有、null）不能写进回执。
+export function runId(source) {
+  const id = source?.databaseId;
+  if (Number.isSafeInteger(id) && id > 0 || typeof id === 'string' && id.trim()) return String(id).trim();
+  throw new Error(`发布运行没有有效的编号：${JSON.stringify(id) ?? '没有 databaseId'}`);
+}
+
 export async function waitRelease({ commit, packages = '', cwd = process.cwd(), run = spawnSync, sleep = delay, now = Date.now,
   intervalMs = INTERVAL_MS, timeoutMs = TIMEOUT_MS, log = console.log }) {
   if (!SHA.test(commit ?? '')) throw new Error(`commit 须是 40 位小写提交号：${JSON.stringify(commit)}`);
@@ -170,7 +177,7 @@ export async function waitRelease({ commit, packages = '', cwd = process.cwd(), 
         let source = succeeded.find(entry => versionAt(entry.headSha, target.package) === target.version);
         if (integrity && !source) source = olderRun(target);
         if (integrity && source) {
-          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: String(source.databaseId) });
+          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: runId(source) });
           log(`${spec(target)} 已发布（运行 ${link(source.databaseId)}）`);
           continue;
         }
@@ -205,4 +212,8 @@ export async function main(env = process.env, options = {}) {
     ? `${receipts.map(({ package: name, version }) => `- ${name}@${version} 已发布`).join('\n')}\n` : '没有要发布的版本\n');
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+// 直接运行时才执行。启动路径可能是符号链接；被 import() 时 argv[1] 也可能不存在，都按不是直接运行。
+function direct() {
+  try { return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; }
+}
+if (direct()) await main();

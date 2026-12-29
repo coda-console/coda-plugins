@@ -159,7 +159,7 @@ test('a regex right after a condition is a regex: its brackets and comment marks
     assert.deepEqual(migrationBlocks(scanSource(text)), ['migrate() { return one; }'], head);
   }
   // 调用与分组的括号后面仍是除号，名叫 if 的方法也是。
-  for (const text of ['x = (a + b) / 2; // 说明 /', 'x = f(a) / g(b) / 2; /* 说明 */', 'x = box.if(a) / 2; // 说明 /', 'if (a) { x = (b) / 2; } // 说明 /']) {
+  for (const text of ['x = (a + b) / 2; // 说明 /', 'x = f(a) / g(b) / 2; /* 说明 */', 'x = box.if(a) / 2; // 说明 /', 'x = box.#if(a) / b / 2; // 说明 /', 'x = this.#while(a) / 2; /* 说明 */ y = 1 / 2;', 'if (a) { x = (b) / 2; } // 说明 /']) {
     const { code } = scanSource(text);
     assert.ok(!code.includes('说明') && code.trimEnd().endsWith(text.includes('{') ? '}' : ';'), code);
   }
@@ -174,6 +174,14 @@ test('the script still runs when it is started through a symlink', t => {
   const done = spawnSync(process.execPath, [link], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, CHECK_BASE: '', CHECK_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '' } });
   assert.equal(done.status, 0, done.stderr);
   assert.equal(readFileSync(output, 'utf8'), 'approvalReason=\n');
+});
+
+test('importing the script does not run it, even when argv[1] is not a file', () => {
+  const url = new URL('../scripts/approval-check.mjs', import.meta.url).href;
+  for (const path of ['"/没有/这个文件.mjs"', 'undefined']) {
+    const done = spawnSync(process.execPath, ['--input-type=module', '-e', `process.argv[1] = ${path}; const { main } = await import(${JSON.stringify(url)}); console.log(typeof main);`], { encoding: 'utf8' });
+    assert.deepEqual([done.status, done.stdout], [0, 'function\n'], done.stderr);
+  }
 });
 
 test('files that are migrations by their path count, tests and notes do not', t => {

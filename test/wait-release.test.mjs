@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { workflowProblem } from '@coda-console/protocol/workflow';
-import { main, TIMEOUT_MS, waitRelease } from '../scripts/wait-release.mjs';
+import { main, runId, TIMEOUT_MS, waitRelease } from '../scripts/wait-release.mjs';
 import { gitRepo } from './helpers/git-repo.mjs';
 
 const manifest = (name, version, more = {}) => ({ name: `@coda-console/${name}`, version, publishConfig: { access: 'public' }, ...more });
@@ -248,6 +248,24 @@ test('the script still runs when it is started through a symlink', t => {
   const done = spawnSync(process.execPath, [link], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, WAIT_COMMIT: 'not-a-sha' } });
   assert.equal(done.status, 1);
   assert.match(done.stderr, /commit 须是 40 位小写提交号/);
+});
+
+test('importing the script does not run it, even when argv[1] is not a file', () => {
+  const url = new URL('../scripts/wait-release.mjs', import.meta.url).href;
+  for (const path of ['"/没有/这个文件.mjs"', 'undefined']) {
+    const done = spawnSync(process.execPath, ['--input-type=module', '-e', `process.argv[1] = ${path}; const { main } = await import(${JSON.stringify(url)}); console.log(typeof main);`], { encoding: 'utf8' });
+    assert.deepEqual([done.status, done.stdout], [0, 'function\n'], done.stderr);
+  }
+});
+
+test('a run without a usable id never becomes a receipt', async t => {
+  assert.deepEqual([7, '7', ' 7 '].map(databaseId => runId({ databaseId })), ['7', '7', '7']);
+  for (const source of [undefined, null, {}, ...[undefined, null, 0, -1, 1.5, NaN, '', '  ', {}, true].map(databaseId => ({ databaseId }))]) assert.throws(() => runId(source), /没有有效的编号/);
+  const { repo, commit } = release(t);
+  for (const id of [undefined, null]) {
+    const w = world(t, { repo, rounds: [[{ ...run(1, commit), databaseId: id }]], published: () => ALL });
+    await assert.rejects(waitRelease({ commit, intervalMs: 1000, ...w.options }), /连续 5 次查不成.*没有有效的编号/);
+  }
 });
 
 test('the workflow publishes outcome and receipts and joins no hook', async () => {

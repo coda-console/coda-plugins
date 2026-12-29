@@ -81,8 +81,8 @@ export function scanSource(text) {
       emit(token);
       if (word) { [before, last] = [last, word]; }
       else if (!space) {
-        // for await (…) 看再前一个词；.if(…) 是方法调用，不是条件。
-        if (other === '(') parens.push(CONDITION.test(last) ? before !== '.' : last === 'await' && before === 'for');
+        // for await (…) 看再前一个词；.if(…) 与私有的 #if(…) 是方法，不是条件。
+        if (other === '(') parens.push(CONDITION.test(last) ? before !== '.' && before !== '#' : last === 'await' && before === 'for');
         [before, last] = [last, other === ')' && parens.pop() ? '' : other];
         depth += other === '{' ? 1 : other === '}' ? -1 : 0;
       }
@@ -291,4 +291,8 @@ export function main(env = process.env, cwd = process.cwd()) {
   console.log(`分叉点 ${fork}\n${text}`);
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+// 直接运行时才执行。启动路径可能是符号链接；被 import() 时 argv[1] 也可能不存在，都按不是直接运行。
+function direct() {
+  try { return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; }
+}
+if (direct()) main();

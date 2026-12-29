@@ -12,7 +12,7 @@ const ready = (name, over = {}) => ({ v: 2, delivery: RUN, source: 'canon', runI
 // 成员运行只给结束输出：交付不看它的内部步骤。
 const record = (value, over = {}) => ({ found: true, id: value.runId, local: true, project: value.projectId, plugin: 'canon', workflow: 'develop', state: 'succeeded', spec: { inputs: { delivery: RUN } },
   status: { state: 'succeeded', outputs: { outcome: 'ready', commit: '', result: JSON.stringify(value) } }, ...over });
-const prOf = value => ({ state: 'OPEN', number: value.pr.number, url: value.pr.url, baseRefName: value.base, baseRefOid: value.checkedBase, headRefOid: value.head, mergeCommit: null, mergeable: 'MERGEABLE' });
+const prOf = value => ({ state: 'OPEN', number: value.pr.number, url: value.pr.url, baseRefName: value.base, baseRefOid: sha('0'), baseTip: value.checkedBase, headRefOid: value.head, mergeCommit: null, mergeable: 'MERGEABLE' });
 const counter = { id: 'C1', title: '旧响应覆盖新状态', location: 'a.js:1', trigger: '连点', consequence: '数据变旧', baseline: 'base 没有' };
 const register = note => ({ choice: 'register', note });
 
@@ -72,6 +72,12 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
     bad(null, /不是本机的 canon\/develop 运行/, 'run-none\nrun-app'),
     bad(() => f.put(ready('api', { delivery: 'other' })), /run-api 的合格凭据不合法：delivery/),
     bad(() => f.put(ready('api', { openCounterexamples: [counter] })), /合格凭据不合法：cleanVerify/),
+    bad(() => f.put(ready('api', { pr: { number: 2, url: api.pr.url } })), /合格凭据不合法：pr 与 repo、编号对不上/),
+    bad(() => f.put(ready('api', { repo: 'github.com/acme/app' })), /合格凭据不合法：pr 与 repo、编号对不上/),
+    bad(() => f.put(ready('api', { pr: { number: 1, url: `${api.pr.url}/files` } })), /合格凭据不合法：pr$/m),
+    ...[undefined, 'x', [null], [{}], [{ workflow: 'guard' }], [{ workflow: 'guard', runId: ' ' }], [{ workflow: 1, runId: 'guard' }]].map(approvalRuns => bad(() => f.put(ready('api', { checks: { ...api.checks, approvalRuns } })), /合格凭据不合法：checks\.approvalRuns/)),
+    ...['a.png', [1], null].map(screenshots => bad(() => f.put(ready('api', { mainPath: { ...api.mainPath, screenshots } })), /合格凭据不合法：mainPath\.screenshots/)),
+    bad(() => f.put(ready('api', { checkedBase: '' })), /合格凭据不合法：checkedBase/),
     bad(() => f.put(api, { state: 'running' }), /run-api 还没有过门禁并成功结束（running）/),
     bad(() => f.put(api, { status: { outputs: { outcome: 'stopped', result: '{"v":2}' } } }), /run-api 的结束输出 outcome 不是 ready（stopped）/),
     bad(() => f.put(api, { status: { jobs: [{ job: 'ready', outputs: { result: JSON.stringify(api) } }] } }), /outcome 不是 ready（没有）/),
@@ -137,6 +143,9 @@ test('合并策略：本人开工、各仓都干净且保护检查没有理由�
     '汇总读不懂': [{ members: app({ approvalNeeds: undefined }) }, /- 说不清：凭据里的这项信息读不懂/],
     '汇总说的是别的提交': [{ members: app({ approvalNeeds: { base, head: sha('d'), items: [], unknown: [] } }) }, /- 说不清：凭据里的这项信息说的不是要合并的提交/],
     '保护检查没有成功跑过': [{ members: app({ checks: { approvalRuns: [], checkRuns: [], premergeRuns: [], githubHead: head } }) }, /- 说不清：目标分支的保护检查（approval）没有成功跑过/],
+    '汇总对着别的目标分支提交': [{ members: app({ approvalNeeds: { base: sha('d'), head, items: [], unknown: [] } }) }, /- 说不清：凭据里的这项信息不是对着它检查过的目标分支提交/],
+    '成员没读到目标分支': [{ members: app({ checkedBase: '', approvalNeeds: { base: '', head, items: [], unknown: ['保护检查没有成功'] }, checks: { approvalRuns: [], checkRuns: [], premergeRuns: [], githubHead: head } }) }, /app 有 1 处说不清要不要你批准/],
+    '目标分支前进了': [{}, /没有自动签署：app 的目标分支 main 在保护检查之后又前进了/, f => f.w.change(now => { now.prs['https://github.com/acme/app/pull/1'].baseTip = sha('c'); })],
     'GitHub 检查没过': [{}, /GitHub 检查没有全部通过：CI/, f => f.w.change(now => { now.checks['https://github.com/acme/app/pull/1'] = [{ name: 'CI', bucket: 'pending' }]; })],
     '默认挂点要填字': [{ joiners: { 'p-app': [{ id: 'notes', name: '通知', default: true, inputs: [{ id: 'text', label: '内容' }] }] } }, /要你填字/],
   }).map(async ([name, [options, why, edit]]) => {
@@ -163,6 +172,46 @@ test('自动签署后合并前再看一次策略与检查：不成立就改出�
   assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app']]);
   assert.match(result.cards('approve')[0].text, /合并 app 前再看：GitHub 检查没有全部通过：CI/);
   assert.match(JSON.parse(result.result).summary, /api.*按合并策略[\s\S]*app.*你批准/);
+});
+
+test('目标分支前进了：自动签署的改出批准卡写明原因，本人批准的照常合并', async t => {
+  // 前一个仓合完、轮到下一个时，下一个的目标分支已经前进。
+  const move = f => ({ 'fast-forward-repo': ({ project }) => { if (project === 'p-api') f.w.change(now => { now.prs['https://github.com/acme/app/pull/1'].baseTip = sha('c'); }); return { result: 'updated' }; } });
+  const auto = setup(t, { policy: true }), signed = await auto.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { actions: move(auto) });
+  assert.deepEqual([signed.end, signed.times('approve'), signed.times('collect'), auto.merges()], ['done', 1, 1, ['api', 'app']]);
+  assert.match(signed.cards('approve')[0].text, /合并 app 前再看：目标分支 main 在保护检查之后又前进了/);
+  assert.match(JSON.parse(signed.result).summary, /api.*按合并策略[\s\S]*app.*你批准/);
+  const mine = setup(t), approved = await mine.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { actions: move(mine) });
+  assert.deepEqual([approved.end, approved.times('approve'), mine.merges()], ['done', 1, ['api', 'app']]);
+});
+
+test('PR 在交付之外被合并：停在对账卡写明，不记成这次签署的结果，也不跑它的挂点；自己发起的合并中断后重跑只记账', async t => {
+  const url = 'https://github.com/acme/app/pull/1', joiners = { 'p-api': [{ id: 'deploy', name: '部署', default: true }], 'p-app': [{ id: 'preview', name: '预览', default: true }] };
+  const outside = f => f.w.change(now => { Object.assign(now.prs[url], { state: 'MERGED', mergeCommit: { oid: sha('e') } }); });
+  await Promise.all([{}, { policy: true }].map(async over => {
+    const f = setup(t, { joiners, ...over }), result = await f.go({ collect: [register('run-api\nrun-app'), { choice: 'stop' }], ...!over.policy && { approve: [{ choice: 'approve', options: { o_0_0: true, o_1_0: true } }] }, reconcile: [{ choice: 'retry' }, { choice: 'collect' }] },
+      { actions: { 'fast-forward-repo': () => { outside(f); return { result: 'updated' }; } } });
+    assert.deepEqual([result.end, f.merges(), f.ran.map(run => run.project)], ['stopped', ['api'], ['p-api']]);
+    for (const card of result.cards('reconcile')) assert.match(card.text, /app 的 PR .*已在流程之外合并，这次交付没有发起过它的合并/);
+    assert.deepEqual(JSON.parse(result.result).members.map(m => [m.runId, m.state, m.commit]), [['run-api', 'merged', '1e'.repeat(20)], ['run-app', 'stale', '']]);
+  }));
+  const f = setup(t), result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { replay: ['merge', 'merge'] });
+  assert.deepEqual([result.end, result.times('reconcile'), f.merges()], ['done', 0, ['api', 'app']]);
+});
+
+test('一个项目合并之后又有新改动：不能再登记它的第二个 PR，也不拦其余成员，留到下一次交付', async t => {
+  const f = setup(t), url = ready('app').pr.url;
+  const result = await f.go({ collect: [register('run-api\nrun-app'), () => {
+    f.put(ready('api', { runId: 'run-api-2', head: sha('c'), pr: { number: 2, url: 'https://github.com/acme/api/pull/2' } }));
+    f.put(ready('app', { runId: 'run-app-2', head: sha('c') }));
+    f.board.value = snapshot(mount('api', { head: sha('c') }), mount('app', { head: sha('c') }));
+    return register('run-api-2\nrun-app-2');
+  }, register('run-app-2')], approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }] });
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[2], /同一个项目登记了两个 PR：一次交付里一个项目只合一个，另一个留到下一次交付/);
+  assert.match(texts[2], /合并之后又有了新改动：api。一次交付里一个项目只合一个 PR/);
+  assert.doesNotMatch(texts[2], /git -C "api"/);
+  assert.deepEqual([result.end, f.merges(), JSON.parse(result.result).members.map(m => m.runId)], ['done', ['api', 'app'], ['run-api', 'run-app-2']]);
 });
 
 test('合并冲突只作废这个成员：先合的保留，它由新运行换掉、沿用同一个 PR，没作废的原样登记', async t => {
@@ -267,10 +316,11 @@ test('签署落盘后中断、重跑「记下签署」：照原来的签署去�
 test('登记备注、要不要本人批准的汇总与勾选项的边界', () => {
   assert.deepEqual(parseRegistration('a\n\n coda://workflow-runs/b '), { members: ['a', 'b'] });
   for (const [note, why] of [['', /每行写一个成员/], [undefined, /每行写一个成员/], ['a\na', /不能登记两次/], ['a\ncoda://workflow-runs/a', /不能登记两次/], ['coda://threads/x', /每行写一个成员/], ['{"stages":[]}', /每行写一个成员/]]) assert.match(parseRegistration(note).error, why, note);
-  const head = sha('a'), checks = { approvalRuns: [{}] }, needs = { head, items: [], unknown: [] };
-  assert.deepEqual(needsOf({ head, checks, approvalNeeds: needs }), { items: [], unknown: [] });
+  const head = sha('a'), checks = { approvalRuns: [{}] }, needs = { base: sha('b'), head, items: [], unknown: [] }, checkedBase = sha('b');
+  assert.deepEqual(needsOf({ head, checkedBase, checks, approvalNeeds: needs }), { items: [], unknown: [] });
   for (const approvalNeeds of [undefined, null, [], { head, items: [] }, { head, items: [''], unknown: [] }, { head, items: ['两\n行'], unknown: [] }, { head, items: [], unknown: [1] }]) assert.deepEqual(needsOf({ head, checks, approvalNeeds }), { items: [], unknown: ['凭据里的这项信息读不懂'] });
-  for (const checks of [undefined, {}, { approvalRuns: [] }, { approvalRuns: 'x' }]) assert.equal(needsOf({ head, checks, approvalNeeds: needs }).unknown.length, 1);
+  for (const checks of [undefined, {}, { approvalRuns: [] }, { approvalRuns: 'x' }]) assert.equal(needsOf({ head, checkedBase, checks, approvalNeeds: needs }).unknown.length, 1);
+  assert.match(needsOf({ head, checkedBase: sha('d'), checks, approvalNeeds: needs }).unknown[0], /不是对着它检查过的目标分支提交/);
   const long = '一个特别特别长的合并后流程名字用来检查截断之后还能不能区分开来以及会不会超过四十个字';
   const options = cardOptions([{ name: '很长很长的项目名字到底有多长呢', ready: ready('api'), offered: [{ id: 'a', name: long }, { id: 'b', name: long }] }]);
   assert.ok(options.every(o => [...o.name].length <= 40));

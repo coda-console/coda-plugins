@@ -1,6 +1,6 @@
 // 环境交付（deliver.mjs）的纯函数：成员凭据核对、登记备注、开工范围、批准卡勾选项。不碰 git、gh、coda，测试直接引入。
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
-import { clip, isSha } from './shared.mjs';
+import { clip, isSha, parsePrUrl } from './shared.mjs';
 
 const isText = value => typeof value === 'string' && value.trim() !== '';
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -30,10 +30,10 @@ export const inScope = (plan, m) => plan.scope.some(s => s.mount === m.mount && 
 const DOUBT = '凭据里的这项信息读不懂';
 const line = value => isText(value) && !/[\r\n\u2028\u2029]/.test(value);
 // 要不要本人批准的汇总（owner-decisions.mjs）：读不懂、说的不是要合并的提交、或没有一条目标分支的保护检查成功过，按说不清处理，绝不当作没有。
-export function needsOf({ head, checks, approvalNeeds: found }) {
+export function needsOf({ head, checkedBase, checks, approvalNeeds: found }) {
   if (!(isObject(found) && Array.isArray(found.items) && found.items.every(line) && Array.isArray(found.unknown) && found.unknown.every(line))) return { items: [], unknown: [DOUBT] };
   const { items, unknown } = found, guarded = Array.isArray(checks?.approvalRuns) && checks.approvalRuns.length > 0;
-  return { items, unknown: [...unknown, ...found.head === head ? [] : ['凭据里的这项信息说的不是要合并的提交'], ...guarded || unknown.length ? [] : ['目标分支的保护检查（approval）没有成功跑过']] };
+  return { items, unknown: [...unknown, ...found.head === head ? [] : ['凭据里的这项信息说的不是要合并的提交'], ...found.base === checkedBase ? [] : ['凭据里的这项信息不是对着它检查过的目标分支提交'], ...guarded || unknown.length ? [] : ['目标分支的保护检查（approval）没有成功跑过']] };
 }
 // coda self run 读到的成员运行 → { ready }：过了门禁成功结束，凭据是它公开的结束输出 result；或 { error }。只读结束输出，不看它的内部步骤。allowed 是冻结环境里能交付的项目，非环境会话为 null。
 export function readyOf(found, { id, delivery, allowed = null }) {
@@ -45,12 +45,14 @@ export function readyOf(found, { id, delivery, allowed = null }) {
   let ready;
   try { ready = JSON.parse(outputs.result); } catch { /* 往下按没有凭据处理 */ }
   if (!isObject(ready) || ready.v !== 2) return { error: `${id} 的结束输出 result 不是第 2 版的合格凭据` };
+  const pr = isObject(ready.pr) ? parsePrUrl(ready.pr.url) : null, runs = ready.checks?.approvalRuns, shots = ready.mainPath?.screenshots;
   const lists = ['openDeviations', 'openCounterexamples'].filter(key => !Array.isArray(ready[key]));
   const bad = [
     ready.delivery !== delivery && 'delivery', ready.source !== 'canon' && 'source', ready.runId !== id && 'runId', ready.projectId !== found.project && 'projectId', !isText(ready.repo) && 'repo',
-    !(Number.isInteger(ready.attempt) && ready.attempt > 0) && 'attempt', !(isObject(ready.pr) && Number.isInteger(ready.pr.number) && isText(ready.pr.url)) && 'pr', !isText(ready.base) && 'base',
-    !isSha(ready.checkedBase) && 'checkedBase', !isSha(ready.head) && 'head', !['merge', 'squash', 'rebase'].includes(ready.method) && 'method', !isObject(ready.checks) && 'checks',
-    !(isObject(ready.mainPath) && isText(ready.mainPath.summary)) && 'mainPath', ...lists,
+    !(Number.isInteger(ready.attempt) && ready.attempt > 0) && 'attempt', !pr && 'pr', pr && (pr.repo !== ready.repo || pr.number !== ready.pr.number) && 'pr 与 repo、编号对不上', !isText(ready.base) && 'base',
+    // 空的 checkedBase 是没读到目标分支：保护检查没跑成，汇总里必有说不清。
+    !(isSha(ready.checkedBase) || ready.checkedBase === '' && ready.approvalNeeds?.unknown?.length) && 'checkedBase', !isSha(ready.head) && 'head', !['merge', 'squash', 'rebase'].includes(ready.method) && 'method', !isObject(ready.checks) && 'checks', isObject(ready.checks) && !(Array.isArray(runs) && runs.every(run => isObject(run) && isText(run.workflow) && isText(run.runId))) && 'checks.approvalRuns',
+    !(isObject(ready.mainPath) && isText(ready.mainPath.summary)) && 'mainPath', !(shots === undefined || Array.isArray(shots) && shots.every(path => typeof path === 'string')) && 'mainPath.screenshots', ...lists,
     (typeof ready.cleanVerify !== 'boolean' || !lists.length && ready.cleanVerify !== !(ready.openDeviations.length + ready.openCounterexamples.length)) && 'cleanVerify',
   ].filter(Boolean);
   if (bad.length) return { error: `${id} 的合格凭据不合法：${bad.join('、')}` };

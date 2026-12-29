@@ -53,7 +53,9 @@ save();
 if (answer === undefined) no('没有准备核验答复');
 say({ session: 'verify-session', answer });`,
   gh: `
-const live = pr => pr.branch && pr.state === 'OPEN' ? { ...pr, headRefOid: execFileSync('git', ['-C', process.env.ORIGIN, 'rev-parse', 'refs/heads/' + pr.branch], { encoding: 'utf8' }).trim() } : pr;
+const tip = branch => execFileSync('git', ['-C', process.env.ORIGIN, 'rev-parse', 'refs/heads/' + branch], { encoding: 'utf8' }).trim();
+// 与 GitHub 一样：baseRef 是目标分支此刻的提交（没有真仓库的用例写在 baseTip），baseRefOid 停在旧提交上。
+const live = found => { const pr = { ...found, baseRef: { target: { oid: found.baseTip ?? tip(found.baseRefName) } } }; delete pr.baseTip; return pr.branch && pr.state === 'OPEN' ? { ...pr, headRefOid: tip(pr.branch) } : pr; };
 const value = name => args[args.indexOf(name) + 1];
 if (args[0] === 'api' && args[1] !== 'graphql') {
   const path = args.find(a => a.startsWith('repos/'));
@@ -122,15 +124,16 @@ export function repository(w) {
 }
 
 // 一条检查子运行：把它的记录写进世界，返回 run-workflows 批次里的那一项（没有提交号，提交号只在记录里）。
-export function child(w, { id, workflow = id, commit, inputs = {}, state = 'succeeded', outputs = {} }) {
-  w.change(now => { now.runs[id] = { found: true, id, local: true, project: 'p-app', plugin: null, workflow, state, spec: { commit, inputs }, status: { state, outputs } }; });
+export function child(w, { id, workflow = id, plugin = null, commit, inputs = {}, state = 'succeeded', outputs = {} }) {
+  w.change(now => { now.runs[id] = { found: true, id, local: true, project: 'p-app', plugin, workflow, state, spec: { commit, inputs }, status: { state, outputs } }; });
   return { workflow, runId: id, state, outputs };
 }
 const text = value => value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 // 走一条流程，直到结束事件。answers[任务] 是答复或 (任务) => 答复，一个任务出几次就给几项的数组；actions[动作或节点] 是 (参数) => 输出，抛错就走错误边界。
 // replay 里的脚本步骤走到时跑两遍、丢掉第一遍的输出，列几次就对前几次有效：状态已落盘、输出还没记下就中断，恢复后重跑这一步。gh pr checks 的替身给的是列表的列表时，每读一次用掉一项，最后一项留着。
+// before[步骤] 在走到这个步骤、还没跑它的时候调用：这时外面变了什么。
 // unwritable 里的脚本步骤第一次正式跑时写不了 GITHUB_OUTPUT（磁盘满、目录没了），这一步因此失败。
-export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], limit = 400 } = {}) {
+export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], before = {}, limit = 400 } = {}) {
   const { root, problem } = await readWorkflow(readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8'), name);
   assert.ok(!problem, problem);
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
@@ -173,6 +176,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     let node = flows.find(e => e.$type === 'bpmn:StartEvent');
     for (let steps = 0; steps < limit; steps++) {
       path.push(node.id);
+      before[node.id]?.();
       let from = node;
       try {
         if (node.$type === 'bpmn:ScriptTask') {
@@ -189,8 +193,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
         if (error.code === 'ERR_ASSERTION') throw error;
         from = flows.find(e => e.$type === 'bpmn:BoundaryEvent' && e.attachedToRef === node);
         if (!from) throw error;
-        // 与引擎一样：失败的这一次没有输出。
-        context[node.id] = null;
+        // 与引擎一样：失败的这一次没有输出，步骤上一轮成功时的结果还在。
         w.change(now => { (now.history[node.id] ??= []).push({ executionId: String(steps), state: 'failed', error: error.message, called: error.called ?? [] }); });
       }
       const out = flows.filter(e => e.$type === 'bpmn:SequenceFlow' && e.sourceRef === from);

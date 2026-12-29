@@ -25,6 +25,8 @@ const merged = () => ledger.members.filter(member => member.merge);
 const current = () => ledger.members.find(member => member.status !== 'done');
 // 还没合并的成员：一起签署，按登记的顺序逐仓合并。
 const pending = () => ledger.members.filter(member => !member.merge);
+// 这次交付里合并过的项目：一个项目只合一个 PR，它之后的新改动留到下一次交付。
+const landedProjects = () => new Set(merged().map(member => member.ready.projectId));
 const byId = id => ledger.members.find(member => member.id === id);
 const headsOf = members => Object.fromEntries(members.map(({ id, ready }) => [id, ready.head]));
 // 签署绑定这次登记与每个成员的提交，换了任何一个就不算。
@@ -39,7 +41,7 @@ const foreign = ({ ready }) => ledger.mode !== 'environment' && ready.projectId 
 // 交回「登记成员」：原因写在卡上，签署作废。
 const collect = (text, changes = {}) => { save({ feedback: text, approval: null, sign: null, ...changes }); output('route', 'collect'); };
 // 这个成员的凭据作废：须由同一个项目新的一条 develop 换掉。已合并的保留，别的成员不受影响。gone 是它的 PR 已经不开着，提交不变、另开 PR 也行。
-const stale = (member, reason, gone = false) => { Object.assign(member, { stale: { reason, gone } }); delete member.merging; };
+const stale = (member, reason, gone = false) => { Object.assign(member, { stale: { reason, gone } }); delete member.mergingHead; };
 const AGAIN = '在它的目录里改好并提交，重新扫描后照「交接」重新发起 develop（inputs 带 report，沿用原来的 PR），过了门禁再登记剩余的成员：换过的写新的运行 ID，没作废的仍写原来的';
 function recheck(member, reason, gone) {
   stale(member, reason, gone);
@@ -57,16 +59,20 @@ function recordMerged(member, pr) {
   output('route', 'hooks');
 }
 
+// 自动签署只认对着目标分支此刻的提交跑过的保护检查；机主本人批准的，目标分支无冲突地前进照常合并。
+const baseMoved = ({ base, checkedBase }, pr) => pr.baseTip === checkedBase ? '' : `目标分支 ${base} 在保护检查之后又前进了`;
 // 不能按合并策略自动签署的原因：设了策略却不能时写在批准卡最上面。
 function autoBlocks(members, missing) {
   const { deferred, handed } = ledger;
   const blocks = [deferred && '你选过「暂不合并」，之后都由你批准', handed,
     ...members.flatMap(({ name, ready }) => [!ready.cleanVerify && '核验后还有没解的原话偏离或反例', ...decisionBlocks(needsOf(ready))].filter(Boolean).map(why => `${name} ${why}`)),
     missing.length && `默认勾选的合并后流程要你填字（${missingText(missing)}）`].filter(Boolean);
-  // 都满足才逐个读此刻的 GitHub 检查，有一个不过就不再读。
+  // 都满足才逐个读此刻的 GitHub 检查与目标分支，有一个不过就不再读。
   for (const { name, ready } of blocks.length ? [] : members) {
     const problem = checksProblem(ready.pr.url);
     if (problem) return [`${name} 的 ${problem}`];
+    const moved = baseMoved(ready, viewPr(ready.pr.url));
+    if (moved) return [`${name} 的${moved}`];
   }
   return blocks;
 }
@@ -77,10 +83,11 @@ function contextText() {
   const lines = [], { mode, plan, snapshot } = ledger, members = board();
   if (mode === 'environment') {
     lines.push(`${scopeText()}环境 checkout ${snapshot.checkoutId}。`);
-    const blocked = members.filter(m => m.disposition === 'blocked'), ready = members.filter(m => m.disposition === 'ready'), done = members.filter(m => m.disposition === 'already-merged');
+    const blocked = members.filter(m => m.disposition === 'blocked'), landed = landedProjects(), left = members.filter(m => m.disposition === 'ready'), ready = left.filter(m => !landed.has(m.projectId)), late = left.filter(m => landed.has(m.projectId)), done = members.filter(m => m.disposition === 'already-merged');
     if (blocked.length) lines.push('', '### 阻塞', '不处理不能登记。流程不会替你提交、切分支或注册项目。处理后选「重新扫描」。', ...blocked.map(m =>
       `- ${m.mount}（${m.repo}）：${m.reasons.join('、')}${m.candidates.length > 1 ? `。候选项目：${m.candidates.map(c => `${c.name}（${c.id}）`).join('、')}，请交用户确定` : ''}`));
     if (done.length) lines.push('', `已合入、不用再登记：${done.map(m => m.mount).join('、')}。不要回退它们的工作树。`);
+    if (late.length) lines.push('', `合并之后又有了新改动：${late.map(m => m.mount).join('、')}。一次交付里一个项目只合一个 PR，这些改动留到下一次交付。`);
     const unscoped = ready.filter(m => !inScope(plan, m)), handoff = ready.filter(m => inScope(plan, m) && mapped(m));
     if (unscoped.length) lines.push('', '### 先核对范围', '这些目录有改动，但不在开工预计里，或核对过后提交又变了。确认是本需求的就选「核对本次范围」，备注写全部目录名；归属不明先问用户，不要擅自提交或清理。',
       ...unscoped.map(m => `- ${m.mount}（${m.repo}）${m.head}`));
@@ -95,7 +102,7 @@ function contextText() {
       }
       lines.push('', '成员在自己的分支上返工出了新提交时：核实原工作树没有额外改动，再把它快进到成员交出的提交，然后「重新扫描」。登记只认与盘面一致的提交，不要强制重置。');
     }
-    if (!blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
+    if (!blocked.length && !left.length) lines.push('', '冻结环境里没有待交付的改动。');
   } else if (mode === 'plain') lines.push('这不是多仓环境的会话：请在各项目分别发起 canon 的 develop，inputs 带 '
     + `delivery="${runId}" 与 title，message 写本仓分工，等它们过了门禁成功结束再登记；要交新版本就照样再发起一次，它从远端 canon/${runId} 的上一版开自己的分支，沿用同一个 PR。别的项目的成员只合并，不跑合并后流程；要跑请从多仓环境的会话发起交付。`);
   else lines.push(`读取冻结环境失败，不能登记，也不能按没有改动结束：${ledger.error}\n排查后选「重新扫描」。`);
@@ -160,14 +167,14 @@ function register() {
   }));
   const covered = project => [...fresh.values()].some(({ ready }) => ready.projectId === project), dropped = open.filter(m => m.stale && !m.stale.gone && !covered(m.ready.projectId));
   if (dropped.length) no(`须重新登记剩余的成员，缺 ${dropped.map(m => `${m.name} 的新运行（原来是 ${m.id}）`).join('、')}`);
-  const missing = members.filter(m => m.disposition === 'ready' && !covered(m.projectId));
+  const landed = landedProjects(), missing = members.filter(m => m.disposition === 'ready' && !covered(m.projectId) && !landed.has(m.projectId));
   if (missing.length) no(`有改动的目录没有登记：${missing.map(m => m.mount).join('、')}`);
 
-  // 合并过的排在前面，其余照登记的顺序。一个项目同时只能有一个待合并的 PR。
+  // 合并过的排在前面，其余照登记的顺序。一次交付里一个项目只合一个 PR，合并过的也算。
   const placed = [...merged(), ...fresh.values()], urls = placed.map(m => m.ready.pr.url.toLowerCase()), twice = urls.find((url, i) => urls.indexOf(url) !== i);
   if (twice) no(`同一个 PR 登记了两次：${twice}`);
-  const projects = [...fresh.values()].map(m => m.ready.projectId);
-  if (new Set(projects).size !== projects.length) no('同一个项目登记了两个 PR：一次交付里一个项目只合一个，另一个等这次合并后再交付');
+  const projects = placed.map(m => m.ready.projectId);
+  if (new Set(projects).size !== projects.length) no('同一个项目登记了两个 PR：一次交付里一个项目只合一个，另一个留到下一次交付');
   save({ revision: ledger.revision + 1, members: placed, feedback: '', handed: '', approval: null, sign: null });
 }
 
@@ -289,13 +296,17 @@ switch (action) {
     output('route', 'merge');
     break;
   }
-  // 逐仓合并当前成员：先看 GitHub 上的实际状态，已合并只记账，绝不重发；其余重新核对，再按签署的提交合并。
+  // 逐仓合并当前成员：先看 GitHub 上的实际状态，本运行发起过的合并只记账，绝不重发；其余重新核对，再按签署的提交合并。
   case 'merge': {
     const next = current();
     if (!next || next.merge) { output('route', 'hooks'); break; }
     const { ready, name } = next, pr = viewPr(ready.pr.url);
-    if (pr.state === 'MERGED' && next.selected) { recordMerged(next, pr); break; }
-    if (queued(pr)) { if (next.merging) hold(queuedText(next)); else recheck(next, `${name} 的 PR ${ready.pr.url} 在交付之外开了自动合并或进了合并队列：先在 GitHub 取消。`); break; }
+    if (pr.state === 'MERGED') {
+      if (next.mergingHead === ready.head) recordMerged(next, pr);
+      else hold(`${name} 的 PR ${ready.pr.url} 已在流程之外合并，这次交付没有发起过它的合并，不记为这次签署的结果，也不跑它的合并后流程。核实后选「退回登记」，再选「放弃」结束这次交付；已合并的不回滚。`);
+      break;
+    }
+    if (queued(pr)) { if (next.mergingHead === ready.head) hold(queuedText(next)); else recheck(next, `${name} 的 PR ${ready.pr.url} 在交付之外开了自动合并或进了合并队列：先在 GitHub 取消。`); break; }
     if (next.queued) { delete next.queued; recheck(next, `${name} 的 PR ${ready.pr.url} 已出合并队列，没有合并（队列检查失败或被移出）。`, pr.state !== 'OPEN'); break; }
     if (!holds(ledger.approval)) { output('route', 'sign'); break; }
     const again = readyOf(self('run', { run: next.id }), { id: next.id, delivery: runId }), taken = followers(ready.projectId, ready.pr.url);
@@ -304,9 +315,10 @@ switch (action) {
     const drift = [pr.state !== 'OPEN' && `状态 ${pr.state}`, ...prDrift(pr, { url: ready.pr.url, base: ready.base, head: ready.head }), pr.mergeable === 'CONFLICTING' && `与 ${ready.base} 有冲突`].filter(Boolean);
     if (drift.length) { recheck(next, `${name} 的 PR ${ready.pr.url} 与签署的不符：${drift.join('；')}。`, pr.state !== 'OPEN'); break; }
     // 自动签署后可能等了前面的仓很久：合并前再看一次策略与检查，不成立就改由用户批准。
-    const lapse = ledger.approval.by === 'merge-policy' && (currentPolicy()?.until ? checksProblem(ready.pr.url) : currentPolicy()?.problem ?? '合并策略已经清掉');
+    const lapse = ledger.approval.by === 'merge-policy' && (currentPolicy()?.until ? checksProblem(ready.pr.url) || baseMoved(ready, pr) : currentPolicy()?.problem ?? '合并策略已经清掉');
     if (lapse) { save({ approval: null, handed: `合并 ${name} 前再看：${lapse}` }); output('route', 'sign'); break; }
-    next.merging = true;
+    // 先落盘再发起：中断后重跑凭它认出是自己发起的合并。
+    next.mergingHead = ready.head;
     save();
     const done = spawnSync('gh', ['pr', 'merge', String(ready.pr.number), '--repo', ready.repo, `--${ready.method}`, '--match-head-commit', ready.head], { encoding: 'utf8', env: ownEnv() });
     process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
@@ -321,7 +333,7 @@ switch (action) {
     const next = current(), pr = viewPr(next.ready.pr.url);
     if (answer.choice !== 'collect') output('route', 'merge');
     else if (queued(pr)) hold(`${queuedText(next)}现在退回，GitHub 仍可能合并它：先在 GitHub 移出队列或关掉自动合并。`);
-    else if (pr.state === 'MERGED' && !mergedDrift(pr, { url: next.ready.pr.url, base: next.ready.base, head: next.ready.head }).length) output('route', 'merge');
+    else if (pr.state === 'MERGED' && next.mergingHead === next.ready.head && !mergedDrift(pr, { url: next.ready.pr.url, base: next.ready.base, head: next.ready.head }).length) output('route', 'merge');
     else { delete next.queued; recheck(next, `${next.name} 的 PR ${next.ready.pr.url} 在对账卡上退回了登记。`, pr.state !== 'OPEN'); }
     break;
   }

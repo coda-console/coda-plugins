@@ -83,7 +83,7 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   for (let i = 0; i < 30; i++) threads[`t${i}`] = { spec: { parent: { id: `t${i + 1}` } } };
   reads.length = 0;
   assert.equal((await context({ thread: 't0', run: 'run' })).rootThreadId, 't15');
-  assert.equal(reads.length, 16);
+  assert.equal(reads.filter(id => id !== 'run').length, 16);
   threads.lost = new Error('没有权限');
   assert.deepEqual(await context({ thread: 'lost', run: 'none' }), { rootThreadId: null, rootThreadRef: null, requirement: '', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '' });
   assert.equal((await context({ run: 'run' })).rootThreadId, null, '定时等没有会话的运行');
@@ -102,9 +102,31 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   assert.equal(await intentOf({ thread: 'b', intent: 'intent' }), '整单');
   requirements.intent = { message: '整单原文', truncated: { message: true } };
   assert.equal(await intentOf({ thread: 'b', intent: 'intent' }), '整单原文\n…（需求原文过长，已截断）');
-  assert.match(await intentOf({ thread: 'elsewhere', delivery: 'batch' }), /整单原文/);
-  await assert.rejects(intentOf({ thread: 'nowhere', intent: 'intent' }), /意图确认 intent 不能用：它与这次运行不在同一根会话/);
-  await assert.rejects(intentOf({ intent: 'intent' }), /不在同一根会话/, '两边都没有会话也不算相同');
+  assert.match(await intentOf({ thread: 'b', delivery: 'batch' }), /整单原文/);
+  threads.elsewhere = { spec: {} };
+  await assert.rejects(intentOf({ thread: 'elsewhere', intent: 'intent' }), /意图确认 intent 不能用：它与这次运行不在同一根会话/);
+  await assert.rejects(intentOf({ thread: 'elsewhere', delivery: 'batch' }), /绑定它的交付 batch 与这次运行不在同一根会话/, '成员自己也要同根');
+  // 走不到没有上级的那个会话：两边走到同一个也不算同根。
+  for (const [thread, why] of [['nowhere', '读不到'], [undefined, '没有会话'], ['child', '成环'], ['t0', '超过 16 层'], ['lost', '没有权限']]) await assert.rejects(intentOf({ thread, intent: 'intent' }), /会话的上级没有读全/, why);
+  threads.loop = { spec: { parent: { id: 'loop' } } };
+  runs.looped = { ...runs.intent, id: 'looped', spec: { ...runs.intent.spec, origin: { session: 'loop' } } };
+  await assert.rejects(intentOf({ thread: 'loop', intent: 'looped' }), /会话的上级没有读全/);
+  await assert.rejects(intentOf({ thread: 'b', intent: 'looped' }), /会话的上级没有读全/);
+  // 恰好 16 层、最上面的确实没有上级：算读全了。
+  for (let i = 0; i < 16; i++) threads[`d${i}`] = { spec: i < 15 ? { parent: { id: `d${i + 1}` } } : {} };
+  runs.deep = { ...runs.intent, id: 'deep', spec: { ...runs.intent.spec, origin: { session: 'd15' } } };
+  assert.equal(await intentOf({ thread: 'd0', intent: 'deep' }), '整单');
+  // 以运行记录里的会话为准，步骤给的 thread 不算；运行记录读不到就报错，不退回去用 thread。
+  runs.run.spec.origin = { session: 'elsewhere' };
+  assert.equal((await context({ thread: 'b', run: 'run' })).rootThreadId, 'elsewhere');
+  await assert.rejects(intentOf({ thread: 'b', intent: 'intent' }), /不在同一根会话/);
+  runs.run.spec.origin = { session: 'b' };
+  assert.match(await intentOf({ thread: 'elsewhere', intent: 'intent' }), /整单原文/);
+  runs.torn = new Error('断网');
+  await assert.rejects(context({ thread: 'b', run: 'torn', intent: 'intent' }), /断网/);
+  // 三者同根：成员与意图同根，交付在别处也不行。
+  runs.batch.spec.origin = { session: 'elsewhere' };
+  await assert.rejects(intentOf({ thread: 'b', delivery: 'batch' }), /绑定它的交付 batch 与这次运行不在同一根会话/);
   runs.batch.spec.origin = {};
   await assert.rejects(intentOf({ thread: 'b', delivery: 'batch' }), /不在同一根会话/, '交付绑定的意图不能用时不当作没有');
   await deactivate();
@@ -171,8 +193,8 @@ test('自报一节的读取与核验者的选择', () => {
 
 test('要不要本人批准：两种写法的理由、说不清的地方、去重保序、200 字与条数上限；核对每条子运行的提交', () => {
   const base = 'main', baseSha = sha('b'), head = sha('a'), records = {};
-  const item = (id, commit, outputs = {}, over = {}) => { records[id] = { state: 'succeeded', commit, inputs: {}, outputs, ...over }; return { workflow: id, runId: id, state: 'succeeded', outputs }; };
-  const ask = (over = {}, read = id => records[id] ?? null) => ownerDecisions({ base, baseSha, head, approval: [item('default-guard', baseSha)], check: [], premerge: [], ...over }, read);
+  const item = (id, commit, outputs = {}, over = {}) => { records[id] = { state: 'succeeded', plugin: null, commit, inputs: { base: baseSha, head }, outputs, ...over }; return { workflow: id, runId: id, state: 'succeeded', outputs }; };
+  const ask = (over = {}, read = id => records[id] ?? null) => ownerDecisions({ base, baseSha, head, approval: [item('default-guard', baseSha, { approvalReason: '' })], check: [], premerge: [], ...over }, read);
   assert.deepEqual(ask(), { base: baseSha, head, items: [], unknown: [] });
   const reasons = outputs => { const { items, unknown } = ask({ approval: [item('guard', baseSha, outputs)] }); return [items, unknown.map(text => text.replace('检查 guard（运行 guard）：', ''))]; };
   for (const [outputs, items, unknown = []] of [
@@ -184,18 +206,36 @@ test('要不要本人批准：两种写法的理由、说不清的地方、去�
   ]) assert.deepEqual(reasons(outputs), [items, unknown], JSON.stringify(outputs));
   const [[long]] = reasons({ approvalReason: '字'.repeat(201) }), [[full]] = reasons({ approvalReason: '字'.repeat(200) });
   assert.deepEqual([[...long].length, long.endsWith('…'), full], [200, true, '字'.repeat(200)]);
+  // 按 JS 字符串长度算，与各仓的检查脚本一致；切口落在代理对中间就多退一个，不留半个字。
+  for (const [text, expected] of [['😀'.repeat(100), '😀'.repeat(100)], ['😀'.repeat(101), `${'😀'.repeat(99)}…`], [`a${'😀'.repeat(100)}`, `a${'😀'.repeat(99)}…`]]) {
+    const [[line]] = reasons({ approvalReason: text });
+    assert.deepEqual([line, line.length <= 200, line.isWellFormed()], [expected, true, true]);
+  }
   const [many] = reasons({ approvalReason: JSON.stringify(Array.from({ length: 25 }, (_, i) => `第 ${i} 项`)) });
   assert.deepEqual([many.length, many.at(-1)], [20, '另有 6 项，见各检查的运行']);
 
   // 0 个加入者、没成功、读不到、提交不符：都是说不清；已经给出的理由照收。
   const unknown = (over, read) => ask(over, read).unknown;
-  assert.match(unknown({ approval: [] })[0], /目标分支 main（b{12}）没有配置加入 approval/);
+  assert.match(unknown({ approval: [] })[0], /目标分支 main（b{12}）没有配置仓内加入 approval 的保护检查流程/);
   assert.match(unknown({ approval: null, approvalError: '超时\n重试过' })[0], /没有成功：超时 重试过$/);
   assert.deepEqual(unknown({ check: null, premerge: null }), ['读不到项目检查（check）的运行', '读不到合并前检查（premerge）的运行']);
   assert.match(unknown({}, () => null)[0], /读不到运行记录/);
   assert.match(unknown({}, () => { throw new Error('断网'); })[0], /读不到运行记录/);
-  assert.match(unknown({ approval: [item('guard', head)] })[0], /不是目标分支的提交/);
-  assert.match(unknown({ approval: [item('guard', baseSha, {}, { inputs: { head: sha('d') } })] })[0], /评估的不是待合并的提交/);
+  assert.match(unknown({ approval: [item('guard', head, { approvalReason: '' })] })[0], /不是目标分支的提交/);
+  const none = { approvalReason: '' }, guard = over => unknown({ approval: [item('guard', baseSha, none, over)] });
+  for (const [inputs, why] of [[{ base: baseSha, head: sha('d') }, /输入 head 不是待合并的提交/], [{ base: baseSha }, /输入 head 不是/], [{ base: sha('d'), head }, /输入 base 不是目标分支的提交/], [{ head }, /输入 base 不是/], [undefined, /输入 base 不是/]]) {
+    const found = guard({ inputs });
+    assert.deepEqual(found.map(text => why.test(text)), [true], JSON.stringify(inputs));
+  }
+  // 插件也能加入 approval：只有它们的不算有保护检查，给出的理由照收；仓里自己有一条就够。
+  const others = { plugin: 'other' }, foreign = ask({ approval: [item('theirs', baseSha, { approvalReason: '插件给的' }, others)] });
+  assert.deepEqual([foreign.items, foreign.unknown.length], [['插件给的'], 1]);
+  assert.match(foreign.unknown[0], /没有配置仓内加入 approval/);
+  assert.match(guard({ plugin: undefined })[0], /没有配置仓内加入 approval/, '说不清归谁的不当作仓里的');
+  assert.deepEqual(unknown({ approval: [item('theirs', baseSha, none, others), item('guard', baseSha, none)] }), []);
+  // 没声明结束输出的流程，宿主给的是 {}：approval 必须写出结论，另两批可以不写；两个键写了一个就行。
+  assert.deepEqual(unknown({ approval: [item('guard', baseSha)] }), ['检查 guard（运行 guard）：缺少 approvalReason 结束输出']);
+  assert.deepEqual(unknown({ approval: [item('guard', baseSha, { ownerDecisions: '' })], check: [item('ci', head, {}, { inputs: {} })], premerge: [item('late', head, {}, { inputs: {} })] }), []);
   assert.match(unknown({ check: [item('ci', baseSha)] })[0], /不是待合并的提交/);
   assert.match(unknown({ premerge: [item('late', head, {}, { state: 'failed' })] })[0], /没有成功结束（failed）/);
   const stale = ask({ approval: [item('guard', sha('d'), { approvalReason: '改了门禁' })] });

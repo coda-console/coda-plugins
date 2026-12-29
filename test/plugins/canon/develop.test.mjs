@@ -34,7 +34,10 @@ function setup(t, { answers = [], policy = false, joiners = [], runs, guard, ...
     return { count: runs.length, runs };
   };
   const go = (answersOf, options = {}) => walk(w, 'develop', { inputs: { title: '支持五种型号' }, message: '五种型号都要支持', vars, ...options, actions: { ...actions, ...options.actions, 'run-workflows': params => options.actions?.['run-workflows']?.(params) ?? batch(params) }, answers: { report: [work()], ...answersOf } });
-  return { w, repo, work, go, ran, branch, pr: () => Object.values(w.read().prs).at(-1), ready: () => w.artifact('develop').ready };
+  // 别人的提交进了目标分支，返回它现在的提交。
+  const advance = () => { const head = repo.commit(`别人的 ${++n}`); repo.git('push', '--quiet', 'origin', 'main'); return head; };
+  const merges = () => w.calls().filter(call => call.tool === 'gh' && call.args[1] === 'merge').length;
+  return { w, repo, work, go, ran, branch, advance, merges, pr: () => Object.values(w.read().prs).at(-1), ready: () => w.artifact('develop').ready };
 }
 // 只留档的观察在任何任务卡上都不出现。
 const hidden = (result, title = note.title) => { for (const card of result.asked) assert.ok(!card.text.includes(title), `「${card.name}」里出现了只留档的观察`); };
@@ -201,7 +204,10 @@ test('目标分支保护检查：以目标分支的提交运行、带待验提�
 
   const one = (outputs, over = {}) => ({ commit, inputs }, w) => [child(w, { id: 'guard', commit, inputs, outputs, ...over })];
   await Promise.all(Object.entries({
-    '没有加入者': [() => [], /有 1 处说不清要不要你批准[\s\S]*说不清：目标分支 main（[0-9a-f]{12}）没有配置加入 approval 的保护检查流程/],
+    '没有加入者': [() => [], /有 1 处说不清要不要你批准[\s\S]*说不清：目标分支 main（[0-9a-f]{12}）没有配置仓内加入 approval 的保护检查流程/],
+    '只有插件的流程': [one({ approvalReason: '' }, { plugin: 'other' }), /没有配置仓内加入 approval 的保护检查流程/],
+    '没有写结论': [one({}), /说不清：检查 guard（运行 guard）：缺少 approvalReason 结束输出/],
+    '拿到的提交不对': [one({ approvalReason: '' }, { inputs: {} }), /说不清：检查 guard（运行 guard）：运行拿到的输入 base 不是目标分支的提交/],
     '子运行没成功': [() => { throw new Error('approval-check 失败：取不到待验提交'); }, /说不清：目标分支的保护检查（approval）没有成功：approval-check 失败：取不到待验提交/],
     '非空字符串': [one({ approvalReason: '改了发布脚本' }), /有 1 项改动须你批准[\s\S]*- 「改了发布脚本」/],
     'JSON 数组': [one({ approvalReason: JSON.stringify(['插件主版本升级：x 1 → 2', '门禁有改动：y', '门禁有改动：y']) }), /有 2 项改动须你批准[\s\S]*- 「插件主版本升级：x 1 → 2」\n- 「门禁有改动：y」/],
@@ -239,7 +245,7 @@ test('多棒意图：同一根会话里机主本人确认过的才用，整单�
     '没成功': [intentRun({}, { state: 'running', outputs: undefined }), /还没有确认完成（running）/],
     'Agent 代答的': [intentRun({}, { outputs: { outcome: 'confirmed', startedBy: 'other' } }), /不是机主本人点的「开工」/],
     '别的根会话': [intentRun({ origin: { session: 'elsewhere' } }), /不在同一根会话/],
-    '没有会话': [intentRun({ origin: {} }), /不在同一根会话/],
+    '没有会话': [intentRun({ origin: {} }), /会话的上级没有读全/],
   }).map(async ([name, [found, why]]) => {
     const g = withIntent(t, found);
     await assert.rejects(g.go({}, { inputs: { title: 'app', intent: INTENT } }), why, name);
@@ -253,6 +259,100 @@ test('多棒意图：成员自己没带，用所属交付绑定的那个；交�
   const result = await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } });
   assert.deepEqual([result.end, result.outcome], ['delivered', 'ready']);
   assert.match(f.w.read().prompts[0].prompt, /整单多棒意图背景[\s\S]*三棒的整单[\s\S]*这一棒是一次多仓交付[\s\S]*这次交付的需求：主 Agent 按整单意图写的[\s\S]*第二棒：改 app 与 api[\s\S]*本仓分工：[\s\S]*本仓只改 app/);
+});
+
+test('多棒意图：从所属交付继承的不能用，也在开分支前就停下', async t => {
+  await Promise.all(Object.entries({
+    '交付在别的根会话': [intentRun(), 'elsewhere', /绑定它的交付 .* 与这次运行不在同一根会话/],
+    '意图在别的根会话': [intentRun({ origin: { session: 'elsewhere' } }), 'root', /意图确认 intent-1 不能用：它与这次运行不在同一根会话/],
+    '意图还没确认': [intentRun({}, { state: 'running', outputs: undefined }), 'root', /还没有确认完成/],
+  }).map(async ([name, [found, session, why]]) => {
+    const f = withIntent(t, found, { runs: { [DELIVERY]: { ...delivering, spec: { inputs: { intent: INTENT }, origin: { session } } } } }), { inputs } = handoff(f, '第一版');
+    await assert.rejects(f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } }), why, name);
+    assert.equal(f.repo.git('branch', '--list', f.branch), '', `${name}：不开分支`);
+  }));
+});
+
+const CI = 'https://github.com/acme/app/pull/1', ci = (...buckets) => ({ [CI]: buckets.map(bucket => [{ name: 'CI', bucket }]) });
+test('保护检查重跑没成功：不拿上一轮成功的结果顶替，出批准卡，不自动签署', async t => {
+  // 第一轮成功并自动签署；合并前 GitHub 检查又在跑，回去等完再重跑，第二轮没成功。提交与目标分支都没变。
+  const again = () => ci('pass', 'pending', 'pending', 'pass');
+  await t.test('保护检查失败', async t => {
+    let round = 0;
+    const f = setup(t, { policy: true, answers: [block()], checks: again(), guard: ({ commit, inputs }, w) => { if (round++) throw new Error('取不到待验提交'); return [child(w, { id: 'guard', commit, inputs, outputs: { approvalReason: '' } })]; } });
+    const result = await f.go({ approve: [{ choice: 'stop' }] });
+    assert.deepEqual([result.end, round, result.times('merge'), result.times('approve'), f.merges()], ['stopped', 2, 1, 1, 0]);
+    assert.equal(result.context['approval-check'].runs[0].state, 'succeeded', '宿主留着上一轮的结果');
+    assert.match(result.cards('approve')[0].text, /有 1 处说不清要不要你批准[\s\S]*保护检查（approval）没有成功：取不到待验提交/);
+    const { approvalNeeds, approvalBase } = f.w.artifact('develop');
+    assert.deepEqual([approvalNeeds.unknown.length, approvalBase], [1, f.repo.first]);
+  });
+  await t.test('读不到目标分支', async t => {
+    const f = setup(t, { policy: true, answers: [block()], checks: again() });
+    const result = await f.go({ approve: [{ choice: 'stop' }] }, { before: { merge: () => f.repo.git('remote', 'set-url', 'origin', f.w.at('没有')) } });
+    assert.deepEqual([result.end, result.times('approval-base'), result.times('approval-check'), result.times('approve'), f.merges()], ['stopped', 2, 1, 1, 0]);
+    assert.match(result.cards('approve')[0].text, /保护检查（approval）没有成功：[\s\S]*没有/);
+    assert.equal(f.w.artifact('develop').approvalBase, '');
+  });
+  await t.test('一开始就读不到，机主批准后照常合并', async t => {
+    const f = setup(t, { policy: true, answers: [block()] });
+    const result = await f.go({ approve: [{ choice: 'merge' }] }, { before: { 'approval-base': () => f.repo.git('remote', 'set-url', 'origin', f.w.at('没有')) } });
+    assert.deepEqual([result.end, result.times('approval-check'), result.times('approve'), f.merges()], ['done', 0, 1, 1]);
+  });
+  await t.test('交付的成员：凭据里写明说不清', async t => {
+    const f = setup(t, { answers: [block()], runs: { [DELIVERY]: delivering } }), { inputs } = handoff(f, '第一版');
+    const result = await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT }, before: { 'approval-base': () => f.repo.git('remote', 'set-url', 'origin', f.w.at('没有')) } });
+    const { checkedBase, checks, approvalNeeds } = f.ready();
+    assert.deepEqual([result.end, checkedBase, checks.approvalRuns, approvalNeeds.items, approvalNeeds.unknown.length], ['delivered', '', [], [], 1]);
+  });
+});
+
+test('目标分支在保护检查之后又前进：对着新的提交重跑，不打扰主 Agent，也不出批准卡', async t => {
+  await Promise.all(['ready', 'sign', 'merge'].map(async at => {
+    let head;
+    const f = setup(t, { policy: true, answers: [block()] }), result = await f.go({}, { before: { [at]: () => { head ??= f.advance(); } } });
+    assert.deepEqual([result.end, result.times('approval-base'), result.times('approve'), result.times('fix'), result.times('verify'), result.times('push'), f.merges()], ['done', 2, 0, 0, 1, 1, 1], at);
+    const { approvalBase, approvalNeeds, approval } = f.w.artifact('develop');
+    assert.deepEqual([approvalBase, approvalNeeds.base, approval.by], [head, head, 'merge-policy'], at);
+    assert.deepEqual(f.ran.filter(run => run.hook === 'approval').map(run => run.commit), [f.repo.first, head], at);
+  }));
+  // 重跑时新的规则拦下了：照样出批准卡。
+  const g = setup(t, { policy: true, answers: [block()], guard: ({ commit, inputs }, w) => [child(w, { id: 'guard', commit, inputs, outputs: { approvalReason: commit === g.repo.first ? '' : '新规则：要你看' } })] });
+  let once = 0;
+  const caught = await g.go({ approve: [{ choice: 'stop' }] }, { before: { merge: () => { if (!once++) g.advance(); } } });
+  assert.deepEqual([caught.end, g.merges()], ['stopped', 0]);
+  assert.match(caught.cards('approve')[0].text, /- 「新规则：要你看」/);
+  // 成员的凭据写的是实际检查过的那个提交。
+  const m = setup(t, { answers: [block()], runs: { [DELIVERY]: delivering } }), { inputs } = handoff(m, '第一版');
+  let head;
+  const result = await m.go({ report: [] }, { inputs: { ...inputs, report: REPORT }, before: { ready: () => { head ??= m.advance(); } } });
+  const { checkedBase, approvalNeeds, attempt } = m.ready();
+  assert.deepEqual([result.end, result.times('approval-base'), checkedBase, approvalNeeds.base, approvalNeeds.unknown, attempt], ['delivered', 2, head, head, [], 1]);
+});
+
+test('目标分支一直前进、重跑 3 次还追不上：交机主批准；本人批准后它再前进也照常合并', async t => {
+  const f = setup(t, { policy: true, answers: [block()] }), base = [];
+  const result = await f.go({ approve: [{ choice: 'merge' }] }, { before: { ready: () => base.push(f.advance()), merge: () => f.advance() } });
+  assert.deepEqual([result.end, result.times('approval-base'), result.times('approve'), result.times('merge'), result.times('fix'), f.merges(), f.w.artifact('develop').approval.by], ['done', 4, 1, 1, 0, 1, 'user']);
+  assert.match(result.cards('approve')[0].text, /- 说不清：目标分支 main 在保护检查之后又前进了/);
+  // 只在签署时才追不上的，卡上同样写明。
+  const g = setup(t, { policy: true, answers: [block()] });
+  const signed = await g.go({ approve: [{ choice: 'stop' }] }, { before: { sign: () => g.advance() } });
+  assert.deepEqual([signed.end, signed.times('approval-base'), g.merges()], ['stopped', 4, 0]);
+  assert.match(signed.cards('approve')[0].text, /没有自动签署：目标分支 main 在保护检查之后又前进了/);
+});
+
+test('PR 在流程之外被合并：停下写明，不记成这次签署的结果；自己发起的合并中断后重跑照常收尾', async t => {
+  const outside = (f, over) => f.w.change(now => Object.assign(now.prs[CI], over ?? { state: 'MERGED', headRefOid: f.w.artifact('develop').head, mergeCommit: { oid: sha('e') } }));
+  await Promise.all([['批准时', {}, 'merge'], ['自动签署后', { policy: true }, 'merge'], ['签署前', { policy: true }, 'ready']].map(async ([name, over, at]) => {
+    const f = setup(t, { answers: [block()], joiners: [hook('deploy', { default: true })], ...over });
+    await assert.rejects(f.go(over.policy ? {} : { approve: [{ choice: 'merge' }] }, { before: { [at]: () => outside(f) } }), /已在流程之外合并/, name);
+    assert.deepEqual([f.merges(), f.ran.some(run => run.hook === 'merged')], [0, false], name);
+  }));
+  const q = setup(t, { answers: [block()] });
+  await assert.rejects(q.go({ approve: [{ choice: 'merge' }] }, { before: { merge: () => outside(q, { autoMergeRequest: { enabledAt: 'x' } }) } }), /在流程之外开了自动合并或进了合并队列/);
+  const f = setup(t, { policy: true, answers: [block()] }), result = await f.go({}, { replay: ['merge'] });
+  assert.deepEqual([result.end, result.outcome, f.merges()], ['done', 'merged', 1]);
 });
 
 test('没有适用的核验者就停下，不跳过也不回退', async t => {

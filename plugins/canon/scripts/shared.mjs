@@ -79,11 +79,13 @@ export function parsePrUrl(url) {
   return { host, owner, name, number: Number(number), repo: `${host}/${owner}/${name}`, url: `https://${host}/${owner}/${name}/pull/${number}` };
 }
 // 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全。owner、name 用 -f 原样传字符串，只有 number 用 -F 传整数；GH_REPO 让 gh 按仓库的 owner 选账号。
-export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRefOid headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
+// baseTip 是目标分支此刻的提交；PR 自己的 baseRefOid 不行：目标分支前进后它停在旧提交上，PR 有新推送才更新。
+export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRef { target { oid } } headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
 export function viewPr(url) {
   const { host, owner, name, number, repo } = parsePrUrl(url) ?? fail(`不是标准的 GitHub PR 地址：${url}`);
-  return JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
+  const pr = JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
     '--jq', '.data.repository.pullRequest'], { ...ownEnv(), GH_REPO: repo }));
+  return { ...pr, baseTip: pr.baseRef?.target?.oid ?? '' };
 }
 // 合并已受理但还没合：进了合并队列，或开了自动合并。
 export const queued = pr => pr.state === 'OPEN' && Boolean(pr.mergeQueueEntry || pr.autoMergeRequest);
