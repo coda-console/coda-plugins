@@ -250,7 +250,7 @@ test('只读桥：prior-develop 按会话合并列出，只认同一交付与项
   // 摘要里没有 inputs；不带标签的快照只有最后结束的那一条。
   const brief = ({ id, spec: { inputs, ...spec }, status: { state } }) => ({ id, spec, status: { state } });
   await activate({ ...quiet, self: { handle: (name, handler) => { handlers[name] = handler; return { dispose() {} }; } }, query: async () => null, get: async ({ id }) => runs[id] ?? null,
-    list: async (kind, filter) => { asked.push(filter); return Object.values(runs).filter(run => filter.labels ? filter.labels[`session:${run.spec.origin.session}`] === 'true' : run.id === 'last').map(brief); } });
+    list: async (kind, filter) => { if (kind === 'coda/thread@1') throw new Error('读不到会话'); asked.push(filter); return Object.values(runs).filter(run => filter.labels ? filter.labels[`session:${run.spec.origin.session}`] === 'true' : run.id === 'last').map(brief); } });
   t.after(deactivate);
   const make = (id, day, status = {}, spec = {}) => { runs[id] = { id, spec: { project: 'p', plugin: 'canon', workflow: 'develop', inputs: { delivery: 'd' }, origin: { session: 'member' }, ...spec }, status: { state: 'failed', createdAt: `2026-01-0${day}T00:00:00.000Z`, jobs: [], tasks: [{ step: 'triage', state: 'skipped' }], ...status } }; };
   const prior = () => handlers['prior-develop']({ delivery: 'd', excludeRun: 'now' }), none = { verify: null, triaged: false, reworks: 0 };
@@ -283,9 +283,62 @@ test('只读桥：prior-develop 按会话合并列出，只认同一交付与项
   make('last', 4, { ...verified({ verify: verify('c', { wordDeviations: [{ id: 'W3' }], recordOnly: [{ title: '留档' }], numbered: { W: 3, C: 1 } }), triaged: true, reworks: 0 }), ...ready({ numbered: { W: 3, C: 1 }, reworks: 1 }) });
   found = await prior();
   assert.deepEqual([found.verify.wordDeviations, found.verify.waived, found.verify.recordOnly, found.verify.numbered, found.reworks], [[], [{ id: 'W3' }], [{ title: '留档' }], { W: 3, C: 1 }, 1]);
+
+  // 处理与裁决也写下状态：最后完成的作数，没有完成时间或时间一样的按流程先后；任何一份写着开过处理卡、或机主裁决的任务开过，都算开过。
+  const job = (name, state, finishedAt) => ({ job: name, finishedAt, outputs: { route: 'pr', state: state && JSON.stringify(state) } }), at = minute => `2026-01-05T00:0${minute}:00.000Z`;
+  const w1 = { verify: verify('e', { wordDeviations: [{ id: 'W1' }], numbered: { W: 1, C: 0 } }), triaged: true, reworks: 0 }, allowed = { ...w1, verify: { ...w1.verify, wordDeviations: [], waived: [{ id: 'W1' }] } }, later = { verify: verify('f'), triaged: false, reworks: 1 };
+  for (const [name, jobs, head, open, waived] of [
+    ['放行后取消', [job('ruled', allowed, at(3)), job('triaged', '', at(2)), job('verified', w1, at(1))], 'e', 0, 1],
+    ['没有完成时间', [job('ruled', allowed), job('verified', w1)], 'e', 0, 1],
+    ['裁决之后又核验了一轮', [job('verified', later, at(4)), job('ruled', allowed, at(3))], 'f', 0, 0],
+    ['裁决的输出读不出来', [job('verified', w1, at(1)), job('ruled', { verify: {} }, at(3))], 'e', 1, 0],
+  ]) {
+    make('last', 5, { state: 'cancelled', jobs });
+    found = await prior();
+    assert.deepEqual([found.verify.head, found.verify.wordDeviations.length, found.verify.waived.length, found.triaged], [head, open, waived, true], name);
+  }
+  for (const id of ['first', 'second']) delete runs[id];
+  make('last', 5, { jobs: [job('verified', { ...later, reworks: 0 }, at(1))], tasks: [{ step: 'owner-ruling', state: 'cancelled', startedAt: at(2) }] });
+  assert.equal((await prior()).triaged, true);
   delete runs.d;
   await assert.rejects(prior(), /读不到运行 d/);
   await assert.rejects(handlers['prior-develop']({ delivery: 'd' }), /需要 delivery 与 excludeRun/);
+});
+
+test('只读桥：prior-develop 在交付、旧成员、替换成员分属三个会话、旧成员又被挤出运行列表时，靠会话记录或本机分支的运行 ID 都找得回来', async t => {
+  const handlers = {}, runs = {}, asked = [], read = [];
+  const time = minute => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString(), ended = run => run.status.state !== 'running';
+  let threads = [];
+  // 与宿主一样：带会话标签给进行中的全部与最近结束的 32 条；不带标签的快照只有每个项目最后结束的一条。
+  await activate({ ...quiet, self: { handle: (name, handler) => { handlers[name] = handler; return { dispose() {} }; } }, query: async () => null,
+    get: async ({ id }) => { read.push(id); if (id === 'broken') throw new Error('读坏了'); return runs[id] ?? null; },
+    list: async (kind, { labels }) => {
+      if (kind === 'coda/thread@1') return threads;
+      if (labels) asked.push(Object.keys(labels)[0].slice('session:'.length));
+      const all = Object.values(runs), of = labels ? all.filter(run => labels[`session:${run.spec.origin.session}`] === 'true') : all;
+      return [...of.filter(run => !ended(run)), ...of.filter(ended).slice(labels ? -32 : -1)].map(({ id, spec: { inputs, ...spec }, status: { state, createdAt } }) => ({ id, spec, status: { state, createdAt } }));
+    } });
+  t.after(deactivate);
+  const make = (id, session, minute, over = {}, status = {}) => { runs[id] = { id, spec: { project: 'p', plugin: 'canon', workflow: 'develop', inputs: { delivery: 'd' }, origin: { session }, ...over }, status: { state: 'cancelled', createdAt: time(minute), jobs: [], tasks: [], ...status } }; };
+  make('d', 'parent', 1, { project: 'env', workflow: 'deliver', inputs: {} }, { state: 'running' });
+  make('before', 'member', 0);
+  make('old', 'member', 2, {}, { jobs: [{ job: 'verified', finishedAt: time(3), outputs: { route: 'triage', state: JSON.stringify({ verify: { head: 'a', mainPath: {}, wordDeviations: [], counterexamples: [{ id: 'C1' }], recordOnly: [], waived: [] }, triaged: true, reworks: 0 }) } }] });
+  for (let i = 0; i < 40; i++) make(`busy-${i}`, 'parent', 4 + i, { inputs: { delivery: 'x' }, workflow: 'lint' });
+  make('now', 'third', 50, {}, { state: 'running' });
+  const ask = more => { asked.length = read.length = 0; return handlers['prior-develop']({ delivery: 'd', excludeRun: 'now', ...more }); }, thread = (id, spec, archived = false) => ({ id, spec, status: { archived } });
+  const back = ({ verify, triaged }) => [verify?.head, verify?.counterexamples.map(({ id }) => id), triaged];
+
+  assert.deepEqual(back(await ask()), [undefined, undefined, false], '两条路都没有就找不到');
+  assert.deepEqual(back(await ask({ candidates: ['old', 'broken', 'gone', 'busy-1', 'now', null, ''] })), ['a', ['C1'], true], '本机分支');
+  assert.equal(read.filter(id => id === 'now').length, 1, '自己不当候选');
+  for (const [name, member] of Object.entries({ '同一根会话': thread('member', { project: 'q', parent: { kind: 'subagent', id: 'parent' } }), '同一项目，归档了也算': thread('member', { project: 'p' }, true), '交付的项目': thread('member', { project: 'env' }), '没有项目的活跃会话': thread('member', { workEnvironment: 'e' }) })) {
+    threads = [thread('parent', { project: 'env' }), thread('third', { project: 'p' }), member];
+    assert.deepEqual(back(await ask()), ['a', ['C1'], true], name);
+    assert.equal(read.includes('before'), false, '交付开工前的不必读');
+  }
+  threads = [thread('member', { project: 'q' }), thread('idle', { workEnvironment: 'e' }, true), thread('loop', { project: 'q', parent: { id: 'loop' } })];
+  assert.deepEqual(back(await ask()), [undefined, undefined, false]);
+  assert.deepEqual(asked, ['parent', 'third'], '无关的会话不问');
 });
 
 test('自报一节的读取与核验者的选择', () => {

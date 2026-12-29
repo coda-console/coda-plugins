@@ -27,6 +27,8 @@ const runLink = `coda://workflow-runs/${runId}`;
 const clean = () => isClean(state);
 const noted = answer => String(answer?.note ?? '').trim();
 // 交回修改时写的说明，留给核验者对照。这一步被重跑时不重复记。
+// 核验状态给同一交付的替换运行接着用（只读桥 prior-develop）：每次改动它的步骤都写一份。
+const carried = () => JSON.stringify({ verify: state.verify, triaged: Boolean(state.triaged), reworks: state.reworks });
 const notesWith = answer => { const text = noted(answer); return text && text !== state.notes.at(-1) ? [...state.notes, text] : state.notes; };
 // 目标分支自检查后已前进：项目检查、合并前检查与保护检查都没看过新的目标分支，这一轮不再自动签署，由机主决定。
 // 记在这一轮推送上：之后因别的原因重跑保护检查、读到新的提交，也不算没前进过；交了新提交、全部检查重跑才重新算。
@@ -42,7 +44,9 @@ const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
 function priorVerify() {
   const none = { verify: null, triaged: false, reworks: 0 };
   if (!delivery) return none;
-  const prior = trySelf('prior-develop', { delivery, excludeRun: runId });
+  // 每条运行都在仓里留下本地分支 canon/<运行 ID>：别的会话发起、已经挤出运行列表的旧成员靠它找回来。
+  const candidates = (tryGit('for-each-ref', '--format=%(refname:short)', 'refs/heads/canon/') ?? '').split('\n').map(name => name.slice('canon/'.length)).filter(id => id !== runId && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id));
+  const prior = trySelf('prior-develop', { delivery, excludeRun: runId, candidates });
   if (!prior) { console.log(`没有读到交付 ${delivery} 以前的核验，这次按首次核验处理。`); return none; }
   const { verify, triaged, reworks } = { ...none, ...prior }, at = verify?.head;
   const reachable = at && [() => tryGit('cat-file', '-e', `${at}^{commit}`), () => tryGit('fetch', '--quiet', 'origin', at)].some(read => read() !== null);
@@ -164,7 +168,7 @@ switch (action) {
     if (verify.head !== state.head) fail(`核验的是 ${verify.head}，不是现在的 ${state.head}`);
     save({ verify });
     const triage = !clean() && state.reworks === 0 && !state.triaged;
-    // state 给同一交付的替换运行接着用（只读桥 prior-develop）。
+    // 这时 develop.json 的 triaged 要等处理完才记，要开处理卡的这里先算开过。
     outputs({ route: triage ? 'triage' : 'pr', text: triage ? openText(verify) : '', clean: clean(), state: JSON.stringify({ verify, triaged: Boolean(state.triaged || triage), reworks: state.reworks }) });
     break;
   }
@@ -172,11 +176,11 @@ switch (action) {
     const answer = json('ANSWER', {}), { verify } = state, again = feedback => outputs({ route: 'triage', feedback });
     if (answer.choice === 'fixed') {
       save({ ...nextPush(), triaged: true, pendingRework: state.head, notes: notesWith(answer) });
-      outputs({ route: 'push', feedback: '' });
+      outputs({ route: 'push', feedback: '', state: carried() });
     } else if (answer.choice === 'declined') {
       if (verify.wordDeviations.length) again('主控无权单方放宽机主原话；确需放宽原话请选『请机主裁决原话分歧』，否则请补齐实现。');
       else if (!noted(answer)) again('不改反例要在备注写明理由，机主批准时会先看它。');
-      else { save({ triaged: true, declinedReason: noted(answer) }); outputs({ route: 'pr', feedback: '' }); }
+      else { save({ triaged: true, declinedReason: noted(answer) }); outputs({ route: 'pr', feedback: '', state: carried() }); }
     } else if (answer.choice === 'ask-owner') {
       if (!verify.wordDeviations.length) again('没有原话偏离要裁决：反例请修改，或写明理由不改。');
       else if (!noted(answer)) again('请在备注写明分歧点：机主的哪句话、你的理解、为什么现在这样做。');
@@ -191,10 +195,10 @@ switch (action) {
     if (answer.choice === 'allow') {
       const waived = verify.wordDeviations.map(w => ({ ...w, evidence: `机主本人于 ${now()} 裁决放行${noted(answer) ? `：${noted(answer)}` : ''}` }));
       save({ verify: { ...verify, wordDeviations: [], waived: [...verify.waived, ...waived] }, triaged: !verify.counterexamples.length });
-      outputs({ route: verify.counterexamples.length ? 'triage' : 'pr', feedback: '', text: openText(state.verify) });
+      outputs({ route: verify.counterexamples.length ? 'triage' : 'pr', feedback: '', text: openText(state.verify), state: carried() });
     } else {
       ask(`机主要求按原话补齐${noted(answer) ? `：${noted(answer)}` : '。'}\n\n${openText(verify)}\n\n只改这些，这是唯一一次因核验返工。`, { triaged: true, pendingRework: state.head });
-      outputs({ route: 'fix', feedback: '' });
+      outputs({ route: 'fix', feedback: '', state: carried() });
     }
     break;
   }

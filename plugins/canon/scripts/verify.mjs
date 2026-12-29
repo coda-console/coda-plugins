@@ -82,7 +82,7 @@ if (read.errors.length && said.session) {
 }
 if (read.errors.length) fail(`核验结果不合格式，改正一次后仍读不出来，不当作通过：\n${read.errors.map(error => `- ${error}`).join('\n')}`);
 
-const result = settle(read.value, previous, { cardTexts, agentOnlyTexts: [...divisions.map(([, text]) => text), selfReported(report), ...notes], hasRootThread: Boolean(context.rootThreadRef) });
+const result = settle(read.value, previous, { cardTexts, agentOnlyTexts: [...divisions.map(([, text]) => text), report, ...notes].filter(Boolean), hasRootThread: Boolean(context.rootThreadRef) });
 // 截图拷进产物：核验者的工作树会被回收。不是绝对路径的图片文件就不留。
 const folder = join(env.CODA_ARTIFACTS, 'screenshots');
 result.mainPath.screenshots = result.mainPath.screenshots.filter(path => isAbsolute(path) && /^\.(png|jpe?g|webp|gif)$/i.test(extname(path)) && existsSync(path) && statSync(path).isFile()).map(path => {

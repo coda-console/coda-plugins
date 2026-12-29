@@ -576,10 +576,10 @@ test('推送落盘后中断、重跑「推送改动」：照原出口去检查�
 
 // 一条成员运行结束了：把宿主会记下的写进世界，给之后的只读桥读。
 function record(f, id, result, day) {
-  const step = (name, outputs) => outputs ? [{ job: name, state: 'succeeded', outputs }] : [];
+  const step = (name, minute) => { const outputs = result.context[name]; return outputs ? [{ job: name, state: 'succeeded', finishedAt: `2026-01-0${day}T00:0${minute}:00.000Z`, outputs: Object.fromEntries(Object.entries(outputs).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')])) }] : []; };
+  const task = name => ({ step: name, state: result.times(name) ? 'succeeded' : 'skipped', ...result.times(name) && { startedAt: '2026-01-01T00:00:00.000Z' } });
   f.w.change(now => { now.runs[id] = { ...now.runs[id], state: result.end ? 'succeeded' : 'failed', spec: { inputs: { delivery: DELIVERY }, origin: { session: 'member' } },
-    status: { createdAt: `2026-01-0${day}T00:00:00.000Z`, jobs: step('verified', result.context.verified && Object.fromEntries(Object.entries(result.context.verified).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')]))),
-      tasks: [{ step: 'triage', state: result.times('triage') ? 'succeeded' : 'skipped', ...result.times('triage') && { startedAt: '2026-01-01T00:00:00.000Z' } }],
+    status: { createdAt: `2026-01-0${day}T00:00:00.000Z`, jobs: [...step('verified', 1), ...step('triaged', 2), ...step('ruled', 3)], tasks: [task('triage'), task('owner-ruling')],
       ...result.end && { outputs: { outcome: result.outcome, commit: result.commit, result: result.result } } } }; });
 }
 const inMember = { spec: { inputs: { delivery: DELIVERY }, origin: { session: 'member' } } };
@@ -609,6 +609,30 @@ test('同一交付里换一条运行：接着上一条核验的提交只做窄�
   f.w.change(now => { now.runs['run-third'] = { ...now.runs['run-third'], state: 'running', ...inMember, status: {} }; });
   const three = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } });
   assert.deepEqual([three.end, three.times('verify'), three.times('triage'), JSON.parse(three.result).openCounterexamples.map(c => c.id)], ['delivered', 0, 0, ['C2']]);
+});
+
+test('机主放行原话分歧后、走到交出凭据之前就取消：替换运行接着裁决后的状态，不再报、不再问；旧成员在第三个会话、列不出来时靠本机分支找回', async t => {
+  const f = setup(t, { answers: [block({ wordDeviations: [deviation] }), block()], runs: { [DELIVERY]: delivering }, context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '本仓只做 app', deliveryRequirement: '五种型号都要支持', deliveryByUser: true } });
+  f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
+  const first = handoff(f, '第一版'), cancelled = await f.go({ report: [], triage: [{ choice: 'ask-owner', note: '原话说的是三种常用的' }], 'owner-ruling': [{ choice: 'allow', note: '先做三种' }] }, { inputs: { ...first.inputs, report: REPORT } });
+  const old = '0f6f2a58-3a52-4b0e-9b53-6f0f5b6b1c11';
+  record(f, RUN, cancelled, 1);
+  f.repo.git('branch', `canon/${old}`, first.head);
+  f.w.change(now => {
+    const { [RUN]: run } = now.runs, { outputs: _outputs, ...status } = run.status;
+    assert.deepEqual(status.jobs.map(({ job }) => job), ['verified', 'triaged', 'ruled']);
+    delete now.runs[RUN];
+    // 没有结束输出，发起它的会话也没有记录；同项目后来又结束了一条，快照里没有它。
+    now.runs[old] = { ...run, id: old, state: 'cancelled', spec: { ...run.spec, origin: { session: 'gone' } }, status };
+    now.runs.newer = { found: true, id: 'newer', project: run.project, workflow: 'lint', state: 'succeeded', spec: { origin: { session: 'x' } }, status: {} };
+  });
+  const second = handoff(f, '第二版'), id = 'run-second';
+  mkdirSync(f.w.at(id));
+  Object.assign(f.w.env, { GITHUB_RUN_ID: id, CODA_ARTIFACTS: f.w.at(id) });
+  f.w.change(now => { now.runs[id] = { ...now.runs[old], id, state: 'running', spec: { inputs: { delivery: DELIVERY }, origin: { session: 'third' } }, status: {} }; });
+  const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } }), ready = JSON.parse(two.result), { prompt } = f.w.read().prompts.at(-1);
+  assert.match(prompt, /这是窄复核[\s\S]*机主本人已裁决放行，不要再报[\s\S]*W1/);
+  assert.deepEqual([two.end, two.times('triage'), two.times('owner-ruling'), ready.cleanVerify, ready.openDeviations.length, ready.waivedDeviations.map(w => w.id), ready.triaged], ['delivered', 0, 0, true, 0, ['W1'], true]);
 });
 
 test('换运行时上一条干净、没开过处理卡：窄复核发现新问题仍开一次；读不到以前的核验就按首次核验；以前的提交取不到就重新全量、但不再开卡', async t => {
@@ -659,12 +683,12 @@ test('核验者取会话链上 /canon 模式的「调研／核验」角色，没
 });
 
 test('原话偏离的来源由流程核对：没写来源请核验者改正；引文只在 Agent 写的汇报里、或标成卡片却不在卡片上的，降为只留档，不返工', async t => {
-  const { source: _source, ...bare } = deviation, made = [{ ...deviation, quote: '还要支持第六种' }, { ...deviation, id: 'W2', source: 'chat', quote: '型号 E 没有实机验过' }];
+  const { source: _source, ...bare } = deviation, made = [{ ...deviation, quote: '还要支持第六种' }, { ...deviation, id: 'W2', source: 'chat', quote: '型号 E 没有实机验过' }, { ...deviation, id: 'W3', source: 'chat', quote: '支持了五种型号' }];
   const f = setup(t, { policy: true, answers: [block({ wordDeviations: [bare] }), block({ wordDeviations: made })] });
   const result = await f.go({}), { prompts } = f.w.read();
   assert.deepEqual([result.end, result.times('triage'), result.times('approve'), prompts.length], ['done', 0, 0, 2]);
   assert.match(prompts[1].prompt, /wordDeviations\[0\]\.source 须是 card/);
-  assert.deepEqual(f.w.artifact('verify').recordOnly.map(r => r.title), ['「还要支持第六种」', '「型号 E 没有实机验过」']);
+  assert.deepEqual(f.w.artifact('verify').recordOnly.map(r => r.title), ['「还要支持第六种」', '「型号 E 没有实机验过」', '「支持了五种型号」'], '汇报里「做了什么」一节的话也不是机主说的');
   // Agent 免确认发起的：它写的需求进范围一节，不当卡片原文；根会话也读不到，就没有原话可对照。
   const g = setup(t, { answers: [block({ wordDeviations: [deviation] })], context: { rootThreadId: null, rootThreadRef: null, requirement: '五种型号都要支持', ownByUser: false, modeRoles: [] } });
   assert.equal((await g.go({ approve: [{ choice: 'merge' }] })).times('triage'), 0);

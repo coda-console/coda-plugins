@@ -42,12 +42,13 @@ const event = (id, { sent = 0, compactions = 0, list = roles, open = true, type 
   status: { compactions, modes: open ? [{ mode: MODE, sent }] : [] } } });
 // replay 是 watch 返回前宿主重放的输入框。
 async function rig(replay = []) {
-  const watchers = {}, told = [], disposed = [];
+  const watchers = {}, told = [], disposed = [], entries = new Map();
   let submit, rejecting = false;
   const handle = name => ({ dispose: () => { disposed.push(name); } });
   const active = await activate({
     self: { handle: name => handle(name) },
     protocols: { register: (kind, id, handler) => { assert.deepEqual([kind, id], ['coda/submission@1', 'canon']); submit = handler; return handle('submission'); } },
+    get: async ({ kind, id }) => { assert.equal(kind, 'coda/composer@1'); return entries.get(id) ?? null; },
     watch: async (kind, handler) => {
       watchers[kind] = handler;
       if (kind === 'coda/composer@1') for (const [id, options] of replay) await handler(event(id, { ...options, type: 'ADDED' }));
@@ -55,18 +56,26 @@ async function rig(replay = []) {
     },
     tell: async (thread, text) => { if (rejecting) throw new Error('送不到'); told.push([thread, text]); },
   });
-  const composer = (id, options) => watchers['coda/composer@1'](event(id, options));
+  // record 只改记录，不发事件：两个观察的先后不定。
+  const record = (id, options) => { const made = event(id, options); entries.set(id, made.entry); return made; };
+  const composer = (id, options) => watchers['coda/composer@1'](record(id, options));
   const turn = (id, running) => watchers.threads({ type: 'MODIFIED', id, object: { id, turn: running ? 't' : null } });
   const round = async id => { await turn(id, true); await turn(id, false); };
-  const send = (id, { list = roles, kind = 'message', modes = [] } = {}) => submit({ spec: { thread: kind === 'message' ? id : undefined, defaultTarget: { kind }, modes: [{ mode: MODE, values: { roles: list } }, ...modes] } });
-  return { active, watchers, disposed, submit, composer, turn, round, send, take: () => told.splice(0), reject: value => { rejecting = value; } };
+  // 只到消息参与者为止：宿主收没收下另说。收下由 composer 报 sent 加一。
+  const send = (id, { list = roles, kind = 'message', modes = [], text = '接着做' } = {}) => submit({ spec: { thread: kind === 'message' ? id : undefined, text, attachments: [], quotes: [], defaultTarget: { kind },
+    modes: [{ mode: MODE, values: { roles: list }, sent: entries.get(id)?.status.modes.find(({ mode }) => mode === MODE)?.sent ?? 0 }, ...modes] } });
+  return { active, watchers, disposed, submit, record, composer, turn, round, send, take: () => told.splice(0), reject: value => { rejecting = value; } };
 }
+
+const ON = { tell: [on(roles)] }, NEW = { tell: [on(other)] };
 
 test('首入：说明跟着用户下一条消息带上；没有消息就在一轮结束时补，都只给一次', async () => {
   const r = await rig();
   await r.composer('s1', { type: 'ADDED' });
-  assert.deepEqual(r.send('s1'), { tell: [on(roles)] });
+  assert.deepEqual(r.send('s1'), ON);
+  await r.composer('s1', { sent: 1 });
   assert.equal(r.send('s1'), null);
+  await r.composer('s1', { sent: 2 });
   await r.round('s1');
   await r.composer('s2', { type: 'ADDED' });
   assert.deepEqual(r.take(), []);
@@ -75,15 +84,103 @@ test('首入：说明跟着用户下一条消息带上；没有消息就在一�
   assert.deepEqual(r.take(), [['s2', on(roles)]]);
 });
 
+test('斜杠命令带不了说明：首条发 /help 不算给过，下一条普通消息或一轮结束时照样给；带附件、引用或 shell 模式的不是斜杠命令', async () => {
+  const r = await rig();
+  for (const id of ['s1', 's2']) {
+    await r.composer(id, { type: 'ADDED' });
+    assert.equal(r.send(id, { text: '/help' }), null);
+    await r.composer(id, { sent: 1 });
+  }
+  assert.deepEqual(r.send('s1'), ON);
+  await r.composer('s1', { sent: 2 });
+  await r.round('s1');
+  assert.deepEqual(r.take(), []);
+  await r.round('s2');
+  assert.deepEqual(r.take(), [['s2', on(roles)]]);
+  assert.equal(r.send('s2'), null);
+
+  await r.composer('s3', { type: 'ADDED' });
+  assert.deepEqual(r.send('s3', { text: '/ls', modes: [{ mode: 'composer/shell', values: {} }] }), ON);
+  const spec = { thread: 's3', text: '/x', defaultTarget: { kind: 'message' }, modes: [{ mode: MODE, values: { roles }, sent: 0 }] };
+  for (const more of [{ attachments: [{}] }, { quotes: [{}] }]) assert.deepEqual(r.submit({ spec: { ...spec, ...more } }), ON);
+  assert.equal(r.submit({ spec }), null);
+});
+
+test('宿主没收下的提交不算给过：改名单后那条被拒，停轮后补，或由重发的普通消息带上最新名单', async () => {
+  const r = await rig();
+  for (const id of ['s1', 's2', 's3']) {
+    await r.composer(id, { type: 'ADDED', sent: 1 });
+    await r.turn(id, true);
+    await r.composer(id, { sent: 1, list: other });
+    assert.deepEqual(r.send(id, { list: other }), NEW, '这一条随后被宿主拒绝，sent 不变');
+  }
+  await r.turn('s1', false);
+  assert.deepEqual(r.take(), [['s1', on(other)]]);
+  await r.round('s1');
+
+  assert.deepEqual(r.send('s2', { list: other }), NEW, '重发照样带');
+  await r.composer('s2', { sent: 2, list: other });
+  await r.turn('s2', false);
+
+  // 被拒之后跟一条斜杠命令：sent 加的一是命令的，不能当成前一条送到了。
+  assert.equal(r.send('s3', { list: other, text: '/help' }), null);
+  await r.composer('s3', { sent: 2, list: other });
+  assert.deepEqual(r.take(), []);
+  await r.turn('s3', false);
+  await r.round('s3');
+  assert.deepEqual(r.take(), [['s3', on(other)]]);
+});
+
+test('收下的事件晚于一轮结束：先读一次记录再判断，不重复给；读不到记录就补；已经退出或删掉的不补', async () => {
+  const r = await rig();
+  for (const id of ['s1', 's2', 's3']) { await r.composer(id, { type: 'ADDED' }); await r.turn(id, true); assert.deepEqual(r.send(id), ON); }
+  r.record('s1', { sent: 1 });
+  await r.turn('s1', false);
+  assert.deepEqual(r.take(), []);
+  await r.composer('s1', { sent: 1 });
+  await r.round('s1');
+  r.record('s2', { open: false });
+  await r.turn('s2', false);
+  assert.deepEqual(r.take(), []);
+  await r.composer('s2', { open: false });
+  assert.deepEqual(r.take(), [['s2', OFF]], '说不清收没收下时退出：告知一次');
+  const ending = r.turn('s3', false);
+  await r.watchers['coda/composer@1']({ type: 'DELETED', id: 's3' });
+  await ending;
+  assert.deepEqual(r.take(), []);
+});
+
 test('这一条开出新会话的（新任务、交接、子会话），说明随首条带去；没开模式的不理会', async () => {
   const r = await rig();
-  assert.deepEqual(r.send('new', { kind: 'thread' }), { tell: [on(roles)] });
+  assert.deepEqual(r.send('new', { kind: 'thread' }), ON);
   await r.composer('s1', { type: 'ADDED', sent: 1 }); // 带着模式新建的会话。
   await r.round('s1');
   assert.deepEqual(r.take(), [], '首条已带上，不再给');
-  for (const mode of ['composer/handoff', 'composer/subagent']) assert.deepEqual(r.send('s1', { modes: [{ mode, values: {} }] }), { tell: [on(roles)] }, mode);
+  for (const mode of ['composer/handoff', 'composer/subagent']) assert.deepEqual(r.send('s1', { modes: [{ mode, values: {} }] }), ON, mode);
   assert.equal(r.send('s1'), null);
   assert.equal(r.submit({ spec: { thread: 's1', defaultTarget: { kind: 'thread' }, modes: [{ mode: 'composer/ultra', values: {} }] } }), null);
+});
+
+test('新会话的首条是斜杠命令：说明没带上，留给下一条普通消息或这一轮结束；之后新开的会话不受影响', async () => {
+  const r = await rig();
+  assert.equal(r.send('new', { kind: 'thread', text: '/init' }), null);
+  await r.composer('s1', { type: 'ADDED', sent: 1 });
+  assert.deepEqual(r.send('s1'), ON);
+  await r.composer('s1', { sent: 2 });
+  assert.equal(r.send('s1', { text: '/init', modes: [{ mode: 'composer/handoff', values: {} }] }), null);
+  await r.composer('s2', { type: 'ADDED', sent: 1 });
+  await r.round('s2');
+  assert.deepEqual(r.take(), [['s2', on(roles)]]);
+  assert.deepEqual(r.send('new', { kind: 'thread' }), ON);
+  await r.composer('s3', { type: 'ADDED', sent: 1 });
+  await r.round('s3');
+  await r.round('s1');
+  assert.deepEqual(r.take(), []);
+  // 两种同时在开，分不清谁是谁：都补，宁可多一份。
+  r.send('new', { kind: 'thread', text: '/init' });
+  r.send('new', { kind: 'thread' });
+  for (const id of ['s4', 's5']) { await r.composer(id, { type: 'ADDED', sent: 1 }); await r.round(id); }
+  assert.deepEqual(r.take().map(([id]) => id), ['s4', 's5']);
 });
 
 test('改名单：下一条消息或一轮结束时给一份最新的；对话压缩后立即给，之后不重复', async () => {
@@ -91,11 +188,16 @@ test('改名单：下一条消息或一轮结束时给一份最新的；对话�
   await r.composer('s1', { type: 'ADDED', sent: 1 });
   for (const list of [[], other]) await r.composer('s1', { sent: 1, list });
   assert.deepEqual(r.take(), []);
-  assert.deepEqual(r.send('s1', { list: other }), { tell: [on(other)] });
+  assert.deepEqual(r.send('s1', { list: other }), NEW);
+  await r.composer('s1', { sent: 1, list: roles }); // 发出去还没收下时又改了。
   await r.composer('s1', { sent: 2, list: roles });
   await r.round('s1');
   assert.deepEqual(r.take(), [['s1', on(roles)]]);
-  await r.composer('s1', { sent: 0, compactions: 1 });
+  // 刚改完就发，改名单的事件晚到：收下时带的就是最新的，不再给。
+  assert.equal(r.send('s1', { list: roles }), null);
+  await r.composer('s1', { sent: 3, list: other });
+  assert.deepEqual(r.send('s1', { list: other }), NEW);
+  await r.composer('s1', { sent: 0, compactions: 1, list: roles });
   assert.deepEqual(r.take(), [['s1', on(roles)]]);
   await r.composer('s1', { sent: 0, compactions: 1 });
   await r.composer('s1', { compactions: 2, list: other });

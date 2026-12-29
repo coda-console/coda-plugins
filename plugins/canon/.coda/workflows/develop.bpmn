@@ -150,7 +150,7 @@
     <scriptTask id="triaged" name="记下处理" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="ANSWER" value="=triage" />
-        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="ruling" />
+        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="ruling" /><coda:output name="state" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" triaged</script>
     </scriptTask>
@@ -183,7 +183,7 @@ PR：{{pr.url}}
     <scriptTask id="ruled" name="记下裁决" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="ANSWER" value="=owner-ruling" />
-        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="text" />
+        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="text" /><coda:output name="state" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" ruled</script>
     </scriptTask>

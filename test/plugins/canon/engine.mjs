@@ -37,6 +37,7 @@ const bridge = () => import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(asy
   await activate({ self: { handle: (name, handler) => { handlers[name] = handler; return nothing; } }, protocols: { register: () => nothing }, watch: async () => nothing, tell: async () => {},
     // 与宿主一样：不带标签只有快照（进行中的，与每个项目最后结束的一条），带会话标签是那个会话的；摘要里都没有 inputs。
     list: async (kind, { labels } = {}) => {
+      if (kind === 'coda/thread@1') return Object.entries(world.threads ?? {}).map(([id, thread]) => ({ id, status: {}, ...thread }));
       const all = Object.values(world.runs).map(record), ended = run => ['succeeded', 'failed', 'cancelled'].includes(run.status.state);
       const found = labels ? all.filter(run => labels['session:' + run.spec.origin?.session] === 'true') : all.filter(run => !ended(run) || run === all.filter(other => ended(other) && other.spec.project === run.spec.project).at(-1));
       return found.map(({ id, spec: { inputs, ...spec }, status: { state } }) => ({ id, spec, status: { state } }));
