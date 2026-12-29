@@ -19,7 +19,8 @@
         <coda:env name="CHECK_HEAD" value="=inputs.head" />
         <coda:output name="approvalReason" />
       </extensionElements>
-      <script>node scripts/approval-check.mjs</script>
+      <script>node scripts/approval-check.mjs
+grep -q '^approvalReason=' "$GITHUB_OUTPUT"</script>
     </scriptTask>
     <sequenceFlow id="to-end" sourceRef="check" targetRef="end" />
     <endEvent id="end">

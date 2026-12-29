@@ -31,6 +31,22 @@ async function rootOf(coda, thread) {
   return root;
 }
 
+// 发起一条运行的会话（coda/workflow-run@1 的 spec.origin.session）；定时等没有会话的是 null。
+const sessionOf = found => found?.spec.origin?.session ?? null;
+// 多棒意图确认（canon/intent）的需求原文。必须是成功结束的 canon/intent、由机主本人确认，且与 root 同一根会话；不符就抛出原因。
+async function intentOf(coda, intent, root) {
+  const no = why => { throw new Error(`意图确认 ${intent} 不能用：${why}`); };
+  const found = await coda.get({ kind: RUN, id: intent }).catch(() => null);
+  if (!found) no('读不到这次运行');
+  const { spec, status } = found;
+  if (spec.plugin !== 'canon' || spec.workflow !== 'intent') no('不是 canon/intent 的运行');
+  if (status.state !== 'succeeded' || status.outputs?.outcome !== 'confirmed') no(`还没有确认完成（${status.state}）`);
+  if (status.outputs.startedBy !== 'user') no('不是机主本人点的「开工」，Agent 代答的不算');
+  const from = await rootOf(coda, sessionOf(found));
+  if (!from || from !== root) no('它与这次运行不在同一根会话');
+  return wordsOf(await requirementOf(coda, intent)) || String(spec.message ?? '').trim();
+}
+
 export async function activate(coda) {
   handlers = [
     // 一条运行：没有就是 { found: false }，由脚本写明。
@@ -42,10 +58,17 @@ export async function activate(coda) {
       return { found: true, id, local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
     }),
     // 核验要对照的机主原话在哪：根会话，以及本运行与所属交付各自的需求原文。deliveryRequirement 是机主发起交付时确认的原文，deliveryGoal 是交付用的整单目标（可能是「写需求」卡上补写的），两样分开给。
-    coda.self.handle('owner-context', async ({ thread, run, delivery } = {}) => {
+    // intentRequirement 是多棒意图确认的原文：intent 须与 thread 同一根会话；没给而所属交付绑定了一个，就用交付的，按交付所在的会话核实。给了却不能用就报错，绝不当作没有。
+    coda.self.handle('owner-context', async ({ thread, run, delivery, intent } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
       const [rootThreadId, own, parent, deliveryGoal] = await Promise.all([rootOf(coda, thread), requirementOf(coda, run), ...isId(delivery) ? [requirementOf(coda, delivery), goalOf(coda, delivery)] : [null, '']]);
-      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal };
+      let intentRequirement = '';
+      if (isId(intent)) intentRequirement = await intentOf(coda, intent, rootThreadId);
+      else if (isId(delivery)) {
+        const found = await coda.get({ kind: RUN, id: delivery }).catch(() => null), bound = found?.spec.inputs?.intent;
+        if (isId(bound)) intentRequirement = await intentOf(coda, bound, await rootOf(coda, sessionOf(found)));
+      }
+      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal, intentRequirement };
     }),
     // 项目里还没结束、跟着这个 PR 的 pull-request 运行，不论谁提供、哪个会话发起：有就是 PR 已被接管。
     coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {
@@ -54,13 +77,6 @@ export async function activate(coda) {
       return { runs: (await coda.list(RUN, { scope: 'local' }))
         .filter(({ spec, status }) => spec.project === project && spec.workflow === 'pull-request' && spec.key === key && !ENDED.includes(status.state))
         .map(({ id, spec, status }) => ({ id, plugin: spec.plugin ?? null, state: status.state })) };
-    }),
-    // 项目在这个提交上的本机运行（提交是发起时给的，或运行自己输出的）。哪些是发布流程、成没成由脚本判断。
-    coda.self.handle('publish-runs', async ({ project, commit } = {}) => {
-      if (!isId(project) || !isId(commit)) throw new Error('需要 project 与 commit');
-      return { runs: (await coda.list(RUN, { scope: 'local' }))
-        .filter(({ local, spec, status }) => local && spec.project === project && (spec.commit ?? status.outputs?.commit) === commit)
-        .map(({ id, spec, status }) => ({ id, workflow: spec.workflow, state: status.state, startedAt: status.startedAt ?? null, finishedAt: status.finishedAt ?? null })) };
     }),
     // 一个节点这一轮的实例，最新在最后：各自的 executionId、state、error 与 called 子运行。
     coda.self.handle('node-history', async ({ run, node } = {}) => {

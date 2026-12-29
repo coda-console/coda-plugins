@@ -5,8 +5,7 @@
 //   CHECK_BASE=<提交或引用，留空取 HEAD> CHECK_HEAD=<40 位小写 SHA> node scripts/approval-check.mjs
 // 输出 approvalReason：没有命中是空串，命中是中文原因的 JSON 数组文本（单行）。查不了（取不到提交、算不出分叉点）就非零退出。
 import { spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -52,11 +51,13 @@ const matches = pattern => text => [...text.matchAll(pattern)].map(match => matc
 const TOKEN = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?)|([\p{L}\p{N}_$]+)|(\s+)|([\s\S])/uy;
 const TEMPLATE = /(?:\\[\s\S]|\$(?!\{)|[^`\\$])*(?:`|\$\{)?/y;
 const REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/y;
-// 前一个记号是这些时，「/」开的是正则而不是除号。
+// 前一个记号是这些时，「/」开的是正则而不是除号。条件括号后面是语句的开头：它的闭括号记成空串。
+const CONDITION = /^(if|while|for|with)$/;
 const BEFORE_REGEX = /^([(,=:[!&|?{};+\-*%<>~^}]|return|typeof|case|of|in|delete|void|throw|instanceof|new|yield|await|else|do)?$/;
 
 export function scanSource(text) {
-  let code = '', mask = '', last = '', depth = 0;
+  let code = '', mask = '', last = '', before = '', depth = 0;
+  const parens = []; // 每个还没闭合的圆括号是不是条件括号
   const open = []; // 每个还没收尾的模板插值 ${ 所在的大括号层数
   const blank = chunk => chunk.replace(/[^\n]/g, ' ');
   const emit = (chunk, masked = chunk) => { code += chunk; mask += masked; };
@@ -78,8 +79,13 @@ export function scanSource(text) {
     else if (string) { emit(token, blank(token)); last = ')'; }
     else {
       emit(token);
-      if (word) last = word;
-      else if (!space) { last = other; depth += other === '{' ? 1 : other === '}' ? -1 : 0; }
+      if (word) { [before, last] = [last, word]; }
+      else if (!space) {
+        // for await (…) 看再前一个词；.if(…) 是方法调用，不是条件。
+        if (other === '(') parens.push(CONDITION.test(last) ? before !== '.' : last === 'await' && before === 'for');
+        [before, last] = [last, other === ')' && parens.pop() ? '' : other];
+        depth += other === '{' ? 1 : other === '}' ? -1 : 0;
+      }
     }
   }
   return { code, mask };
@@ -285,4 +291,4 @@ export function main(env = process.env, cwd = process.cwd()) {
   console.log(`分叉点 ${fork}\n${text}`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();

@@ -2,12 +2,12 @@
   "name": "@coda-console/canon",
   "id": "canon",
   "displayName": "Canon 开发流程",
-  "description": "单轮异厂取证核验与多仓环境协调的唯一开发流程",
+  "description": "单轮取证核验的单仓开发、多仓交付与多棒意图确认，结束输出给外部流程接着用",
   "icon": {
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "1.1.0",
+  "version": "2.0.0",
   "type": "module",
   "categories": [
     "工作流程"
@@ -61,7 +61,7 @@
           "title": "核验组合",
           "type": "object",
           "order": 1,
-          "description": "按写改动的 Agent 选异厂核验者：键是作者的 Agent（可细到模型、推理强度），「其他作者」兜底。核验者只取证，不决定能不能合并。发起时选了核验者就用选的。",
+          "description": "按写改动的 Agent 选核验者：键是作者的 Agent（可细到模型、推理强度），「其他作者」兜底。默认是空的，要先配一行；没有适用的就停下，不会跳过核验。核验者只取证，不决定能不能合并。发起时选了核验者就用选的。",
           "propertyNames": {
             "format": "coda-agent-match"
           },
@@ -69,32 +69,7 @@
             "type": "object",
             "format": "coda-agent"
           },
-          "default": {
-            "claude-sdk": {
-              "agent": "codex",
-              "mode": "agent"
-            },
-            "codex": {
-              "agent": "claude-sdk",
-              "mode": "auto"
-            },
-            "kimi": {
-              "agent": "codex",
-              "mode": "agent"
-            },
-            "grok": {
-              "agent": "codex",
-              "mode": "agent"
-            },
-            "opencode": {
-              "agent": "claude-sdk",
-              "mode": "auto"
-            },
-            "*": {
-              "agent": "codex",
-              "mode": "agent"
-            }
-          }
+          "default": {}
         },
         "canon.targetBranch": {
           "title": "合并目标分支",
@@ -115,7 +90,7 @@
         },
         "canon.mergePolicy": {
           "title": "合并策略",
-          "description": "写一行并填到期时间后，到期前由你本人开工的干净交付自动签署并合并，不再出批准卡。留空即关闭。最多一行，最长 7 天，超过或写错都按没有策略处理。有受保护改动、留给你决定的改动、未解的原话偏离或反例、不改反例的，以及默认合并后流程要你填字的，仍出批准卡等你。",
+          "description": "写一行并填到期时间后，到期前由你本人开工的干净交付自动签署并合并，不再出批准卡。留空即关闭。最多一行，最长 7 天，超过或写错都按没有策略处理。检查报出须你批准的改动、说不清要不要你批准、目标分支没有配置保护检查、核验后还有没解的偏离或反例，以及默认合并后流程要你填字的，仍出批准卡等你。",
           "type": "array",
           "items": {
             "type": "object",
@@ -141,6 +116,6 @@
         "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/target-branch.mjs\""
       }
     ],
-    "instructions": "用户只提需求：合入默认分支前每需求 workflow_run 带 confirm: true、message 写需求。多仓从入口开 deliver（title、expected），成员 develop（delivery、handoffRef、handoffHead、base），不 confirm；单仓 develop（title）。有提交带 report。查 canon-target-branch"
+    "instructions": "用户只提需求：合入默认分支前 workflow_run 带 confirm: true、message 写需求。单仓 develop（title）；多仓从入口开 deliver（title、expected），成员 develop 照登记卡、不 confirm；分几棒先开 intent，后续带 intent 不再 confirm。有提交带 report。查 canon-target-branch"
   }
 }

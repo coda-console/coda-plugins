@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { workflowProblem } from '@coda-console/protocol/workflow';
-import { approvalCheck, approvalReason, main, reasonLine } from '../scripts/approval-check.mjs';
+import { approvalCheck, approvalReason, main, migrationBlocks, reasonLine, scanSource } from '../scripts/approval-check.mjs';
 import { gitRepo } from './helpers/git-repo.mjs';
 
 const manifest = (name, version, more = {}) => ({ name: `@coda-console/${name}`, version, publishConfig: { access: 'public' }, ...more });
@@ -148,6 +150,32 @@ test('a change inside an existing migrate function or method counts even when it
   }, base), []);
 });
 
+test('a regex right after a condition is a regex: its brackets and comment marks do not swallow the code behind it', t => {
+  // 误当成除号时，正则里的 /* 会开一段注释，把后面的代码整段吞掉。
+  for (const head of ['if (cond)', 'while (next(a, (b)))', 'for (const s of list)', 'for await (const s of list)', 'with (box)', 'if (cond) /* 说明 */', 'if (a) x(); else if (b)']) {
+    const text = `${head} /[/*]/.test(s);\nfunction migrate() { return one; }\n`, { code, mask } = scanSource(text);
+    assert.equal(code, text.replace('/* 说明 */', ' '.repeat(8)), head);
+    assert.equal(mask.length, text.length);
+    assert.deepEqual(migrationBlocks(scanSource(text)), ['migrate() { return one; }'], head);
+  }
+  // 调用与分组的括号后面仍是除号，名叫 if 的方法也是。
+  for (const text of ['x = (a + b) / 2; // 说明 /', 'x = f(a) / g(b) / 2; /* 说明 */', 'x = box.if(a) / 2; // 说明 /', 'if (a) { x = (b) / 2; } // 说明 /']) {
+    const { code } = scanSource(text);
+    assert.ok(!code.includes('说明') && code.trimEnd().endsWith(text.includes('{') ? '}' : ';'), code);
+  }
+  const base = { ...BASE, 'plugins/env/lib/rows.mjs': 'export function check(s) {\n  if (s) /[/*]/.test(s);\n}\nexport async function migrate(db) {\n  await db.run(1);\n}\n' };
+  const found = reasons(t, { 'plugins/env/lib/rows.mjs': base['plugins/env/lib/rows.mjs'].replace('run(1)', 'run(2)') }, base);
+  assert.deepEqual(found, ['数据存储格式或迁移有改动：plugins/env/lib/rows.mjs']);
+});
+
+test('the script still runs when it is started through a symlink', t => {
+  const repo = gitRepo(t), head = repo.commit(BASE), link = join(repo.dir, 'linked.mjs'), output = join(repo.dir, 'linked-output');
+  symlinkSync(fileURLToPath(new URL('../scripts/approval-check.mjs', import.meta.url)), link);
+  const done = spawnSync(process.execPath, [link], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, CHECK_BASE: '', CHECK_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: '' } });
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(readFileSync(output, 'utf8'), 'approvalReason=\n');
+});
+
 test('files that are migrations by their path count, tests and notes do not', t => {
   for (const path of ['plugins/demo/migrations/001.json', 'plugins/demo/lib/migrate-rows.mjs', 'scripts/Migration.mjs']) {
     only(t, { [path]: '{}\n' }, '数据存储格式或迁移有改动', path);
@@ -221,4 +249,6 @@ test('the workflow joins approval and publishes approvalReason', async () => {
   assert.ok(!await workflowProblem(xml, 'approval-check'));
   assert.match(xml, /<coda:join hook="approval" \/>/);
   assert.match(xml, /<coda:output name="approvalReason" value="=check\.approvalReason" \/>/);
+  // 脚本没写出结论就让步骤失败，不当成没有命中。
+  assert.match(xml, /\ngrep -q '\^approvalReason=' "\$GITHUB_OUTPUT"<\/script>/);
 });

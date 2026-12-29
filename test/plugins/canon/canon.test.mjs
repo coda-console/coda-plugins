@@ -1,48 +1,52 @@
-// canon 的清单、流程定义、只读桥、核验结果的解析与硬过滤、合并策略、目标分支命令与开场说明。
+// canon 的清单、流程定义、只读桥、核验结果的解析与硬过滤、要不要本人批准的汇总、合并策略、目标分支命令与开场说明。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { activate, deactivate } from '../../../plugins/canon/main.mjs';
 import { neverChecked, waitForChecks } from '../../../plugins/canon/scripts/github-checks.mjs';
+import { ownerDecisions } from '../../../plugins/canon/scripts/owner-decisions.mjs';
 import { currentPolicy, mergePolicy } from '../../../plugins/canon/scripts/policy.mjs';
 import { isClean, openText, pickReviewer, readBlock, recordText, selfReported, settle, usedIds } from '../../../plugins/canon/scripts/verify-lib.mjs';
-import { later, PLUGIN, repository, sha, world } from './engine.mjs';
+import { later, PLUGIN, repository, RUN, sha, walk, world } from './engine.mjs';
 
 const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8')), lock = JSON.parse(readFileSync(join(PLUGIN, 'package-lock.json'), 'utf8'));
 const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8');
 
-test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明两种开工方式', () => {
+test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明三条流程怎么开', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '1.1.0', 112, '6.107.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['1.1.0', '1.1.0', '6.107.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '2.0.0', 112, '6.107.0']);
+  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['2.0.0', '2.0.0', '6.107.0']);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
-  for (const part of ['用户只提需求', 'report', 'confirm: true', 'message', 'deliver', 'develop', 'title', 'expected', 'delivery', 'handoffRef', 'handoffHead', 'base', 'canon-target-branch']) assert.ok(instructions.includes(part), part);
+  for (const part of ['用户只提需求', 'report', 'confirm: true', 'message', 'deliver', 'develop', 'title', 'expected', 'intent', 'canon-target-branch']) assert.ok(instructions.includes(part), part);
   assert.deepEqual(Object.keys(configuration.properties), ['canon.reviewers', 'canon.targetBranch', 'canon.mergeMethod', 'canon.mergePolicy']);
+  assert.deepEqual(configuration.properties['canon.reviewers'].default, {}, '核验者由用户自己配，不替他选');
   const { items } = configuration.properties['canon.mergePolicy'];
   assert.deepEqual([Object.keys(items.properties), items.required], [['until'], ['until']]);
 });
 
-test('两条流程合乎方言，挂点与输入照约定；只有本人能答的卡都带空的 coda:fields', async () => {
+test('三条流程合乎方言，结束输出照约定，挂点与输入照约定；只有本人能答的卡都带空的 coda:fields', async () => {
   const expected = {
-    develop: ['develop', ['title', 'delivery', 'handoffRef', 'handoffHead', 'base', 'reviewer', 'devices', 'device', 'contract', 'report', 'noProtectedChanges'], ['owner-ruling', 'device', 'configure', 'approve']],
-    deliver: ['environment-develop', ['expected', 'reviewer', 'title', 'devices', 'device'], ['device', 'configure', 'approve', 'reconfirm']],
+    develop: [['develop'], ['title', 'delivery', 'intent', 'handoffRef', 'handoffHead', 'base', 'reviewer', 'report'], ['owner-ruling', 'configure', 'approve'], ['outcome', 'commit', 'result'], ['delivered', 'done', 'stopped']],
+    deliver: [['environment-develop'], ['expected', 'reviewer', 'title', 'intent'], ['configure', 'approve', 'reconfirm'], ['outcome', 'result'], ['done', 'nothing', 'stopped']],
+    intent: [[], ['title'], [], ['outcome', 'intentId', 'startedBy'], ['done']],
   };
-  for (const [name, [hook, inputs, cards]] of Object.entries(expected)) {
+  for (const [name, [hooks, inputs, cards, outputs, ends]] of Object.entries(expected)) {
     assert.equal(await workflowProblem(bpmn(name), name), null, name);
     const { root } = await readWorkflow(bpmn(name), name), [process] = root.rootElements.filter(e => e.$type === 'bpmn:Process');
     const values = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`), all = list => list.flatMap(e => [e, ...all(e.flowElements ?? [])]);
-    assert.deepEqual([process.id, values(process, 'Join').map(join => join.hook), values(process, 'Input').map(input => input.name)], [name, [hook], inputs]);
+    assert.deepEqual([process.id, values(process, 'Join').map(join => join.hook), values(process, 'Input').map(input => input.name)], [name, hooks, inputs]);
     const owned = all(process.flowElements).filter(node => node.assignee === 'user');
     assert.deepEqual(owned.map(node => node.id).sort(), cards.toSorted());
     for (const node of owned) assert.deepEqual(values(node, 'Fields').map(field => field.value), ['="[]"'], node.id);
-    const live = all(process.flowElements).find(node => node.id === 'live');
-    assert.deepEqual(values(live, 'Choice').map(({ id, name, note }) => [id, name, note]), [['passed', '通过', 'required'], ['unverified', '没验到（写明原因）', 'required'], ['failed', '有问题', 'required']]);
+    const ending = process.flowElements.filter(node => node.$type === 'bpmn:EndEvent');
+    assert.deepEqual(ending.map(node => node.id).sort(), ends);
+    for (const node of ending) assert.deepEqual(values(node, 'Output').map(output => output.name), outputs, `${name}/${node.id}`);
   }
 });
 
@@ -63,7 +67,7 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   threads.root = { spec: {} };
   requirements.run = { message: ' 五种都要 ' };
   requirements.delivery = { message: '整个环境的需求', truncated: { message: true } };
-  assert.deepEqual(await context({ thread: 'child', run: 'run', delivery: 'delivery' }), { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种都要', deliveryRequirement: '整个环境的需求\n…（需求原文过长，已截断）', deliveryGoal: '' });
+  assert.deepEqual(await context({ thread: 'child', run: 'run', delivery: 'delivery' }), { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种都要', deliveryRequirement: '整个环境的需求\n…（需求原文过长，已截断）', deliveryGoal: '', intentRequirement: '' });
   // 交付开工时没写需求、在「写需求」卡补的整单目标单独给，不冒充机主发起时的原文；jobs 是数组或对象都认，取最新的「准备交付」。
   requirements.blank = { message: '' };
   const jobs = [{ job: 'init', outputs: { goal: '旧的' } }, { job: 'ready', outputs: {} }, { job: 'init', outputs: { title: '跨仓', goal: ' 接口兼容旧客户端 ' } }];
@@ -81,7 +85,7 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   assert.equal((await context({ thread: 't0', run: 'run' })).rootThreadId, 't15');
   assert.equal(reads.length, 16);
   threads.lost = new Error('没有权限');
-  assert.deepEqual(await context({ thread: 'lost', run: 'none' }), { rootThreadId: null, rootThreadRef: null, requirement: '', deliveryRequirement: '', deliveryGoal: '' });
+  assert.deepEqual(await context({ thread: 'lost', run: 'none' }), { rootThreadId: null, rootThreadRef: null, requirement: '', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '' });
   assert.equal((await context({ run: 'run' })).rootThreadId, null, '定时等没有会话的运行');
   await assert.rejects(context({ thread: 'child' }), /需要 run/);
 
@@ -89,12 +93,20 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   assert.deepEqual(await handlers.get('run')({ run: 'run' }), { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'develop', state: 'running', spec: runs.run.spec, status: runs.run.status, requirement: requirements.run });
   assert.deepEqual(await handlers.get('run')({ run: 'gone' }), { found: false });
   assert.deepEqual((await handlers.get('pull-request-runs')({ project: 'p', url: 'https://github.com/A/b/pull/1' })).runs.map(run => run.id), ['a']);
-  // 合并提交上的本机运行：只要这个项目、这个提交的本机记录；提交记在 spec 或输出里都算，不替脚本挑是不是发布流程。
-  const commit = sha('1'), row = (id, over = {}, spec = {}, status = {}) => ({ id, local: true, ...over, spec: { project: 'p', workflow: 'publish', commit, ...spec }, status: { state: 'succeeded', startedAt: 's', finishedAt: 'f', ...status } });
-  listed = [row('one'), row('two', {}, { commit: undefined }, { state: 'running', finishedAt: undefined, outputs: { commit } }), row('copy', { local: false }), row('other', {}, { project: 'q' }), row('old', {}, { commit: sha('2') }), row('none', {}, { commit: undefined })];
-  assert.deepEqual(await handlers.get('publish-runs')({ project: 'p', commit }), { runs: [{ id: 'one', workflow: 'publish', state: 'succeeded', startedAt: 's', finishedAt: 'f' }, { id: 'two', workflow: 'publish', state: 'running', startedAt: 's', finishedAt: null }] });
-  await assert.rejects(handlers.get('publish-runs')({ project: 'p' }), /需要 project 与 commit/);
   assert.deepEqual(await handlers.get('node-history')({ run: 'run', node: 'x' }), { instances: [{ executionId: 'e' }] });
+  // 意图确认：原文过长照样写明截断；读不到 requirement 时用记录里的 message；交付绑定的按交付所在的会话核实。
+  Object.assign(threads, { a: { spec: { parent: { id: 'top' } } }, b: { spec: { parent: { id: 'top' } } }, top: { spec: {} } });
+  runs.intent = { id: 'intent', local: true, spec: { plugin: 'canon', workflow: 'intent', message: '整单', origin: { session: 'a' } }, status: { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user' } } };
+  runs.batch = { id: 'batch', local: true, spec: { inputs: { intent: 'intent' }, origin: { session: 'b' } }, status: { state: 'running' } };
+  const intentOf = async input => (await context({ run: 'run', ...input })).intentRequirement;
+  assert.equal(await intentOf({ thread: 'b', intent: 'intent' }), '整单');
+  requirements.intent = { message: '整单原文', truncated: { message: true } };
+  assert.equal(await intentOf({ thread: 'b', intent: 'intent' }), '整单原文\n…（需求原文过长，已截断）');
+  assert.match(await intentOf({ thread: 'elsewhere', delivery: 'batch' }), /整单原文/);
+  await assert.rejects(intentOf({ thread: 'nowhere', intent: 'intent' }), /意图确认 intent 不能用：它与这次运行不在同一根会话/);
+  await assert.rejects(intentOf({ intent: 'intent' }), /不在同一根会话/, '两边都没有会话也不算相同');
+  runs.batch.spec.origin = {};
+  await assert.rejects(intentOf({ thread: 'b', delivery: 'batch' }), /不在同一根会话/, '交付绑定的意图不能用时不当作没有');
   await deactivate();
   assert.equal(handlers.size, 0);
 });
@@ -151,10 +163,47 @@ test('新条目不能用以前的编号：没解的、放行过的、已经解�
 test('自报一节的读取与核验者的选择', () => {
   assert.equal(selfReported('### 做了什么\nx\n### 自报未做与未验\n- 没验 iPad\n#### 细节\n更多\n'), '- 没验 iPad\n#### 细节\n更多');
   for (const report of ['', '### 自报未做与未验\n\n### 别的\nx', undefined]) assert.equal(selfReported(report), '');
-  const reviewers = { '*': { agent: 'x' }, codex: { agent: 'y' }, 'codex|gpt|high': { agent: 'z' } };
-  assert.deepEqual([{ impl: 'codex', session: { model: 'gpt', effort: 'high' } }, { impl: 'codex', session: { model: 'gpt', effort: 'low' } }, { impl: 'kimi' }, { impl: 'kimi', picked: { agent: 'p' } }].map(input => pickReviewer({ reviewers, ...input }).agent), ['z', 'y', 'x', 'p']);
-  assert.equal(pickReviewer({ impl: 'kimi' }), null);
-  for (const [author, reviewer] of Object.entries(manifest.contributes.configuration.properties['canon.reviewers'].default)) assert.notEqual(author, reviewer.agent, '默认都是异厂');
+  const reviewers = { '*': { agent: 'x' }, writer: { agent: 'y' }, 'writer|m1|high': { agent: 'z' } };
+  assert.deepEqual([{ impl: 'writer', session: { model: 'm1', effort: 'high' } }, { impl: 'writer', session: { model: 'm1', effort: 'low' } }, { impl: 'other' }, { impl: 'other', picked: { agent: 'p' } }].map(input => pickReviewer({ reviewers, ...input }).agent), ['z', 'y', 'x', 'p']);
+  assert.equal(pickReviewer({ impl: 'other' }), null);
+  assert.equal(pickReviewer({ impl: 'writer', reviewers: { other: { agent: 'x' } } }), null, '没有适用的就是没有，不回退');
+});
+
+test('要不要本人批准：两种写法的理由、说不清的地方、去重保序、200 字与条数上限；核对每条子运行的提交', () => {
+  const base = 'main', baseSha = sha('b'), head = sha('a'), records = {};
+  const item = (id, commit, outputs = {}, over = {}) => { records[id] = { state: 'succeeded', commit, inputs: {}, outputs, ...over }; return { workflow: id, runId: id, state: 'succeeded', outputs }; };
+  const ask = (over = {}, read = id => records[id] ?? null) => ownerDecisions({ base, baseSha, head, approval: [item('default-guard', baseSha)], check: [], premerge: [], ...over }, read);
+  assert.deepEqual(ask(), { base: baseSha, head, items: [], unknown: [] });
+  const reasons = outputs => { const { items, unknown } = ask({ approval: [item('guard', baseSha, outputs)] }); return [items, unknown.map(text => text.replace('检查 guard（运行 guard）：', ''))]; };
+  for (const [outputs, items, unknown = []] of [
+    [{ approvalReason: '' }, []], [{ approvalReason: '[]' }, []], [{ ownerDecisions: '' }, []], [{ ownerDecisions: '[]' }, []],
+    [{ approvalReason: '改了 门禁\n\u0007第二行\u202e' }, ['改了 门禁 第二行']], [{ approvalReason: '{"a":1}' }, ['{"a":1}']], [{ approvalReason: 'null' }, ['null']],
+    [{ approvalReason: '["甲","乙","甲"]', ownerDecisions: '["丙","乙"]' }, ['甲', '乙', '丙']],
+    [{ approvalReason: ' \n ' }, [], ['approvalReason 只有空白']], [{ approvalReason: 3 }, [], ['approvalReason 不是字符串']], [{ approvalReason: ['甲'] }, [], ['approvalReason 不是字符串']],
+    [{ approvalReason: '["甲",3,""]' }, ['甲'], ['approvalReason 第 2 项不是非空文字']], [{ ownerDecisions: '一句话' }, [], ['ownerDecisions 不是 JSON 字符串数组']],
+  ]) assert.deepEqual(reasons(outputs), [items, unknown], JSON.stringify(outputs));
+  const [[long]] = reasons({ approvalReason: '字'.repeat(201) }), [[full]] = reasons({ approvalReason: '字'.repeat(200) });
+  assert.deepEqual([[...long].length, long.endsWith('…'), full], [200, true, '字'.repeat(200)]);
+  const [many] = reasons({ approvalReason: JSON.stringify(Array.from({ length: 25 }, (_, i) => `第 ${i} 项`)) });
+  assert.deepEqual([many.length, many.at(-1)], [20, '另有 6 项，见各检查的运行']);
+
+  // 0 个加入者、没成功、读不到、提交不符：都是说不清；已经给出的理由照收。
+  const unknown = (over, read) => ask(over, read).unknown;
+  assert.match(unknown({ approval: [] })[0], /目标分支 main（b{12}）没有配置加入 approval/);
+  assert.match(unknown({ approval: null, approvalError: '超时\n重试过' })[0], /没有成功：超时 重试过$/);
+  assert.deepEqual(unknown({ check: null, premerge: null }), ['读不到项目检查（check）的运行', '读不到合并前检查（premerge）的运行']);
+  assert.match(unknown({}, () => null)[0], /读不到运行记录/);
+  assert.match(unknown({}, () => { throw new Error('断网'); })[0], /读不到运行记录/);
+  assert.match(unknown({ approval: [item('guard', head)] })[0], /不是目标分支的提交/);
+  assert.match(unknown({ approval: [item('guard', baseSha, {}, { inputs: { head: sha('d') } })] })[0], /评估的不是待合并的提交/);
+  assert.match(unknown({ check: [item('ci', baseSha)] })[0], /不是待合并的提交/);
+  assert.match(unknown({ premerge: [item('late', head, {}, { state: 'failed' })] })[0], /没有成功结束（failed）/);
+  const stale = ask({ approval: [item('guard', sha('d'), { approvalReason: '改了门禁' })] });
+  assert.deepEqual([stale.items, stale.unknown.length], [['改了门禁'], 1]);
+  // 批次里没带结束输出的，从运行记录里读；记录里也没有就是没给理由，提交仍要对得上。
+  const bare = item('guard', baseSha, { approvalReason: '记录里有' });
+  delete bare.outputs;
+  assert.deepEqual(ask({ approval: [bare] }).items, ['记录里有']);
 });
 
 test('合并策略：至多一行、只认 until、带时区、最长 7 天；还要本人开工', () => {
@@ -168,7 +217,7 @@ test('合并策略：至多一行、只认 until、带时区、最长 7 天；�
   try {
     process.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
     assert.ok(currentPolicy({ CODA_RUN_START: 'user' }).until);
-    for (const start of [undefined, 'agent', 'schedule']) assert.match(currentPolicy({ CODA_RUN_START: start }).problem, /不是你本人开工/);
+    for (const start of [undefined, 'other', 'agent', 'schedule']) assert.match(currentPolicy({ CODA_RUN_START: start }).problem, /不是你本人开工/);
   } finally { if (before === undefined) delete process.env.CODA_PLUGIN_SETTINGS; else process.env.CODA_PLUGIN_SETTINGS = before; }
 });
 
@@ -183,9 +232,24 @@ test('canon-target-branch：设置优先，没填问 origin 的默认分支，�
   assert.equal(manifest.contributes.commands[0].name, 'canon-target-branch');
 });
 
+test('意图确认：立即结束，交出运行 ID 与开工来历；没有来历的不算本人', async t => {
+  for (const [start, startedBy] of [['user', 'user'], ['other', 'other'], ['', 'other']]) {
+    const w = world(t);
+    w.env.CODA_RUN_START = start;
+    const { end, outcome, intentId, startedBy: by, path } = await walk(w, 'intent', { inputs: { title: '三棒的需求' }, message: '整单' });
+    assert.deepEqual([end, outcome, intentId, by, path], ['done', 'confirmed', RUN, startedBy, ['start', 'confirm', 'done']]);
+  }
+});
+
+test('插件里不写任何一家 Agent 或厂商的名字，也没有发包等待、设备与真实环境验证的残留', () => {
+  const files = readdirSync(PLUGIN, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => join(e.parentPath, e.name)).filter(path => !path.includes('node_modules') && !/LICENSE$/.test(path));
+  assert.ok(files.length > 15);
+  for (const path of files) assert.doesNotMatch(readFileSync(path, 'utf8'), /异厂|同厂|claude|codex|kimi|grok|opencode|npm-published|publish-runs|memberReady|release-auto|live-record/i, path);
+});
+
 test('脚本不引入宿主没有的东西：流程只用宿主提供的动作，提示词的占位都由脚本填', () => {
-  const actions = [...`${bpmn('develop')}${bpmn('deliver')}`.matchAll(/coda:action="([^"]+)"/g)].map(([, action]) => action);
-  assert.deepEqual([...new Set(actions)].sort(), ['fast-forward-repo', 'hold-group', 'hook-joiners', 'run-workflows', 'session-environment-changes', 'tell-session']);
+  const actions = [...`${bpmn('develop')}${bpmn('deliver')}${bpmn('intent')}`.matchAll(/coda:action="([^"]+)"/g)].map(([, action]) => action);
+  assert.deepEqual([...new Set(actions)].sort(), ['fast-forward-repo', 'hook-joiners', 'run-workflows', 'session-environment-changes', 'tell-session']);
   const source = readFileSync(join(PLUGIN, 'scripts/verify.mjs'), 'utf8');
   for (const file of ['verify', 'scope-full', 'scope-narrow']) for (const [, name] of readFileSync(join(PLUGIN, `prompts/${file}.md`), 'utf8').replace(/^<!--[\s\S]*?-->/, '').matchAll(/\{\{(\w+)\}\}/g)) assert.match(source, new RegExp(`\\b${name}(?::|,| })`), name);
 

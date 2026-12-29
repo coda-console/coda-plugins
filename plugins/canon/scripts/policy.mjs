@@ -23,8 +23,8 @@ export function currentPolicy(env = process.env) {
   return policy?.until && env.CODA_RUN_START !== 'user' ? { problem: '这次不是你本人开工的（或 Coda 没有给出开工来历）' } : policy;
 }
 
-// 检查报出的「留给用户本人决定的改动」（owner-decisions.mjs）：不能自动签署的原因。
-export const decisionBlocks = ({ items, unknown }) => [items.length && `有 ${items.length} 项留给你决定的改动`, unknown.length && `说不清有没有留给你决定的改动（${unknown[0]}）`].filter(Boolean);
-// 批准卡上的那一段；都确认没有是空串。原文是仓里的检查写的，加引号写在行内。
+// 要不要本人批准的汇总（owner-decisions.mjs）：不能自动签署的原因。
+export const decisionBlocks = ({ items, unknown }) => [items.length && `有 ${items.length} 项改动须你批准`, unknown.length && `有 ${unknown.length} 处说不清要不要你批准`].filter(Boolean);
+// 批准卡上的那一段；没有理由也没有说不清的是空串。原文是仓里的检查写的，加引号写在行内。
 export const decisionsText = ({ items, unknown }) => items.length || unknown.length
-  ? ['### 留给你决定的改动', ...items.map(text => `- 「${text}」`), ...unknown.map(why => `- 说不清有没有：${why}`)].join('\n') : '';
+  ? ['### 须你批准的改动', ...items.map(text => `- 「${text}」`), ...unknown.map(why => `- 说不清：${why}`)].join('\n') : '';

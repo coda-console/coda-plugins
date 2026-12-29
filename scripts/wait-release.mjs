@@ -5,8 +5,7 @@
 //   WAIT_COMMIT=<40 位小写 SHA> [WAIT_PACKAGES=<包名，逗号或空格分隔>] node scripts/wait-release.mjs
 // 可发布包的认法与 publish-npm.mjs 的 packages() 相同，只是从提交里读，不看工作区。
 import { spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { REGISTRY, REPO, WORKFLOW } from './publish-npm.mjs';
@@ -171,7 +170,7 @@ export async function waitRelease({ commit, packages = '', cwd = process.cwd(), 
         let source = succeeded.find(entry => versionAt(entry.headSha, target.package) === target.version);
         if (integrity && !source) source = olderRun(target);
         if (integrity && source) {
-          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: source.databaseId });
+          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: String(source.databaseId) });
           log(`${spec(target)} 已发布（运行 ${link(source.databaseId)}）`);
           continue;
         }
@@ -206,4 +205,4 @@ export async function main(env = process.env, options = {}) {
     ? `${receipts.map(({ package: name, version }) => `- ${name}@${version} 已发布`).join('\n')}\n` : '没有要发布的版本\n');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
