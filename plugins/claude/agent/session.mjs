@@ -533,7 +533,8 @@ export class ClaudeSession {
         if (input.ended) throw notRunning();
         if (this.lent) {
           const { release: manifest, sha256, supportsExecRead: execRead, untimed, gitRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, untimed, gitRead, tmp });
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; },
+            { manifest, sha256, execRead, untimed, gitRead, tmp, onLogin: login => { if (input === this.input && !this.storedLogin) this.login = login; } });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
