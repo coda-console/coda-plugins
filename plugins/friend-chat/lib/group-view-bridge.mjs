@@ -157,24 +157,13 @@ export function createGroupViewBridge(coda, groups) {
       return groups.appendGroupAttachment({ uploadId, offset: input.offset, bytes: chunkOf(input.bytesBase64, '这一块') });
     },
     commitGroupAttachment: async input => groups.commitGroupAttachment({ uploadId: text(input?.uploadId, '上传 ID') }),
-    // 按可见未撤回消息里的原件或预览摘要找签发机，几台都有时依次试：只有明确无副作用的无路或缺件才换下一台，别的失败原样报；
-    // 都不行报第一台的。没有匹配的消息按作者选路。
     async fetchGroupAttachment(input) {
       const group = groupId(input), fromAuthor = authorOf({ author: input.fromAuthor });
       const messages = await groups.attachedMessages(group);
-      const sources = [...new Set(messages.filter(one => one.author === fromAuthor && one.attachments.some(file =>
-        file.sha256 === input.sha256 || file.preview?.sha256 === input.sha256)).map(one => one.machine))];
-      let first;
-      for (const fromMachine of sources.length ? sources : [undefined]) {
-        try {
-          const { sha256, size } = await groups.cacheGroupAttachment({ group, fromAuthor, fromMachine, sha256: input.sha256 });
-          return { sha256, size, chunkBytes: CHUNK_BYTES };
-        } catch (e) {
-          first ??= e;
-          if (!['no_route', 'not_found'].includes(e?.code) || e.effects !== 'none') throw e;
-        }
-      }
-      throw first;
+      const source = messages.find(one => one.author === fromAuthor && one.attachments.some(file =>
+        file.sha256 === input.sha256 || file.preview?.sha256 === input.sha256));
+      const { sha256, size } = await groups.cacheGroupAttachment({ group, fromAuthor, fromMachine: source?.machine, sha256: input.sha256 });
+      return { sha256, size, chunkBytes: CHUNK_BYTES };
     },
     async readGroupAttachmentChunk(input) {
       const group = groupId(input);

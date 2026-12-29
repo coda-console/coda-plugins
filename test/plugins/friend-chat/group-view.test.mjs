@@ -93,47 +93,6 @@ test('公开取件从签发消息的机器取得原件和预览，无消息时�
   for (const sha256 of [file, preview, other]) assert.equal((await view.fetchGroupAttachment({ group, fromAuthor, sha256 })).sha256, sha256);
 });
 
-test('公开取件遇同作者同摘要多台签发：最近那台明确无路或缺件才换有证据的另一台，别的失败原样报', async () => {
-  const group = 'grp:' + '1'.repeat(32), fromAuthor = 'ed25519:' + 'ab'.repeat(32), stranger = 'ed25519:' + 'cd'.repeat(32);
-  const [dup, preview, other] = ['a', 'b', 'c'].map(c => c.repeat(64));
-  const failure = (code, effects) => Object.assign(new Error(code), { code, effects });
-  let calls, answer;
-  const view = createGroupViewBridge({}, {
-    // 新的在前：M2 最近一条，M1 更早还带预览；陌生人的 M9 有同一摘要但不算证据。
-    attachedMessages: async () => [
-      { author: fromAuthor, machine: 'M2', attachments: [{ sha256: dup }] },
-      { author: stranger, machine: 'M9', attachments: [{ sha256: dup }] },
-      { author: fromAuthor, machine: 'M1', attachments: [{ sha256: dup, preview: { sha256: preview } }] },
-      { author: fromAuthor, machine: 'M2', attachments: [{ sha256: dup }] },
-    ],
-    async cacheGroupAttachment({ fromAuthor: author, fromMachine, sha256 }) {
-      assert.equal(author, fromAuthor);
-      calls.push(fromMachine);
-      const error = answer(fromMachine);
-      if (error) throw error;
-      return { sha256, size: 42 };
-    },
-  });
-  const fetch = async (sha256, by) => { calls = []; answer = by; return view.fetchGroupAttachment({ group, fromAuthor, sha256 }); };
-
-  for (const code of ['no_route', 'not_found']) {
-    assert.equal((await fetch(dup, machine => (machine === 'M2' ? failure(code, 'none') : null))).size, 42);
-    assert.deepEqual(calls, ['M2', 'M1']);
-  }
-  await fetch(preview, () => null);
-  assert.deepEqual(calls, ['M1'], '预览摘要只认带它的那台');
-  await fetch(other, () => null);
-  assert.deepEqual(calls, [undefined], '无匹配仍按作者选路');
-
-  for (const kept of [failure('interrupted', 'none'), failure('integrity_error', 'none'), failure('forbidden', 'none'), failure('not_found', 'unknown'), failure('busy', 'none')]) {
-    await assert.rejects(fetch(dup, machine => (machine === 'M2' ? kept : null)), error => error === kept);
-    assert.deepEqual(calls, ['M2'], `${kept.code} / ${kept.effects} 不换机器`);
-  }
-  const firstError = failure('no_route', 'none');
-  await assert.rejects(fetch(dup, machine => (machine === 'M2' ? firstError : failure('not_found', 'none'))), error => error === firstError);
-  assert.deepEqual(calls, ['M2', 'M1']);
-});
-
 test('持有机已换身份时拒绝旧身份的同意邀请，并保留原邀请', async t => {
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
   net.befriend(a, b);

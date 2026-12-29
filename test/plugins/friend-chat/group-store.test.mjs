@@ -8,7 +8,6 @@ import { after, before, mock, test } from 'node:test';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { GROUP, KA, KB, KX, MA, MB, MX, T0, chain } from './group-fixtures.mjs';
-import { oldModules } from './old-modules.mjs';
 
 const SELF = KA, A1 = { author: KA, machine: MA };
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -18,9 +17,6 @@ after(() => rm(dir, { recursive: true, force: true }));
 
 const fresh = () => mkdtemp(join(dir, 's-'));
 const groupDir = stateDir => join(stateDir, 'roots', digest(SELF), 'groups-v2', digest(GROUP));
-// 重建代次文件在身份账本根下，不在 groups-v2 里。
-const markPath = stateDir => join(stateDir, 'roots', digest(SELF), `${digest(GROUP)}.rebuild.json`);
-const markOf = async stateDir => JSON.parse(await readFile(markPath(stateDir), 'utf8'));
 const items = records => records.map(record => ({ record, signer: signerOf(record) }));
 // 落盘后能看到的全部：概况、消息页、同步页、head。
 const snapshot = async store => ({
@@ -37,7 +33,7 @@ test('重启恢复：重放 events.ndjson 与 state.json 后消息游标、成�
   const before = await snapshot(store);
   assert.equal(before.info.title, '新名');
   assert.deepEqual(before.info.neighbors.map(one => one.author), [KB]);
-  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, peerGenerations: {}, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
+  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
   const reopened = createGroupStore(stateDir, SELF);
   assert.deepEqual(await snapshot(reopened), before);
   // 重启后接着收：消息按签名排序，已有的不重复。
@@ -129,316 +125,31 @@ test('申请结案后重启：清掉中断写入的私钥副本，旧申请不�
   assert.ok(!(await readFile(path, 'utf8')).includes(request.recipientPrivateKey));
 });
 
-test('重放遇到完整的损坏行：整目录原样移进隔离处、不再列出，原群路径从空状态重来，别的群不受影响', async () => {
-  const stateDir = await fresh(), { records } = chain(), other = `grp:${'e'.repeat(32)}`, isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated');
-  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-  const path = join(groupDir(stateDir), 'events.ndjson'), lines = (await readFile(path, 'utf8')).split('\n');
-  await createGroupStore(stateDir, SELF).setMeta(other, { peerCursors: { [KB]: '1' } });
-  const silent = mock.method(console, 'error', () => {});
-  try {
-    for (const broken of ['{oops', JSON.stringify(records[0]), JSON.stringify({ receivedAt: T0 }), JSON.stringify({ receivedAt: -1, record: records[0] }), JSON.stringify({ receivedAt: T0, record: { ...records[0], body: { ...records[0].body, title: '篡改' } } })]) {
-      const damaged = lines.toSpliced(1, 0, broken).join('\n');
-      await mkdir(groupDir(stateDir), { recursive: true });
-      await fsp.writeFile(path, damaged);
-      const before = new Set(await fsp.readdir(isolated).catch(() => [])), store = createGroupStore(stateDir, SELF);
-      assert.deepEqual(await store.groups(), [other]);
-      const [copy] = (await fsp.readdir(isolated)).filter(name => !before.has(name));
-      assert.ok(copy.startsWith(`${digest(GROUP)}.`));
-      assert.equal(await readFile(join(isolated, copy, 'events.ndjson'), 'utf8'), damaged, '原件逐字节保留');
-      assert.match(String(silent.mock.calls.at(-1).arguments[0]), /第 2 行损坏/);
-      await assert.rejects(stat(groupDir(stateDir)), { code: 'ENOENT' });
-      assert.deepEqual([(await store.info(GROUP)).size, (await store.info(GROUP)).members], [0, []]);
-      assert.deepEqual(await store.meta(other), { peerCursors: { [KB]: '1' }, peerGenerations: {}, pendingInvites: {}, pendingLeavePeers: [] });
-    }
-    assert.equal((await fsp.readdir(isolated)).length, 5, '每次隔离各占一个目录，不覆盖以前的');
-    // 补齐后落在干净的原群路径，重启照常列出。
-    const store = createGroupStore(stateDir, SELF);
-    assert.ok((await store.ingest(GROUP, items(records))).every(result => result.status === 'accepted'));
-    assert.deepEqual((await createGroupStore(stateDir, SELF).groups()).sort(), [GROUP, other].sort());
-  } finally { silent.mock.restore(); }
-});
-
-test('隔离 rename 失败：原文件不动，该群报损坏、不列出，别的群照常，下次再试；读盘出错照常抛出、不隔离', async () => {
-  const stateDir = await fresh(), { records } = chain(), other = `grp:${'e'.repeat(32)}`, isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated');
-  await createGroupStore(stateDir, SELF).setMeta(other, {});
-  const path = join(groupDir(stateDir), 'events.ndjson'), damaged = `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`;
-  await mkdir(groupDir(stateDir), { recursive: true });
-  await fsp.writeFile(path, damaged);
-  await fsp.writeFile(isolated, '占位');
-  const silent = mock.method(console, 'error', () => {});
-  try {
-    const store = createGroupStore(stateDir, SELF);
-    assert.deepEqual(await store.groups(), [other]);
-    await assert.rejects(store.info(GROUP), /第 1 行损坏：pending/);
-    assert.equal(await readFile(path, 'utf8'), damaged);
-    assert.match(String(silent.mock.calls.at(-1).arguments[0]), /已确立第 1 代，隔离到 .* 失败，原文件未动/);
-    // 已确立的代次留着；再失败一次也沿用它，不白涨。
-    await assert.rejects(store.info(GROUP), /第 1 行损坏：pending/);
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
-    await rm(isolated);
-    assert.deepEqual((await store.info(GROUP)).size, 0, '下次访问再隔离成功');
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
-    await store.ingest(GROUP, items(records.slice(0, 1)));
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: true }, '这一代写事件前记为已用');
-    assert.equal(await readFile(join(isolated, (await fsp.readdir(isolated))[0], 'events.ndjson'), 'utf8'), damaged);
-  } finally { silent.mock.restore(); }
-
-  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-  const real = fsp.readFile, intact = await readFile(path);
-  mock.method(fsp, 'readFile', async (file, ...rest) => {
-    if (String(file) === path) throw Object.assign(new Error('读盘出错'), { code: 'EIO' });
-    return real(file, ...rest);
-  });
-  syncBuiltinESMExports();
-  try {
-    await assert.rejects(createGroupStore(stateDir, SELF).info(GROUP), { code: 'EIO' });
-  } finally {
-    mock.restoreAll();
-    syncBuiltinESMExports();
-  }
-  assert.deepEqual(await readFile(path), intact);
-  assert.equal((await fsp.readdir(isolated)).length, 1);
-});
-
-test('隔离重建换一代同步游标：坏文件只剩一条 text，旧代游标从重建日志开头给，当代多页前进、游标仍是日志位置；再次重建、隔离副本移走后重启都不把旧位置当新位置', async () => {
-  const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson');
-  const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated'), other = `grp:${'e'.repeat(32)}`;
-  await createGroupStore(stateDir, SELF).setMeta(other, {});
-  const silent = mock.method(console, 'error', () => {});
-  // 坏文件只剩最后一条 text（缺前置）。
-  const breakLog = async () => {
+test('重放边界：非法 JSON（没有 state.json、首行认不出群）、缺 receivedAt、缺 create 的 text、签名者公钥不合法，都把整个目录原样移进旁路目录、不列出，原群从空状态起', async t => {
+  const { records } = chain(), line = record => `${JSON.stringify({ receivedAt: T0, record })}\n`, good = records.map(line).join('');
+  const text = records.find(record => record.body.type === 'text');
+  const cases = [
+    ['非法 JSON', `{oops\n${good}`],
+    ['缺 receivedAt', `${good}${JSON.stringify({ record: text })}\n`],
+    ['缺 create 的 text', line(text)],
+    ['签名者公钥不合法', `${line({ ...records[0], cert: { key: 'bad' } })}${good}`],
+  ];
+  const errors = t.mock.method(console, 'error', () => {});
+  for (const [name, bytes] of cases) {
+    const stateDir = await fresh(), base = join(stateDir, 'roots', digest(SELF), 'groups-v2'), aside = join(stateDir, 'roots', digest(SELF), 'groups-v2.discarded');
     await mkdir(groupDir(stateDir), { recursive: true });
-    await fsp.writeFile(path, `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`);
-  };
-  // 对端持游标 `after`（属第 `generation` 代）分页，每页带上一页的代次。
-  const pages = async (store, after, generation) => {
-    const seen = [];
-    for (let cursor = after, page; ; cursor = page.nextCursor, generation = page.generation) {
-      page = await store.exportEvents(GROUP, { after: cursor, generation, limit: 2 });
-      seen.push(...page.events);
-      if (!page.more) return { seen, last: page.nextCursor, generation: page.generation };
-    }
-  };
-  try {
-    await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-    const old = (await createGroupStore(stateDir, SELF).exportEvents(GROUP, { limit: 100 })).nextCursor;
-    assert.equal(old, String(records.length));
-    await breakLog();
+    await fsp.writeFile(join(groupDir(stateDir), 'events.ndjson'), bytes);
+    errors.mock.resetCalls();
     const store = createGroupStore(stateDir, SELF);
-    assert.equal((await store.info(GROUP)).size, 0);
-    await store.ingest(GROUP, items(records.slice(0, 3)));
-    let first;
-    for (const one of [store, createGroupStore(stateDir, SELF)]) {
-      for (const cursor of [undefined, '1', '6', old, '999999']) assert.deepEqual((await pages(one, cursor, 0)).seen, records.slice(0, 3), `旧游标 ${cursor}`);
-      const { last, generation } = await pages(one);
-      first ??= last;
-      assert.equal(last, first, '重启后同一代');
-      assert.equal(last, '3', '游标仍是重建日志的位置');
-      assert.equal(generation, 1, '代次另给');
-      assert.deepEqual((await one.exportEvents(GROUP, { after: last, generation: 1 })).events, []);
-    }
-    // 隔离副本移走、再重启：代次不靠它们。
-    await rm(isolated, { recursive: true });
-    assert.equal((await pages(createGroupStore(stateDir, SELF), first, 1)).seen.length, 0);
-    // 再次重建：上一代的游标也从头给。
-    await breakLog();
-    const again = createGroupStore(stateDir, SELF);
-    assert.equal((await again.info(GROUP)).size, 0);
-    await again.ingest(GROUP, items(records.slice(0, 2)));
-    for (const [cursor, generation] of [[first, 1], [old, 0]]) assert.deepEqual((await pages(again, cursor, generation)).seen, records.slice(0, 2));
-    assert.equal((await pages(again)).generation, 2);
-    // 代次认不出：只扣住这一群，不隔离、不改，别的群照常。
-    const marker = markPath(stateDir), skipped = new Set();
-    await fsp.writeFile(marker, '{oops');
-    const held = createGroupStore(stateDir, SELF);
-    assert.deepEqual(await held.groups({ held: skipped }), [other]);
-    assert.deepEqual([...skipped], [GROUP], '只因代次没列的群报给调用方');
-    await assert.rejects(held.info(GROUP), /代次/);
-    assert.equal(await readFile(marker, 'utf8'), '{oops');
-  } finally { silent.mock.restore(); }
-});
-
-// 0.12.0 的 groups() 原样：groups-v2 每一项都当群目录，读 `<项>/state.json`（只忽略 ENOENT），没有就读日志首行。
-async function groupsOf0120(stateDir) {
-  const base = join(stateDir, 'roots', digest(SELF), 'groups-v2'), found = [];
-  const readOrNull = async path => { try { return await readFile(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; } };
-  for (const dir of await fsp.readdir(base)) {
-    let group = JSON.parse((await readOrNull(join(base, dir, 'state.json'))) ?? 'null')?.group;
-    if (group === undefined) {
-      const bytes = await readOrNull(join(base, dir, 'events.ndjson')), end = bytes?.indexOf(0x0a) ?? -1;
-      try { group = end > 0 ? JSON.parse(bytes.subarray(0, end).toString('utf8')).record?.body?.group : undefined; } catch {}
-    }
-    if (typeof group === 'string' && digest(group) === dir) found.push(group);
+    assert.deepEqual(await store.groups(), [], name);
+    const moved = await fsp.readdir(aside);
+    assert.equal(moved.length, 1, name);
+    assert.ok(moved[0].startsWith(`${digest(GROUP)}.`), name);
+    assert.equal(await readFile(join(aside, moved[0], 'events.ndjson'), 'utf8'), bytes, `${name}：原样在旁路目录`);
+    assert.deepEqual(await fsp.readdir(base), [], `${name}：原目录已移走`);
+    assert.equal(errors.mock.callCount(), 1, `${name}：记一行`);
+    assert.equal((await store.info(GROUP)).size, 0, `${name}：原群从空状态起`);
   }
-  return found;
-}
-
-test('隔离重建后回退 0.12.0：groups-v2 里只有群目录，代次文件与临时文件都在账本根下，旧版枚举列出健康群与重建的群', async () => {
-  const stateDir = await fresh(), { records } = chain(), other = `grp:${'e'.repeat(32)}`, base = join(stateDir, 'roots', digest(SELF), 'groups-v2');
-  await createGroupStore(stateDir, SELF).setMeta(other, { peerCursors: { [KB]: '1' } });
-  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-  await fsp.writeFile(join(groupDir(stateDir), 'events.ndjson'), `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`);
-  const silent = mock.method(console, 'error', () => {});
-  try {
-    const store = createGroupStore(stateDir, SELF);
-    assert.equal((await store.info(GROUP)).size, 0, '隔离了');
-    await store.ingest(GROUP, items(records));
-  } finally { silent.mock.restore(); }
-  assert.deepEqual((await groupsOf0120(stateDir)).sort(), [GROUP, other].sort());
-  for (const name of await fsp.readdir(base)) assert.ok((await stat(join(base, name))).isDirectory(), `${name} 是群目录`);
-  assert.deepEqual((await fsp.readdir(join(stateDir, 'roots', digest(SELF)))).filter(name => name.endsWith('.tmp')), [], '没留下临时文件');
-  assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: true });
-});
-
-test('隔离 rename 刚完成进程就中断：重启后照样是新一代，旧游标 6 分页补回重建的第 4～6 条，坏日志字节留在隔离副本', async () => {
-  const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson');
-  const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated');
-  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-  assert.equal((await createGroupStore(stateDir, SELF).exportEvents(GROUP, { limit: 6 })).nextCursor, '6', '对端持有旧游标 6');
-  const bad = `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`;
-  await fsp.writeFile(path, bad);
-  const silent = mock.method(console, 'error', () => {}), real = fsp.rename;
-  let moved = false;
-  // 进程中断：搬进隔离处的 rename 完成后，这个进程不再往下执行任何一步。
-  mock.method(fsp, 'rename', async (from, to) => {
-    if (!String(to).startsWith(isolated)) return real(from, to);
-    await real(from, to);
-    moved = true;
-    return new Promise(() => {});
-  });
-  syncBuiltinESMExports();
-  try {
-    createGroupStore(stateDir, SELF).info(GROUP);
-    while (!moved) await new Promise(resolve => setTimeout(resolve, 1));
-  } finally {
-    mock.restoreAll();
-    syncBuiltinESMExports();
-  }
-  try {
-    const restarted = createGroupStore(stateDir, SELF);
-    assert.equal((await restarted.info(GROUP)).size, 0);
-    await restarted.ingest(GROUP, items(records.slice(0, 3)));
-    await restarted.ingest(GROUP, items(records.slice(3, 6)));
-    for (const one of [restarted, createGroupStore(stateDir, SELF)]) {
-      const seen = [];
-      for (let cursor = '6', generation = 0, page; ; cursor = page.nextCursor, generation = page.generation) {
-        page = await one.exportEvents(GROUP, { after: cursor, generation, limit: 2 });
-        seen.push(...page.events);
-        if (!page.more) break;
-      }
-      assert.deepEqual(seen, records.slice(0, 6), '旧游标 6 从重建日志开头分页，第 4～6 条都在');
-    }
-    const [copy] = await fsp.readdir(isolated);
-    assert.equal(await readFile(join(isolated, copy, 'events.ndjson'), 'utf8'), bad);
-  } finally { silent.mock.restore(); }
-});
-
-test('写不进新一代代次：坏目录不动、只扣住这一群，下次再确立并隔离', async () => {
-  const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson');
-  const damaged = `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`, real = fsp.writeFile;
-  await mkdir(groupDir(stateDir), { recursive: true });
-  await fsp.writeFile(path, damaged);
-  const silent = mock.method(console, 'error', () => {});
-  mock.method(fsp, 'writeFile', async (file, ...rest) => {
-    if (String(file).includes('.rebuild.json')) throw Object.assign(new Error('磁盘满'), { code: 'ENOSPC' });
-    return real(file, ...rest);
-  });
-  syncBuiltinESMExports();
-  try {
-    const store = createGroupStore(stateDir, SELF);
-    assert.deepEqual(await store.groups(), []);
-    await assert.rejects(store.info(GROUP), /第 1 行损坏/);
-    assert.deepEqual([await readFile(path, 'utf8'), await fsp.readdir(groupDir(stateDir))], [damaged, ['events.ndjson']], '坏目录不动');
-    assert.match(String(silent.mock.calls.at(-1).arguments[0]), /没能确立新一代重建代次，原文件未动/);
-  } finally {
-    mock.restoreAll();
-    syncBuiltinESMExports();
-  }
-  assert.equal((await createGroupStore(stateDir, SELF).info(GROUP)).size, 0, '下次隔离成功');
-  assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
-});
-
-test('隔离后旧版 0.12.0 填回日志、不写代次：本版只读导出前先把这一代记为用过，再隔离换更高一代，旧游标从新日志开头读；记不下只扣住这一群、不隔离，下次再试', async () => {
-  const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson'), old = await oldModules('0.12.0');
-  const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated'), damaged = `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`;
-  const breakLog = async () => {
-    await mkdir(groupDir(stateDir), { recursive: true });
-    await fsp.writeFile(path, damaged);
-  };
-  const silent = mock.method(console, 'error', () => {}), real = fsp.writeFile;
-  try {
-    await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-    await breakLog();
-    assert.equal((await createGroupStore(stateDir, SELF).info(GROUP)).size, 0, '隔离了');
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
-    // 退回 0.12.0：从搬运把这群填回来，只写日志。
-    await old.createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-    const filled = await readFile(path, 'utf8');
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false }, '旧版不写代次');
-
-    // 升回本版、标记写不进：这一群这一轮扣住，不给游标、不隔离，日志原样；别的群照常。
-    mock.method(fsp, 'writeFile', async (file, ...rest) => {
-      if (String(file).includes('.rebuild.json')) throw Object.assign(new Error('磁盘满'), { code: 'ENOSPC' });
-      return real(file, ...rest);
-    });
-    syncBuiltinESMExports();
-    const failing = createGroupStore(stateDir, SELF), skipped = new Set();
-    try {
-      assert.deepEqual(await failing.groups({ held: skipped }), []);
-      assert.deepEqual([...skipped], [GROUP], '报给调用方等下次再读');
-      await assert.rejects(failing.exportEvents(GROUP, { limit: 100 }), /没能记为已用/);
-    } finally {
-      mock.restoreAll();
-      syncBuiltinESMExports();
-    }
-    assert.equal(await readFile(path, 'utf8'), filled, '可重放的日志不动');
-    assert.equal((await fsp.readdir(isolated)).length, 1, '没有误隔离');
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
-
-    // 下次再试（同一份账本）：只读导出、不追加，给出第 1 代游标之前已记为用过。
-    const page = await failing.exportEvents(GROUP, { limit: 100 });
-    assert.deepEqual([page.events.length, page.generation], [records.length, 1]);
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: true });
-    const cursor = page.nextCursor;
-
-    // 再坏一次：换第 2 代，持第 1 代游标的对端从新日志开头读。
-    await breakLog();
-    const again = createGroupStore(stateDir, SELF);
-    assert.equal((await again.info(GROUP)).size, 0);
-    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 2, used: false });
-    await again.ingest(GROUP, items(records.slice(0, 3)));
-    const reread = await again.exportEvents(GROUP, { after: cursor, generation: 1, limit: 100 });
-    assert.deepEqual([reread.events, reread.generation], [records.slice(0, 3), 2]);
-    assert.equal((await fsp.readdir(isolated)).length, 2);
-  } finally { silent.mock.restore(); }
-});
-
-test('重放边界：create 的证书公钥不合法按第 1 行损坏隔离；没有 state.json、完整首行认不出群的目录按目录名隔离，不读旧裸行，只有半截首行的不动', async () => {
-  const silent = mock.method(console, 'error', () => {});
-  try {
-    const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson');
-    const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated');
-    await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-    const lines = (await readFile(path, 'utf8')).split('\n'), create = JSON.parse(lines[0]);
-    const damaged = lines.toSpliced(0, 1, JSON.stringify({ ...create, record: { ...create.record, cert: { key: 'bad' } } })).join('\n');
-    await fsp.writeFile(path, damaged);
-    assert.deepEqual(await createGroupStore(stateDir, SELF).groups(), []);
-    assert.match(String(silent.mock.calls.at(-1).arguments[0]), /第 1 行损坏/);
-    assert.equal(await readFile(join(isolated, (await fsp.readdir(isolated))[0], 'events.ndjson'), 'utf8'), damaged);
-
-    const other = await fresh(), base = join(other, 'roots', digest(SELF), 'groups-v2'), half = join(base, '0'.repeat(24));
-    const bare = `${records.map(record => JSON.stringify(record)).join('\n')}\n`, partial = JSON.stringify({ receivedAt: T0, record: records[0] }).slice(0, 40);
-    await mkdir(groupDir(other), { recursive: true });
-    await fsp.writeFile(join(groupDir(other), 'events.ndjson'), bare);
-    await mkdir(half, { recursive: true });
-    await fsp.writeFile(join(half, 'events.ndjson'), partial);
-    assert.deepEqual(await createGroupStore(other, SELF).groups(), []);
-    const moved = join(other, 'roots', digest(SELF), 'groups-v2-isolated'), [copy] = await fsp.readdir(moved);
-    assert.ok(copy.startsWith(`${digest(GROUP)}.`));
-    assert.equal(await readFile(join(moved, copy, 'events.ndjson'), 'utf8'), bare, '旧裸行原样隔离');
-    assert.match(String(silent.mock.calls.at(-1).arguments[0]), new RegExp(`目录 ${digest(GROUP)}.*第 1 行损坏`));
-    assert.equal(await readFile(join(half, 'events.ndjson'), 'utf8'), partial, '半截首行不隔离、不改');
-  } finally { silent.mock.restore(); }
 });
 
 test('旧群目录不读也不删：0.11.0 及更早写在 groups/ 下的群不出现，文件原样', async () => {

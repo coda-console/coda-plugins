@@ -4,17 +4,8 @@
 // - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`，形状对了交给引擎验收，通过只记为待处理邀请；
 // - `POST sync`：`pull` 按游标分页补齐（双方都须是活跃成员），`push` 推送事件；来访者还不是成员时整批交给引擎的自证入群窄通道；
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
-// 游标 `after` / `nextCursor` / 帧的 `cursor` 都是本机这一代日志的 logSeq（0.12.0 也这样用），代次另作可选的 `generation`（见 group-store.mjs）：
-// pull 请求带上来访者那份游标所属的代次，回答与每帧都带本机这一代；events 另收可选的 `generation`（旧版不收别的，只发给报过代次的对端），由来访者按帧的代次核对。
-// 带了 after、没带代次的请求（0.12.0 来访）：本机没重建过（第 0 代）就按这一代算；重建过的，那个位置证明不了属于这一代日志，pull 与 events 都回 409、
-// 提示升级，不给空页或长读；升级后带上代次（没记的按第 0 代）从头补齐。不带 after 的从这一代开头给，新旧版都照常。
-// 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 与 peerGenerations 分页 pull，再挂 events 长读，
-// 断了退避重连。曾明确收到的代次（含 0）才记进 peerGenerations；对端的回答或帧里没有代次（0.12.0）就不记，与明确的第 0 代分开。
-// 对端这次不报代次（0.12.0，或退回了它）时，上次连接存下的位置没有凭据（对端可能在那之后隔离重建过，又退回了旧版）：每一轮 pull 头一回收到
-// 不报代次的回答、所用位置又不是本轮确认的，就不收这页、从头分页，收下原件后再记本轮的真实位置；本轮之后的分页与长读接着用刚确认的位置。
-// 不凭回显、空页或位置大小推断对端的历史。所持位置有明确代次而对端改为不报，同样从头。
-// 长读每帧的代次（没报即没有）须与所持位置的一致（对端隔离重建了、退回或升回了），否则这帧不推进游标，断开重新 pull。
-// 本机签的新事件另向已连上的群友 push（pushOut）。拨号前经 group-endpoint.mjs 读好友的名片拿到同步记录 ID。
+// 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，
+// 断了退避重连；本机签的新事件另向已连上的群友 push（pushOut）。拨号前经 group-endpoint.mjs 读好友的名片拿到同步记录 ID。
 import { ACCORD } from './group-accord.mjs';
 import { isGroupId } from './group-events.mjs';
 import { runAll } from './teardown.mjs';
@@ -27,7 +18,6 @@ export const MAX_EVENTS = 1000, PAGE = 100, RETRY_FIRST = 1000, RETRY_MAX = 60_0
 // 长读一帧至多 PAGE 条事件，每条正文至多 group-events.mjs 的 MAX_BODY_BYTES，读帧的行上限按它放宽。
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024, MAX_FRAME_BYTES = 8 * 1024 * 1024, HEARTBEAT = 30_000, NO_ENDPOINT = 'no_endpoint';
 
-const UPGRADE = '这个群在本机重建过日志，没带代次的同步位置无法确认，请把好友对话插件升级到 0.12.1 或更新后再同步';
 const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const refuse = (status, message) => json(status, { error: message });
 
@@ -60,7 +50,7 @@ function abortable(promise, signal) {
  * `endpoint`：group-endpoint.mjs 的名片发现；`stopped()`：引擎已停止；`track(task)`：登记后台任务，引擎停止时等它收尾；
  * `host`：引擎交回的判断与账本——`ledger()` 当前账本（概况从这里读；出站同步建立时取定它，游标只在那份账本上读写），`lock(group, run)` 群锁，`visitor(caller)` 放行的来访者，
  * `standing(info, peer)` 本机与来访者此刻在不在籍 `{ self, peer }`，`canFollow(info, peer)` 来访者此刻能不能长读，
- * `page(group, after, limit, generation)` 给来访者的导出页（带本机这一代的 `generation`），`visibleNeighbors(info)`，`receive(group, records)` 入账，
+ * `page(group, after, limit)` 给来访者的导出页，`visibleNeighbors(info)`，`receive(group, records)` 入账，
  * `admitInvite(group, events, admitHash, peer)` 验收邀请，`enter(group, records, peer)` 非成员自证入群（这两个给 `{ refusal: [status, message] }` 或结果），
  * `introduction(group)` 本人的入群证明 `{ events, neighbors }`（没入过群为 null）。
  */
@@ -71,27 +61,25 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
 
   // ---- 出站 ------------------------------------------------------------------------------------------------------------
   // 准备、查名片、开流三步都受 signal 与停止约束：停止后不再开新流。
-  // `ready`：查完名片、开流之前最后复核一次（抛出即不开流）。
-  async function dial(peer, name, { search, body, signal, ready }) {
+  async function dial(peer, name, { search, body, signal }) {
     if (stopped()) throw new Error('群引擎已停止');
     const id = await abortable(endpoint.of(peer), signal);
-    if (ready) await abortable(ready(), signal);
     if (stopped() || signal.aborted) throw signal.reason ?? new Error('群引擎已停止');
     if (!id) throw Object.assign(new Error('好友还没有公布群同步名片'), { code: NO_ENDPOINT });
     const suffix = `/${[peer.channel, peer.scope, GROUP_SYNC, id].map(encodeURIComponent).join('/')}/streams/${name}`;
     return coda.openStream(ACCORD, 'friend', { suffix, ...(search ? { search } : {}), ...(signal ? { signal } : {}),
       ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } }) });
   }
-  async function post(peer, name, body, signal, ready) {
-    const response = await dial(peer, name, { body, signal, ready });
+  async function post(peer, name, body, signal) {
+    const response = await dial(peer, name, { body, signal });
     return { status: response.status, value: await response.json().catch(() => null) };
   }
   // 不挂在常规同步上的出站 POST（投邀请、入群推 join、退群通知）：拉黑、停止时中止，退群时中止 `notice` 以外的；给了 `timeout` 就到点中止。
-  async function send(group, peer, name, body, { timeout, notice = false, ready } = {}) {
+  async function send(group, peer, name, body, { timeout, notice = false } = {}) {
     const one = { group, peer, notice, ctrl: new AbortController(), timer: null };
     inflight.add(one);
     if (timeout) one.timer = setTimer(() => one.ctrl.abort(), timeout);
-    try { return await post(peer, name, body, one.ctrl.signal, ready); } finally {
+    try { return await post(peer, name, body, one.ctrl.signal); } finally {
       inflight.delete(one);
       if (one.timer !== null) clearTimer(one.timer);
     }
@@ -142,38 +130,25 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
       await new Promise(resolve => { link.wake = resolve; link.timer = setTimer(() => { link.timer = null; resolve(); }, delay); });
     }
   }
-  // 游标连同它所属的代次按对端机器记：各台的日志次序不同。只在发起这条同步的账本上读写；排到群锁时、读完之后这条同步已结束或账本已换绑，就不写。
+  // 游标按对端机器记：各台的日志次序不同。只在发起这条同步的账本上读写；排到群锁时、读完之后这条同步已结束或账本已换绑，就不写。
   const current = link => !link.ctrl.signal.aborted && host.ledger() === link.from;
-  const cursorOf = async link => {
-    const { peerCursors, peerGenerations } = await link.from.meta(link.group);
-    return { after: peerCursors[link.peer.machine], generation: peerGenerations[link.peer.machine] };
-  };
-  // `generation` 为 undefined：对端没报代次，删掉这台的代次。
-  const saveCursor = (link, cursor, generation) => host.lock(link.group, async () => {
+  const cursorOf = async link => (await link.from.meta(link.group)).peerCursors[link.peer.machine];
+  const saveCursor = (link, cursor) => host.lock(link.group, async () => {
     if (!current(link)) return;
-    const { group, peer: { machine }, from } = link, { peerCursors, peerGenerations } = await from.meta(group);
-    if (current(link) && (peerCursors[machine] !== cursor || peerGenerations[machine] !== generation)) {
-      const { [machine]: _, ...others } = peerGenerations;
-      await from.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor }, peerGenerations: generation === undefined ? others : { ...others, [machine]: generation } });
-    }
+    const { group, peer: { machine }, from } = link, { peerCursors } = await from.meta(group);
+    if (current(link) && peerCursors[machine] !== cursor) await from.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
   });
   async function pull(link) {
     const { group, peer, ctrl: { signal } } = link;
-    // confirmed：本轮已收下过一页，此后读到的位置是本轮确认的。
-    let introduced = false, restart = false, confirmed = false;
+    let introduced = false;
     for (;;) {
-      const { after, generation } = restart ? {} : await cursorOf(link);
-      // 没记代次的位置按第 0 代问：本版对端这一代不是 0 就从头给。
-      const { status, value } = await post(peer, 'sync', { op: 'pull', group, ...(after ? { after, generation: generation ?? 0 } : {}), limit: PAGE }, signal);
+      const after = await cursorOf(link);
+      const { status, value } = await post(peer, 'sync', { op: 'pull', group, ...(after ? { after } : {}), limit: PAGE }, signal);
       // 对方还不认本机在籍（join 没送到）：把本人的入群证明推过去再拉一次。
       if (status === 403 && !introduced) { introduced = true; await introduce(link); continue; }
       if (status !== 200 || !Array.isArray(value?.events)) throw new Error(`pull 被拒：${status}`);
-      // 对端不报代次，所持位置是上次连接存下的或带着明确代次：这页与它回显的位置都不收，从头分页确认。
-      if (after && (!confirmed || generation !== undefined) && value.generation === undefined) { restart = true; continue; }
-      restart = false;
-      confirmed = true;
       await host.receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
-      if (typeof value.nextCursor === 'string') await saveCursor(link, value.nextCursor, value.generation);
+      if (typeof value.nextCursor === 'string') await saveCursor(link, value.nextCursor);
       if (!value.hasMore) return;
     }
   }
@@ -183,20 +158,16 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   }
   async function follow(link) {
     const { group, peer, ctrl: { signal } } = link;
-    const { after, generation } = await cursorOf(link);
-    const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}${generation === undefined ? '' : `&generation=${generation}`}` : ''}`, signal });
+    const after = await cursorOf(link);
+    const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}` : ''}`, signal });
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); throw new Error(`events 被拒：${response.status}`); }
     for await (const frame of coda.frames.read(response.body, { maxBytes: MAX_FRAME_BYTES })) {
-      // 对端按它这一代（或旧版不分代）解读了这台所持的位置：这一帧的位置没有凭据，不推进游标，断开重新 pull。
-      if (after && frame.generation !== generation) throw new Error('对端的重建代次变了');
       await host.receive(group, [...(Array.isArray(frame.events) ? frame.events : []), ...Object.values(frame.neighbors ?? {})]);
-      if (typeof frame.cursor === 'string') await saveCursor(link, frame.cursor, frame.generation);
+      if (typeof frame.cursor === 'string') await saveCursor(link, frame.cursor);
     }
   }
 
   // ---- 入站 ------------------------------------------------------------------------------------------------------------
-  // 来访者给的位置没带代次、本机这群又重建过：证明不了它属于这一代日志（见文件头）。
-  const unproven = async (group, after, generation) => after !== undefined && generation === undefined && await host.ledger().rebuilt(group);
   async function onInvite(request, ctx) {
     const peer = host.visitor(ctx.caller);
     if (!peer) return refuse(403, '不接受这位好友的邀请');
@@ -215,10 +186,9 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
     if (!standing.self) return refuse(403, '本机不是这个群的成员');
     if (body.op === 'pull') {
       if (!standing.peer) return refuse(403, '来访者不是这个群的成员');
-      if (await unproven(group, body.after, body.generation)) return refuse(409, UPGRADE);
       let page;
-      try { page = await host.page(group, body.after, body.limit ?? PAGE, body.generation); } catch (e) { return refuse(400, e.message); }
-      return json(200, { events: page.events, nextCursor: page.nextCursor, generation: page.generation, hasMore: page.more, neighbors: host.visibleNeighbors(info) });
+      try { page = await host.page(group, body.after, body.limit ?? PAGE); } catch (e) { return refuse(400, e.message); }
+      return json(200, { events: page.events, nextCursor: page.nextCursor, hasMore: page.more, neighbors: host.visibleNeighbors(info) });
     }
     if (body.op !== 'push') return refuse(400, '未知的 op');
     if (!Array.isArray(body.events) || body.events.length > MAX_EVENTS || (body.neighbors !== undefined && !Array.isArray(body.neighbors))) return refuse(400, '推送不合法');
@@ -229,10 +199,9 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   }
 
   async function onEvents(request, ctx) {
-    const peer = host.visitor(ctx.caller), { group, after, generation: held } = ctx.input;
+    const peer = host.visitor(ctx.caller), { group, after } = ctx.input;
     if (!peer) return refuse(403, '不与这位好友同步');
     if (!host.canFollow(await host.ledger().info(group), peer)) return refuse(403, '双方须都是这个群的成员');
-    if (await unproven(group, after, held)) return refuse(409, UPGRADE);
     const encoder = new TextEncoder(), sub = { group, peer, ended: false, wake() {}, close() {} };
     const body = new ReadableStream({
       start(controller) {
@@ -245,20 +214,18 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
         write('\n');
         beat();
         (async () => {
-          // 首页按本机这一代解读 after；之后带上一页的代次，流里换了代就从新一代开头给。
-          let cursor = after, generation, shown = null;
+          let cursor = after, shown = null;
           try {
             while (!sub.ended) {
               const woke = new Promise(resolve => { sub.wake = resolve; });
-              const page = await host.page(group, cursor, PAGE, generation);
+              const page = await host.page(group, cursor, PAGE);
               // 导出之后、写帧之前再看一次：流没关、双方仍在籍、来访者没被拉黑且仍是直连好友。
               const info = await host.ledger().info(group);
               if (sub.ended || !host.canFollow(info, peer)) break;
               const neighbors = host.visibleNeighbors(info), seen = JSON.stringify(neighbors);
-              if (page.events.length || seen !== shown) write(`${JSON.stringify({ events: page.events, neighbors, cursor: page.nextCursor, generation: page.generation })}\n`);
+              if (page.events.length || seen !== shown) write(`${JSON.stringify({ events: page.events, neighbors, cursor: page.nextCursor })}\n`);
               shown = seen;
               cursor = page.nextCursor ?? cursor;
-              generation = page.generation;
               if (!page.more) await woke;
             }
           } catch {} finally {

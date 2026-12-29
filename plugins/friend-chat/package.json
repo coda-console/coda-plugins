@@ -125,7 +125,7 @@
             }
           },
           "events": {
-            "description": "长读群里 after 之后新入账的事件与最新邻居快照，ndjson 一行一帧，空行是心跳；generation 是 after 所属的本机日志代次。",
+            "description": "长读群里 after 之后新入账的事件与最新邻居快照，ndjson 一行一帧，空行是心跳。",
             "frames": true,
             "input": {
               "type": "object",
@@ -137,10 +137,6 @@
                 "after": {
                   "type": "string",
                   "pattern": "^[1-9][0-9]{0,15}$"
-                },
-                "generation": {
-                  "type": "string",
-                  "pattern": "^(0|[1-9][0-9]{0,15})$"
                 }
               },
               "required": [

@@ -63,12 +63,9 @@ export function createAttachmentMaintenance(coda, { attachments, cut, ledger, ow
     },
     /** 对话 `context` 里的这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release；发的途中没收回的随后收回。 */
     release: (batch, context) => attachments.release(batch).finally(() => reclaimSoon(context)),
-    /**
-     * 本人退了群 `group`：只收回刚结束的各期 `closed` 的附件供应（同机另一个人身份在同群的不动），正文留着。
-     * 每期都交给退群收尾的 `attempt(run)`，失败由它记下、接着收下一期。
-     */
-    async revokeTerms(group, closed, attempt) {
-      for (const termHash of closed) await attempt(() => attachments.revokeGroup(group, termHash));
+    /** 本人退了群 `group`：只收回刚结束的各期 `closed` 的附件供应（同机另一个人身份在同群的不动），正文留着；收回失败不改变退群结果。 */
+    async revokeTerms(group, closed) {
+      for (const termHash of closed) await attachments.revokeGroup(group, termHash).catch(() => {});
     },
   };
 }
