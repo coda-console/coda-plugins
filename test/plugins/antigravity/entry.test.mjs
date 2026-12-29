@@ -61,7 +61,7 @@ const text = value => ({ type: 'text', text: value });
 test('the entry passes additionalDirectories on in the capabilities agy declares and in session requests', async t => {
   const { request } = start(t);
   const { agentCapabilities } = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
-  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {}, additionalDirectories: {}, delete: {} }, session_capabilities: { list: {}, additionalDirectories: {}, delete: {} }, _meta: { coda: { probe: {}, waits: {} } } });
+  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {}, additionalDirectories: {}, delete: {} }, session_capabilities: { list: {}, additionalDirectories: {}, delete: {} }, _meta: { coda: { probe: {}, waits: {}, compactCommand: false } } });
   const additionalDirectories = ['/b-extra', '/c-extra'];
   for (const method of METHODS) {
     const params = { ...sessionParams(method), additionalDirectories };
@@ -78,7 +78,7 @@ test('the entry declares systemPrompt only when agy declares _meta.antigravity.s
   const withIt = await declares({ FAKE_AGY_SYSTEM_PROMPT: 'true' });
   assert.deepEqual(withIt.sessionCapabilities.systemPrompt, {});
   assert.deepEqual(withIt.session_capabilities.systemPrompt, {});
-  assert.deepEqual(withIt._meta, { antigravity: { systemPrompt: { append: true } }, coda: { probe: {}, waits: {} } });
+  assert.deepEqual(withIt._meta, { antigravity: { systemPrompt: { append: true } }, coda: { probe: {}, waits: {}, compactCommand: false } });
   for (const capabilities of [await declares({}), await declares({ FAKE_AGY_SYSTEM_PROMPT: 'false' })]) {
     assert.equal('systemPrompt' in capabilities.sessionCapabilities, false);
     assert.equal('systemPrompt' in capabilities.session_capabilities, false);

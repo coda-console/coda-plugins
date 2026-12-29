@@ -222,15 +222,22 @@ Claude 插件启动 SDK 时固定传入 `CLAUDE_CODE_ENTRYPOINT=coda`，覆盖�
 ### Agent 插件怎样支持缓存过期前压缩
 
 什么时候压由 Coda 自带的会话生命周期插件统一判断（设置 `session.idleCompaction`，对所有 Agent 生效，规则见 Coda 的 docs/extensions/plugins.md「内置插件：会话生命周期」）。
-Agent 插件不带自己的策略和开关，只做下面三件事，做全了就自动生效：
+Agent 插件不带自己的策略和开关。
 
-- **声明**：`initialize` 的 `agentCapabilities._meta.coda` 里带 `compact: {}`。
-- **执行**：收到 `_coda/session/compact`（`{ sessionId }`，两轮之间也会发）就压缩。压完答 `{ compacted: true, before, after }`（前后的上下文 token 数）；
-  会话没在运行、正在跑一轮、压缩失败或没压成，答 `{ compacted: false, reason }`。期间 Coda 发来的一轮排在它后面。过程照常用 `compaction_update` 上报。
-- **报数据**：每轮结束时在 `usage_update` 的 `_meta.coda` 里带 `lastRequestAt`（主线程最后一次请求模型的时刻；压缩那一轮不算）和
-  `contextTokens`（那次请求带的上下文 token 数），压缩过的再带 `compactedAt`（最近一次压缩，不管是谁压的）。前两项缺一就不会提前压。
+**多数 Agent 什么都不用做**：命令列表里有 `/compact`、用量里报 `used`、压缩时报 `compaction_update` 的，由 Coda 在到点时直接发它的 `/compact`，时间与用量也由 Coda 补齐。
+Codex、OpenCode 就是这样生效的，Kimi 也具备这些条件（未实测）。下面几种情况要插件处理：
 
-目前只有 Claude 做全了。它的做法：收到请求就往 SDK 的输入送一条 `/compact`，这一轮不归 Coda 的哪个 `session/prompt`，也不登记活动，命令输出不转成回复，期间插话回 `promptRequired`。
+- **有 `/compact` 但不报 `compaction_update`**：Coda 没法知道压没压成，`initialize` 的 `agentCapabilities._meta.coda` 里带 `compactCommand: false`，Coda 就不替用户发。现在是 Antigravity。
+- **要支持借用，或两轮之间不收 `/compact` 提示**：声明专用接口，做下面三件事：
+  - **声明**：`initialize` 的 `agentCapabilities._meta.coda` 里带 `compact: {}`。
+  - **执行**：收到 `_coda/session/compact`（`{ sessionId }`，两轮之间也会发）就压缩。压完答 `{ compacted: true, before, after }`（前后的上下文 token 数）；
+    会话没在运行、正在跑一轮、压缩失败或没压成，答 `{ compacted: false, reason }`。期间 Coda 发来的一轮排在它后面。过程照常用 `compaction_update` 上报。
+  - **报数据**：每轮结束时在 `usage_update` 的 `_meta.coda` 里带 `lastRequestAt`（主线程最后一次请求模型的时刻；压缩那一轮不算）和
+    `contextTokens`（那次请求带的上下文 token 数），压缩过的再带 `compactedAt`（最近一次压缩，不管是谁压的）。前两项缺一就不会提前压。
+
+还没有生效的：Grok（不报 `used`）、Pi（命令列表里没有 `/compact`）、Antigravity。
+
+专用接口目前只有 Claude 声明。它的做法：收到请求就往 SDK 的输入送一条 `/compact`，这一轮不归 Coda 的哪个 `session/prompt`，也不登记活动，命令输出不转成回复，期间插话回 `promptRequired`。
 `usage_update` 的 `used` 取主线程最近一次请求的上下文量（含缓存读取与写入），压缩后取摘要留下的 token 数；不累加一轮中的多次请求，也不包含子 Agent 的上下文。
 尚无上下文量时不显示窗口用量；`cost` 保留 SDK 报的累计费用估算。它还报 `cacheTtl`（`PT1H` 或 `PT5M`，从回复写缓存的明细看出），现在的规则一律按一小时算，不看它。
 
