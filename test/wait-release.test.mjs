@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { workflowProblem } from '@coda-console/protocol/workflow';
-import { main, TIMEOUT_MS, waitRelease } from '../scripts/wait-release.mjs';
+import { main, runId, TIMEOUT_MS, waitRelease } from '../scripts/wait-release.mjs';
 import { gitRepo } from './helpers/git-repo.mjs';
 
 const manifest = (name, version, more = {}) => ({ name: `@coda-console/${name}`, version, publishConfig: { access: 'public' }, ...more });
@@ -60,7 +61,7 @@ test('waits for every package the commit releases and reports receipts', async t
   assert.equal(outcome, 'published');
   assert.deepEqual(receipts, ALL.map(spec => {
     const at = spec.lastIndexOf('@');
-    return { package: spec.slice(0, at), version: spec.slice(at + 1), integrity: integrity(spec), commit, sourceRun: 7 };
+    return { package: spec.slice(0, at), version: spec.slice(at + 1), integrity: integrity(spec), commit, sourceRun: '7' };
   }));
   assert.equal(w.rounds(), 2);
   const [gh] = w.calls;
@@ -91,7 +92,7 @@ test('a queued later run covers the commit; older runs do not', async t => {
   const w = world(t, { repo, published: round => round >= 2 ? ALL : [],
     rounds: [[run(1, before)], [run(2, later, null), run(1, before)], [run(2, later), run(1, before)]] });
   const { receipts } = await waitRelease({ commit, ...w.options });
-  assert.deepEqual([...new Set(receipts.map(receipt => receipt.sourceRun))], [2]);
+  assert.deepEqual([...new Set(receipts.map(receipt => receipt.sourceRun))], ['2']);
   assert.equal(w.rounds(), 3);
 });
 
@@ -104,7 +105,7 @@ test('a later commit fetched from origin counts as covering', async t => {
   repo.git('reset', '--quiet', '--hard', 'FETCH_HEAD');
   const later = origin.commit({ 'README.md': 'later\n' });
   const w = world(t, { repo, rounds: [[run(9, later)]], published: () => ['@coda-console/alpha@1.0.1'] });
-  assert.equal((await waitRelease({ commit, ...w.options })).receipts[0].sourceRun, 9);
+  assert.equal((await waitRelease({ commit, ...w.options })).receipts[0].sourceRun, '9');
 });
 
 // 真实事故的样子：首个发布运行失败结束，九十多秒后才有人补触发出新运行。
@@ -114,7 +115,7 @@ test('a failed run keeps waiting until a rerun or a new run appears and publishe
   const w = world(t, { repo, published: round => round >= 3 ? ALL : [],
     rounds: [[failed], [failed], [run(5, commit, null), failed], [run(5, commit), failed]] });
   const { receipts } = await waitRelease({ commit, intervalMs: 1000, ...w.options });
-  assert.deepEqual([...new Set(receipts.map(receipt => receipt.sourceRun))], [5]);
+  assert.deepEqual([...new Set(receipts.map(receipt => receipt.sourceRun))], ['5']);
   assert.equal(w.rounds(), 4);
   assert.equal(w.elapsed(), 3000);
 
@@ -151,7 +152,7 @@ test('sourceRun is a run that carries the version, looked up by commit when it d
   const alpha = '@coda-console/alpha';
   const only = { repo, rounds: [[run(50, bumped)]], published: () => ALL };
   const found = world(t, { ...only, byCommit: { [commit]: [run(3, commit)] } });
-  assert.equal((await waitRelease({ commit, packages: alpha, ...found.options })).receipts[0].sourceRun, 3);
+  assert.equal((await waitRelease({ commit, packages: alpha, ...found.options })).receipts[0].sourceRun, '3');
   // 哪里都找不到带着 1.0.1 的成功运行：不拿升过版本的运行顶替。
   const none = world(t, { ...only, byCommit: { [commit]: [run(3, commit, 'failure')] } });
   await assert.rejects(waitRelease({ commit, packages: alpha, intervalMs: 1000, timeoutMs: 2000, ...none.options }), /没等到.*npm 已有/);
@@ -194,7 +195,7 @@ test('a failed run followed by a successful covering run succeeds', async t => {
   const { repo, commit } = release(t);
   const later = repo.commit({ 'README.md': 'later\n' });
   const w = world(t, { repo, rounds: [[run(4, commit, 'failure'), run(5, later, null)], [run(4, commit, 'failure'), run(5, later)]], published: round => round ? ALL : [] });
-  assert.equal((await waitRelease({ commit, ...w.options })).receipts[0].sourceRun, 5);
+  assert.equal((await waitRelease({ commit, ...w.options })).receipts[0].sourceRun, '5');
 });
 
 test('registry lag keeps waiting; a version on npm without a successful run times out', async t => {
@@ -238,7 +239,33 @@ test('main writes outcome and receipts to GITHUB_OUTPUT', async t => {
   const [outcome, receipts] = readFileSync(output, 'utf8').trimEnd().split('\n');
   assert.equal(outcome, 'outcome=published');
   assert.deepEqual(JSON.parse(receipts.replace(/^receipts=/, '')),
-    [{ package: '@coda-console/gamma', version: '0.1.0', integrity: integrity(ALL[2]), commit, sourceRun: 2 }]);
+    [{ package: '@coda-console/gamma', version: '0.1.0', integrity: integrity(ALL[2]), commit, sourceRun: '2' }]);
+});
+
+test('the script still runs when it is started through a symlink', t => {
+  const { repo } = release(t), link = join(repo.dir, 'linked.mjs');
+  symlinkSync(fileURLToPath(new URL('../scripts/wait-release.mjs', import.meta.url)), link);
+  const done = spawnSync(process.execPath, [link], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, WAIT_COMMIT: 'not-a-sha' } });
+  assert.equal(done.status, 1);
+  assert.match(done.stderr, /commit 须是 40 位小写提交号/);
+});
+
+test('importing the script does not run it, even when argv[1] is not a file', () => {
+  const url = new URL('../scripts/wait-release.mjs', import.meta.url).href;
+  for (const path of ['"/没有/这个文件.mjs"', 'undefined']) {
+    const done = spawnSync(process.execPath, ['--input-type=module', '-e', `process.argv[1] = ${path}; const { main } = await import(${JSON.stringify(url)}); console.log(typeof main);`], { encoding: 'utf8' });
+    assert.deepEqual([done.status, done.stdout], [0, 'function\n'], done.stderr);
+  }
+});
+
+test('a run without a usable id never becomes a receipt', async t => {
+  assert.deepEqual([7, '7', ' 7 '].map(databaseId => runId({ databaseId })), ['7', '7', '7']);
+  for (const source of [undefined, null, {}, ...[undefined, null, 0, -1, 1.5, NaN, '', '  ', {}, true].map(databaseId => ({ databaseId }))]) assert.throws(() => runId(source), /没有有效的编号/);
+  const { repo, commit } = release(t);
+  for (const id of [undefined, null]) {
+    const w = world(t, { repo, rounds: [[{ ...run(1, commit), databaseId: id }]], published: () => ALL });
+    await assert.rejects(waitRelease({ commit, intervalMs: 1000, ...w.options }), /连续 5 次查不成.*没有有效的编号/);
+  }
 });
 
 test('the workflow publishes outcome and receipts and joins no hook', async () => {
@@ -246,5 +273,6 @@ test('the workflow publishes outcome and receipts and joins no hook', async () =
   assert.ok(!await workflowProblem(xml, 'wait-release'));
   assert.ok(!xml.includes('coda:join'));
   assert.match(xml, /coda:timeout="15"/);
+  assert.match(xml, /\ngrep -q '\^outcome=' "\$GITHUB_OUTPUT"<\/script>/);
   for (const name of ['outcome', 'receipts']) assert.ok(xml.includes(`<coda:output name="${name}" value="=wait.${name}" />`));
 });

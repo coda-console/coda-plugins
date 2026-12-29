@@ -1,4 +1,4 @@
-// 异厂取证核验的纯函数：选核验者、读自报、读核验结果并硬过滤、窄复核结算、写成给主 Agent、PR 与批准卡的文字。不碰 git、gh、coda，测试直接引入。
+// 取证核验的纯函数：选核验者、读自报、读核验结果并硬过滤、窄复核结算、写成给主 Agent、PR 与批准卡的文字。不碰 git、gh、coda，测试直接引入。
 import { detailsBlock, escapeDetails } from './details.mjs';
 
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);

@@ -5,8 +5,7 @@
 //   WAIT_COMMIT=<40 位小写 SHA> [WAIT_PACKAGES=<包名，逗号或空格分隔>] node scripts/wait-release.mjs
 // 可发布包的认法与 publish-npm.mjs 的 packages() 相同，只是从提交里读，不看工作区。
 import { spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { REGISTRY, REPO, WORKFLOW } from './publish-npm.mjs';
@@ -96,6 +95,13 @@ export function integrityOf({ call, why }, name, version) {
   throw new Error(`读取 ${name}@${version} 失败：${problem}`);
 }
 
+// 回执里的运行编号：正整数或非空文字；别的（没有、null）不能写进回执。
+export function runId(source) {
+  const id = source?.databaseId;
+  if (Number.isSafeInteger(id) && id > 0 || typeof id === 'string' && id.trim()) return String(id).trim();
+  throw new Error(`发布运行没有有效的编号：${JSON.stringify(id) ?? '没有 databaseId'}`);
+}
+
 export async function waitRelease({ commit, packages = '', cwd = process.cwd(), run = spawnSync, sleep = delay, now = Date.now,
   intervalMs = INTERVAL_MS, timeoutMs = TIMEOUT_MS, log = console.log }) {
   if (!SHA.test(commit ?? '')) throw new Error(`commit 须是 40 位小写提交号：${JSON.stringify(commit)}`);
@@ -171,7 +177,7 @@ export async function waitRelease({ commit, packages = '', cwd = process.cwd(), 
         let source = succeeded.find(entry => versionAt(entry.headSha, target.package) === target.version);
         if (integrity && !source) source = olderRun(target);
         if (integrity && source) {
-          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: source.databaseId });
+          receipts.push({ package: target.package, version: target.version, integrity, commit, sourceRun: runId(source) });
           log(`${spec(target)} 已发布（运行 ${link(source.databaseId)}）`);
           continue;
         }
@@ -206,4 +212,8 @@ export async function main(env = process.env, options = {}) {
     ? `${receipts.map(({ package: name, version }) => `- ${name}@${version} 已发布`).join('\n')}\n` : '没有要发布的版本\n');
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+// 直接运行时才执行。启动路径可能是符号链接；被 import() 时 argv[1] 也可能不存在，都按不是直接运行。
+function direct() {
+  try { return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; }
+}
+if (direct()) await main();

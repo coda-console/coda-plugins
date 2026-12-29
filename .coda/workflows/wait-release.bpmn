@@ -18,7 +18,8 @@
         <coda:output name="outcome" />
         <coda:output name="receipts" />
       </extensionElements>
-      <script>node scripts/wait-release.mjs</script>
+      <script>node scripts/wait-release.mjs
+grep -q '^outcome=' "$GITHUB_OUTPUT"</script>
     </scriptTask>
     <sequenceFlow id="to-end" sourceRef="wait" targetRef="end" />
     <endEvent id="end">

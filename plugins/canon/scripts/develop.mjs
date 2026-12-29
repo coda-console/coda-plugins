@@ -1,4 +1,4 @@
-// 单仓开发（develop.bpmn）的各步：准备分支、推送、开 PR、记下核验并决定去向、批准与合并、给交付交出 memberReady。
+// 单仓开发（develop.bpmn）的各步：准备分支、推送、开 PR、记下核验并决定去向、批准与合并、给交付交出合格凭据。
 // 本地分支每条运行独占：canon/<运行 ID>，主 Agent 提交到它。远端分支（也是 PR 的分支）单仓与它同名；交付的成员是 canon/<交付>，同一交付在同一仓重开时推到同一条、沿用同一个 PR。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
 // 核验结论只认它核验过的那个提交。因核验而返工至多一次：处理卡（triage）只开一次，之后没解的条目直接交机主。
 import { spawnSync } from 'node:child_process';
@@ -9,7 +9,7 @@ import { checksProblem } from './github-checks.mjs';
 import { defaults, missingText, pagesOf, ticked } from './hooks.mjs';
 import { ownerDecisions } from './owner-decisions.mjs';
 import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
-import { attached, byOwner, fail, followers, gh, ghOrigin, git, isSha, json, mergedDrift, mergeMethod, now, output, outputs, ownEnv, parsePrUrl, prDrift, queued, recordLive, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
+import { byOwner, fail, followers, gh, ghOrigin, git, isSha, json, lastFailure, mergedDrift, mergeMethod, now, output, outputs, ownEnv, ownerContext, parsePrUrl, prDrift, queued, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
 import { deviationsText, evidenceText, isClean, openText, recordText, selfReported } from './verify-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, delivery = env.DELIVERY ?? '';
@@ -28,9 +28,15 @@ const clean = () => isClean(state);
 const noted = answer => String(answer?.note ?? '').trim();
 // 交回修改时写的说明，留给核验者对照。这一步被重跑时不重复记。
 const notesWith = answer => { const text = noted(answer); return text && text !== state.notes.at(-1) ? [...state.notes, text] : state.notes; };
+// 目标分支自检查后已前进：项目检查、合并前检查与保护检查都没看过新的目标分支，这一轮不再自动签署，由机主决定。
+// 记在这一轮推送上：之后因别的原因重跑保护检查、读到新的提交，也不算没前进过；交了新提交、全部检查重跑才重新算。
+function moved(tip) {
+  const { approvalBase, approvalNeeds, pushedSeq } = state;
+  if (approvalBase && !(tip === approvalBase && approvalNeeds.base === approvalBase)) save({ movedSeq: pushedSeq });
+  return state.movedSeq === pushedSeq ? `目标分支 ${state.base} 自检查后已前进` : '';
+}
 // 每次交回改动是一轮推送：pushSeq 是现在这一轮，pushedSeq 是已推上去并落盘的那一轮。从已推的往下数，记这一步被重跑也还是同一轮。
 const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
-const unprotected = answer => answer?.options?.noProtectedChanges === true;
 
 // PR 正文与批准卡共用的一份，最上面是要机主先看的。只留档的（recordText）只进 PR 正文。
 function bodyText({ card = false } = {}) {
@@ -39,7 +45,7 @@ function bodyText({ card = false } = {}) {
   return [open && `### ⚠ 核验后仍有没解的条目\n已因核验返工 ${reworks} 次，流程不再返工，由机主决定合不合。\n\n${open}`,
     open && declinedReason && `### ⚠ 主 Agent 不改上面的反例，理由\n${closeFences(declinedReason)}`,
     verify?.waived.length && `### 机主已裁决放行的原话分歧\n${deviationsText(verify.waived)}`,
-    card && decisionsText(state.ownerDecisions), closeFences(report), verify && evidenceText(verify, card), !card && verify && recordText(verify.recordOnly)].filter(Boolean).join('\n\n');
+    card && decisionsText(state.approvalNeeds), closeFences(report), verify && evidenceText(verify, card), !card && verify && recordText(verify.recordOnly)].filter(Boolean).join('\n\n');
 }
 
 switch (action) {
@@ -51,6 +57,8 @@ switch (action) {
       const found = self('run', { run: delivery });
       if (!found.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) fail(`交付 ${delivery} 不是本机进行中的 canon/deliver 运行`);
     }
+    // 自己带的、或从所属交付继承的意图确认，不能用就不开分支。
+    if (env.INTENT || delivery) ownerContext({ intent: env.INTENT, delivery });
     if (!ref !== !head) fail('handoffRef 与 handoffHead 须同时给出');
     const place = delivery ? `refs/heads/delivery/${delivery}` : 'refs/heads/canon/handoff';
     if (ref && (!isSha(head) || ref !== `${place}/${head}`)) fail(`交接引用须是 ${place}/<40 位小写提交>，且与 handoffHead 一致：${ref}`);
@@ -73,10 +81,10 @@ switch (action) {
       const start = git('rev-parse', `refs/heads/${branch}`), given = String(env.REPORT ?? '').trim(), ahead = git('rev-list', '--count', `FETCH_HEAD..${start}`) !== '0', direct = ahead && Boolean(selfReported(given));
       const feedback = !given || direct ? '' : `发起时带的 report 没有用上：${ahead ? '里面没有「### 自报未做与未验」这一节，或它是空的' : `分支 ${branch} 上还没有比 ${base} 新的提交`}。请在这里交上改动。`;
       // handoffHead 是发起时带来的汇报说的那个提交，第一次推送要对得上；汇报走「交上改动」卡的，以那时的分支为准。
-      saveAtomic(statePath, { branch, remote, handoffHead: direct ? ref ? head : start : '', origin: ref ? '交接来的提交' : !ahead ? `${base} 的最新提交` : delivery ? `远端 ${remote} 的上一版` : '已有的提交', base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: direct ? given : '', notes: [], pushSeq: 1, pushedSeq: 0, noProtectedChanges: direct && !delivery && env.NO_PROTECTED === 'true', reworks: 0, triaged: false, attempt: 0, awaits: direct ? '' : 'report', feedback });
+      saveAtomic(statePath, { branch, remote, handoffHead: direct ? ref ? head : start : '', origin: ref ? '交接来的提交' : !ahead ? `${base} 的最新提交` : delivery ? `远端 ${remote} 的上一版` : '已有的提交', base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: direct ? given : '', notes: [], pushSeq: 1, pushedSeq: 0, reworks: 0, triaged: false, attempt: 0, awaits: direct ? '' : 'report', feedback });
     }
     const { awaits, feedback, origin } = state ?? JSON.parse(readFileSync(statePath, 'utf8'));
-    outputs({ route: awaits === 'report' ? 'report' : 'push', feedback, branch, origin: origin ?? '准备分支时的提交', base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')), policy: Boolean(currentPolicy()?.until) && !delivery });
+    outputs({ route: awaits === 'report' ? 'report' : 'push', feedback, branch, origin: origin ?? '准备分支时的提交', base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')) });
     break;
   }
   // 每次交回改动都从这里走。发起时已带汇报的（awaits 为空）不读「交上改动」的答复。汇报不全、分支上没有新提交就交回去；推上去的是新提交时，核验后选的「已修改」才算一次返工。
@@ -87,7 +95,7 @@ switch (action) {
     if (state.awaits === 'report') {
       const answer = json('REPORT', {});
       if (!selfReported(answer.note)) back('备注里没有「### 自报未做与未验」这一节，或它是空的。请如实补上：没做的原话子项、本地验不了的路径；全做完且全验过才写「无」。');
-      save({ report: noted(answer), noProtectedChanges: unprotected(answer) });
+      save({ report: noted(answer) });
     }
     git('fetch', '--quiet', 'origin', state.base);
     const head = tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
@@ -110,11 +118,9 @@ switch (action) {
     output('text', state.feedback);
     break;
   // 「修改后答复」：说明留给核验者对照。
-  case 'fixed': {
-    const answer = json('ANSWER', {});
-    save({ ...nextPush(), handoffHead: '', notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
+  case 'fixed':
+    save({ ...nextPush(), handoffHead: '', notes: notesWith(json('ANSWER', {})) });
     break;
-  }
   // 开 PR 或更新正文，再说接下来做什么：现在的提交还没核验就去核验。
   case 'pr': {
     // 同一交付的另一条运行可能已经把同一条远端分支推成它的提交：这时不动 PR，免得把这边的汇报写到那边的提交上。
@@ -136,7 +142,7 @@ switch (action) {
     writeFileSync(path, bodyText());
     if (known) gh('pr', 'edit', known, '--body-file', path);
     save({ pr: known || ghOrigin('pr', 'create', '--base', state.base, '--head', remote, '--title', state.title, '--body-file', path) });
-    outputs({ route: state.verify?.head !== state.head ? 'verify' : env.DEVICES === 'true' && !delivery && state.deviceHead !== state.head ? 'device' : 'gates', url: state.pr, head: state.head });
+    outputs({ route: state.verify?.head !== state.head ? 'verify' : 'gates', url: state.pr, number: parsePrUrl(state.pr).number, head: state.head });
     break;
   }
   // 核验的去向：干净就零返工往下走；第一次有未解条目开处理卡；处理过或返工过的不再开，带着没解的往下走，交机主决定。
@@ -151,7 +157,7 @@ switch (action) {
   case 'triaged': {
     const answer = json('ANSWER', {}), { verify } = state, again = feedback => outputs({ route: 'triage', feedback });
     if (answer.choice === 'fixed') {
-      save({ ...nextPush(), triaged: true, pendingRework: state.head, notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
+      save({ ...nextPush(), triaged: true, pendingRework: state.head, notes: notesWith(answer) });
       outputs({ route: 'push', feedback: '' });
     } else if (answer.choice === 'declined') {
       if (verify.wordDeviations.length) again('主控无权单方放宽机主原话；确需放宽原话请选『请机主裁决原话分歧』，否则请补齐实现。');
@@ -178,17 +184,21 @@ switch (action) {
     }
     break;
   }
-  // 单仓的设备验收：通过绑定当前提交。
-  case 'accepted': {
-    const answer = json('DEVICE', {}), changed = json('PREVIEW', {});
-    if (changed.choice === 'changed') { save({ ...nextPush(), notes: notesWith(changed), noProtectedChanges: false }); output('route', 'push'); break; }
-    if (!byOwner(answer)) fail('设备验收只认机主本人的答复');
-    if (answer.choice === 'yes') { save({ deviceHead: state.head }); output('route', 'gates'); break; }
-    ask(`设备验收不通过（提交 ${state.head}）。${attached(answer) ? `\n${attached(answer)}` : ''}`);
-    output('route', 'fix');
+  // 保护规则取自目标分支此刻的提交：PR 在自己的提交里删改它们，这次执行的仍是目标分支上的那一版。
+  case 'approval-base': {
+    git('fetch', '--quiet', 'origin', `refs/heads/${state.base}`);
+    const sha = git('rev-parse', 'FETCH_HEAD'), { approvalBase: last, approvalSeq, pushedSeq } = state;
+    save({ approvalBase: sha, approvalSeq: pushedSeq, approvalFailure: '', approvalCalled: [], ...approvalSeq === pushedSeq && last && last !== sha && { movedSeq: pushedSeq } });
+    output('sha', sha);
     break;
   }
-  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，冲突才交回。交付的成员在这里交出 memberReady，运行随即成功结束，批准与合并归交付。
+  // 这一轮的保护检查没有成功：记下原因与这一批已经发起的子运行，成功的那几条给出的理由不能丢。没读到目标分支的，连上一轮的提交也不留。
+  case 'approval-failed': {
+    const { error, called } = lastFailure(env.STEP), read = env.STEP === 'approval-base';
+    save({ ...read && { approvalBase: '' }, approvalFailure: error || '读不到失败的原因', approvalCalled: read ? [] : called.map(({ run, workflow, state }) => ({ workflow, runId: run, state })) });
+    break;
+  }
+  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，但不再自动签署；冲突才交回。交付的成员在这里交出合格凭据，运行随即成功结束，批准与合并归交付。
   case 'gate': {
     const { project } = self('run', { run: runId }), taken = followers(project, state.pr);
     if (taken) fail(`PR ${state.pr} 已被进行中的 pull-request 运行接管：${taken}。先处理它（流程不会替你取消），再从这一步恢复。`);
@@ -200,24 +210,33 @@ switch (action) {
       output('route', 'fix');
       break;
     }
-    const checks = { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: state.head };
-    const decisions = ownerDecisions(state.head, [...checks.checkRuns, ...checks.premergeRuns], run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, commit: found.spec.commit, outputs: found.status.outputs }; });
-    save({ ownerDecisions: decisions });
+    // 这一轮失败过就不看 APPROVAL_RUNS：那是上一轮留下的，改看这一轮已经发起的子运行。原因写上卡，不能当作没有理由。
+    const approvalError = state.approvalFailure, approval = approvalError ? state.approvalCalled : json('APPROVAL_RUNS'), check = json('CHECK_RUNS'), premerge = json('PREMERGE_RUNS');
+    const needs = ownerDecisions({ base: state.base, baseSha: state.approvalBase, head: state.head, approval, check, premerge, approvalFailed: Boolean(approvalError), approvalError },
+      run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, plugin: found.plugin, commit: found.spec.commit, inputs: found.spec.inputs, outputs: found.status.outputs }; });
+    save({ approvalNeeds: needs });
+    const late = moved(pr.baseTip);
+    if (late) { needs.unknown.push(late); save(); }
     if (!delivery) { output('route', 'sign'); break; }
     const { repo, number, url } = parsePrUrl(state.pr), { mainPath, wordDeviations, counterexamples, waived } = state.verify;
+    const ran = runs => (runs ?? []).map(({ workflow, runId, state }) => ({ workflow, runId, state }));
     save({ attempt: state.attempt + 1 });
-    save({ ready: { v: 1, delivery, source: 'canon', runId, attempt: state.attempt, projectId: project, repo, pr: { number, url }, base: state.base, checkedBase: pr.baseRefOid, head: state.head, method: mergeMethod(),
-      checks, ownerDecisions: decisions, cleanVerify: clean(), mainPath, openDeviations: wordDeviations, openCounterexamples: counterexamples, waivedDeviations: waived,
+    save({ ready: { v: 2, delivery, source: 'canon', runId, attempt: state.attempt, projectId: project, repo, pr: { number, url }, base: state.base, checkedBase: state.approvalBase, head: state.head, method: mergeMethod(),
+      checks: { approvalRuns: ran(approval), checkRuns: ran(check), premergeRuns: ran(premerge), githubHead: state.head }, approvalNeeds: needs, cleanVerify: clean(), mainPath, openDeviations: wordDeviations, openCounterexamples: counterexamples, waivedDeviations: waived,
       declinedReason: counterexamples.length ? state.declinedReason ?? '' : '' } });
-    outputs({ route: 'ready', memberReady: JSON.stringify(state.ready) });
+    outputs({ route: 'ready', result: JSON.stringify(state.ready) });
     break;
   }
   // 能不能按合并策略自动签署；不能就出批准卡，超过 12 项先分页配置。
   case 'sign': {
     const options = json('JOINERS', []), policy = currentPolicy(), pages = pagesOf(options);
-    const blocked = [!clean() && '核验后还有没解的原话偏离或反例', !state.noProtectedChanges && '主 Agent 没有确认已排除须你批准的改动', ...decisionBlocks(state.ownerDecisions),
+    const blocked = [!clean() && '核验后还有没解的原话偏离或反例', ...decisionBlocks(state.approvalNeeds),
       ticked(options, defaults(options)).missing.length && `默认勾选的合并后流程要你填字（${missingText(ticked(options, defaults(options)).missing)}）`].filter(Boolean);
-    if (policy?.until && !blocked.length) { output('route', 'auto'); break; }
+    if (policy?.until) {
+      const late = moved(viewPr(state.pr).baseTip);
+      if (late) blocked.push(late);
+      if (!blocked.length) { output('route', 'auto'); break; }
+    }
     if (state.sign?.head !== state.head || state.sign.digest !== env.DIGEST) save({ sign: { head: state.head, digest: env.DIGEST, pages: [] } });
     const next = pages.length > 1 ? state.sign.pages.length : pages.length;
     if (next < pages.length) {
@@ -247,7 +266,7 @@ switch (action) {
       asks: Object.values(needs).map(need => `「${need.label}」：${need.for.map(nameOf).join('、')}要`).join('\n') });
     break;
   }
-  // 按批准的提交合并，再读回来核实。已经合并的（重跑这一步）只核实，绝不重发。
+  // 按批准的提交合并，再读回来核实。本运行发起过合并、中断后重跑的只核实，绝不重发；没发起过就已经合并的，不算这次签署的结果。
   case 'merge': {
     const merged = pr => {
       const drift = mergedDrift(pr, expected());
@@ -255,14 +274,20 @@ switch (action) {
       outputs({ route: 'merged', commit: pr.mergeCommit.oid, branch: state.base, repo: parsePrUrl(state.pr).repo });
     };
     const before = viewPr(state.pr);
-    if (before.state === 'MERGED') { merged(before); break; }
+    if (before.state === 'MERGED') {
+      if (state.mergingHead !== state.head) fail(`PR ${state.pr} 已在流程之外合并，本运行没有发起过合并，不记为这次签署的结果。请核实后取消本次运行。`);
+      merged(before);
+      break;
+    }
     const drift = [before.state !== 'OPEN' && `状态 ${before.state}`, ...prDrift(before, expected())].filter(Boolean);
     if (drift.length) fail(`PR ${state.pr} 与批准的不符，没有合并：${drift.join('；')}`);
-    if (queued(before)) fail(`PR ${state.pr} 已在合并队列里或开了自动合并：等 GitHub 合并后恢复运行，会从这一步核实。`);
+    if (queued(before)) fail(state.mergingHead === state.head ? `PR ${state.pr} 已在合并队列里或开了自动合并：等 GitHub 合并后恢复运行，会从这一步核实。` : `PR ${state.pr} 在流程之外开了自动合并或进了合并队列，没有合并：先在 GitHub 取消，再恢复运行。`);
     // 签署不在（作废后中断、重跑这一步）或不是这个提交的：重新签署，绝不直接合并。
-    // 自动签署后可能隔了很久：策略到期或清掉就重新签署（这时会出批准卡）；GitHub 检查变红或又在跑，就回到检查门禁再等一次，没过照常交回修改。
-    const lapse = state.approval?.head !== state.head ? 'sign' : state.approval.by !== 'merge-policy' ? '' : !currentPolicy()?.until ? 'sign' : checksProblem(state.pr) && 'checks';
+    // 自动签署后可能隔了很久：策略到期或清掉就重新签署（这时会出批准卡）；GitHub 检查变红或又在跑，就回到检查门禁再等一次，没过照常交回修改；目标分支自检查后已前进，就作废签署、出批准卡。机主本人批准的不受后两样影响。
+    const late = state.approval?.by === 'merge-policy' && moved(before.baseTip);
+    const lapse = state.approval?.head !== state.head ? 'sign' : state.approval.by !== 'merge-policy' ? '' : !currentPolicy()?.until ? 'sign' : checksProblem(state.pr) ? 'checks' : late ? 'sign' : '';
     if (lapse) { save({ approval: null }); output('route', lapse); break; }
+    save({ mergingHead: state.head });
     const done = spawnSync('gh', ['pr', 'merge', state.pr, '--repo', parsePrUrl(state.pr).repo, `--${mergeMethod()}`, '--match-head-commit', state.head, '--delete-branch'], { encoding: 'utf8', env: ownEnv() });
     process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
     const after = viewPr(state.pr);
@@ -285,14 +310,11 @@ switch (action) {
     outputs({ inputs: JSON.stringify(inputs), only: JSON.stringify(json('ONLY', []).filter(id => !dropped.has(id))) });
     break;
   }
-  // 合并后流程的结果写成一行，交给真实环境验证。没有 RUNS 是它们没有全部成功。
+  // 合并后流程的结果写成一行，放进结束输出。没有 RUNS 是它们没有全部成功。
   case 'ran': {
     const names = Object.fromEntries(json('JOINERS', []).map(option => [option.id, option.name])), runs = json('RUNS');
     output('line', runs ? `合并后的流程都成功了：${runs.map(run => names[run.workflow] ?? run.workflow).join('、')}` : `合并后的流程没有全部成功，详见 ${runLink} 的「合并后的流程」，请先处理`);
     break;
   }
-  case 'live':
-    recordLive(json('ANSWER', {}));
-    break;
   default: fail(`未知的开发步骤：${action}`);
 }

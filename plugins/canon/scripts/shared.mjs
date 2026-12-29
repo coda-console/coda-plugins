@@ -42,6 +42,8 @@ export const trySelf = (name, input) => {
   const done = spawnSync('coda', ['self', name, JSON.stringify(input)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   try { return done.status === 0 ? JSON.parse(done.stdout) : null; } catch { return null; }
 };
+// 核验与开场都问的背景：根会话、各层需求原文与核实过的意图确认（intent 不能用时这一步失败，原因由只读桥写明）。
+export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent });
 // 本运行一个节点最新实例的失败原因与它调用的子运行；读不到时 error 为空。
 export const lastFailure = node => {
   const last = trySelf('node-history', { run: process.env.GITHUB_RUN_ID, node })?.instances?.at(-1);
@@ -77,11 +79,13 @@ export function parsePrUrl(url) {
   return { host, owner, name, number: Number(number), repo: `${host}/${owner}/${name}`, url: `https://${host}/${owner}/${name}/pull/${number}` };
 }
 // 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全。owner、name 用 -f 原样传字符串，只有 number 用 -F 传整数；GH_REPO 让 gh 按仓库的 owner 选账号。
-export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRefOid headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
+// baseTip 是目标分支此刻的提交；PR 自己的 baseRefOid 不行：目标分支前进后它停在旧提交上，PR 有新推送才更新。
+export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRef { target { oid } } headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
 export function viewPr(url) {
   const { host, owner, name, number, repo } = parsePrUrl(url) ?? fail(`不是标准的 GitHub PR 地址：${url}`);
-  return JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
+  const pr = JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,
     '--jq', '.data.repository.pullRequest'], { ...ownEnv(), GH_REPO: repo }));
+  return { ...pr, baseTip: pr.baseRef?.target?.oid ?? '' };
 }
 // 合并已受理但还没合：进了合并队列，或开了自动合并。
 export const queued = pr => pr.state === 'OPEN' && Boolean(pr.mergeQueueEntry || pr.autoMergeRequest);
@@ -97,12 +101,4 @@ export const mergedDrift = (pr, expect) => [pr.state !== 'MERGED' && `状态 ${p
 export const followers = (project, url) => self('pull-request-runs', { project, url: parsePrUrl(url).url }).runs.map(({ id }) => `coda://workflow-runs/${id}`).join('、');
 
 export const clip = (value, max) => [...value].length <= max ? value : `${[...value].slice(0, max - 1).join('')}…`;
-// 用户答复里附的文件，列成交回主 Agent 的几行。
-export const attached = ({ note = '', attachments = [] }) => [note.trim(), attachments.length ? `附件：\n${attachments.map(path => `- ${path}`).join('\n')}` : ''].filter(Boolean).join('\n');
 export const byOwner = answer => answer?.responder?.kind === 'user';
-
-// 「真实环境验证」的三个出口都要写依据；没写的回到原卡。单仓与多仓共用。
-export function recordLive(answer) {
-  const missing = !['passed', 'unverified', 'failed'].includes(answer.choice) || !String(answer.note ?? '').trim();
-  outputs({ route: missing ? 'again' : 'done', feedback: missing ? '备注必填：通过写真实入口的验证产物，没验到写原因，有问题写详情。' : '' });
-}

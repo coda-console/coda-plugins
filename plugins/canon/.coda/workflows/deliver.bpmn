@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 环境交付（README「多仓交付」）：读冻结环境各目录的改动，登记过了门禁、成功结束的 canon/develop 成员，按阶段签署一次，逐仓串行合并，
-     在每仓真实的合并提交上运行批准过的合并后流程，有依赖发布时自动核验发布运行与 npm，核实了再进下一阶段，最后做真实环境验证。
+<!-- 环境交付（README「多仓交付」）：读冻结环境各目录的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
+     在每仓真实的合并提交上运行批准过的合并后流程，通知发起会话后结束。只合一批，不等发包；外部流程只读结束输出 outcome 与 result。
      台账是产物 deliver.json；接下来做什么都由「下一步」（hook-next）从台账推出来，中断后重跑任何一步都不会重复合并。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/canon">
@@ -10,8 +10,7 @@
       <coda:input name="expected" label="预计目录" default="" description="这次会改哪些目录，用空格分隔。留空按实际改动核对" />
       <coda:input name="reviewer" label="核验者" type="agent" description="各成员的核验者，不选按各项目设置里的「核验组合」" />
       <coda:input name="title" label="需求名" default="" description="留空由主 Agent 在第一张任务里写" />
-      <coda:input name="devices" label="设备验收" type="boolean" default="false" description="改了客户端、要在 Mac 或 iPhone 上统一验收时打开" />
-      <coda:input name="device" label="验收设备" default="" description="测试机设备名，验收期间独占它。留空不占设备" />
+      <coda:input name="intent" label="意图确认" default="" description="一个需求分几棒交付时，填 canon 的 intent 运行 ID，核验者会拿整单意图当背景。不影响谁来批准" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-brief" sourceRef="start" targetRef="brief-choice" />
@@ -42,6 +41,7 @@
     <scriptTask id="init" name="准备交付" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="EXPECTED" value="=inputs.expected" />
+        <coda:env name="INTENT" value="=inputs.intent" />
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="TITLE" value='=if inputs.title != "" and run.message != "" then inputs.title else brief-result.title' />
         <coda:env name="GOAL" value='=if inputs.title != "" and run.message != "" then run.message else brief-result.goal' />
@@ -75,27 +75,17 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" context</script>
     </scriptTask>
     <sequenceFlow id="context-collect" sourceRef="context" targetRef="collect" />
-    <userTask id="collect" name="登记成员" coda:noteLabel="成员运行 ID（每行一个，按合并顺序）或分阶段的 JSON；核对范围时写目录名">
+    <userTask id="collect" name="登记成员" coda:noteLabel="成员运行 ID（每行一个，按合并顺序）；核对范围时写目录名">
       <documentation>需求：{{init.title}}
 {{init.goal}}
 
 {{context.text}}
 
 各仓的 develop 过了门禁、成功结束后选「登记」，备注每行一个成员运行 ID，被依赖的仓在前。某个仓要换新版本时，写它新的运行 ID，会换掉还没合并的旧条目。
-要先发包、下游再更新依赖时写 JSON 分阶段：{"stages":[{"members":["上游运行"],"after":[{"kind":"npm-published","member":"上游运行","package":"@scope/pkg","version":"1.2.3","dependents":["下游运行"]}]},{"members":["下游运行","无关的运行"]}]}。同一阶段一个项目只能有一个 PR。
-`dependents` 只写后续阶段里发布后要更新这个依赖的成员：发布核实后只有它们作废、要交新版本，没写的直接进下一阶段。
-登记前逐仓看这次实际的改动：没有任何须用户本人批准的，才勾「已逐仓排除」；有就只勾涉及的类别，两边不能同时勾；拿不准都不勾，会由用户批准。
-没有任何改动也没有成员，或登记过的都合并了、没有别的了，选「无待交付成员」。「放弃」结束这次交付，已合并的不回滚。</documentation>
+一次交付只合一批。要先发包、下游再更新依赖的，分成前后两次交付。
+没有任何改动也没有成员，选「无待交付成员」。「放弃」结束这次交付，已合并的不回滚。</documentation>
       <extensionElements>
-        <coda:choice id="register" name="登记" primary="true" note="required">
-          <coda:option id="noProtectedChanges" name="已逐仓排除须本人批准的改动" default="false" />
-          <coda:option id="constructionRules" name="涉及：施工活路牌与约定文档" default="false" />
-          <coda:option id="checkDecisions" name="涉及：检查报出的本人决定项" default="false" />
-          <coda:option id="dataMigration" name="涉及：数据迁移与存储变更" default="false" />
-          <coda:option id="externalAuth" name="涉及：对外人的授权与门禁裁决变更" default="false" />
-          <coda:option id="protocolMajor" name="涉及：协议大版本升级" default="false" />
-          <coda:option id="updateChannel" name="涉及：更新通道变更" default="false" />
-        </coda:choice>
+        <coda:choice id="register" name="登记" primary="true" note="required" />
         <coda:choice id="scope" name="核对本次范围" note="required" />
         <coda:choice id="rescan" name="重新扫描" />
         <coda:choice id="none" name="无待交付成员" />
@@ -122,7 +112,8 @@
     <scriptTask id="register" name="核对登记" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
       <extensionElements>
         <coda:env name="RESPONSE" value="=collect" />
-        <coda:output name="route" />
+        <coda:env name="TITLE" value="=init.title" />
+        <coda:output name="route" /><coda:output name="result" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" register</script>
     </scriptTask>
@@ -133,90 +124,29 @@
     <sequenceFlow id="register-none" sourceRef="after-register" targetRef="nothing"><conditionExpression xsi:type="tFormalExpression">=register.route = "none"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-stop" sourceRef="after-register" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=register.route = "stop"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-next" sourceRef="after-register" targetRef="hook-next" />
-    <endEvent id="nothing" name="无待交付成员" />
-    <endEvent id="stopped" name="已放弃" />
+    <endEvent id="nothing" name="无待交付成员">
+      <extensionElements><coda:output name="outcome" value="empty" /><coda:output name="result" value="={ v: 2, members: [] }" /></extensionElements>
+    </endEvent>
+    <endEvent id="stopped" name="已放弃">
+      <extensionElements><coda:output name="outcome" value="stopped" /><coda:output name="result" value="=register.result" /></extensionElements>
+    </endEvent>
 
     <!-- 每一步做完都回到这里，由台账决定接下来做什么。 -->
     <scriptTask id="hook-next" name="下一步" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="DEVICES" value="=inputs.devices" />
-        <coda:output name="route" /><coda:output name="heads" /><coda:output name="member" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" /><coda:output name="hook" /><coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
+        <coda:output name="route" /><coda:output name="member" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" /><coda:output name="hook" /><coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-next</script>
     </scriptTask>
     <sequenceFlow id="next-how" sourceRef="hook-next" targetRef="after-next" />
     <exclusiveGateway id="after-next" name="接下来做什么" default="next-done" />
-    <sequenceFlow id="next-acceptance" sourceRef="after-next" targetRef="acceptance"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "acceptance"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-sign" sourceRef="after-next" targetRef="sign-next"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sign"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-merge" sourceRef="after-next" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "merge"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-sync" sourceRef="after-next" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-run" sourceRef="after-next" targetRef="run-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="next-release" sourceRef="after-next" targetRef="release-auto"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-done" sourceRef="after-next" targetRef="summary" />
 
-    <!-- 本阶段的设备验收，绑定各成员的提交。 -->
-    <subProcess id="acceptance" name="安装与设备验收" coda:optional="true">
-      <startEvent id="acceptance-start" />
-      <sequenceFlow id="acceptance-enter" sourceRef="acceptance-start" targetRef="device-choice" />
-      <exclusiveGateway id="device-choice" name="占用验收设备吗" default="device-free" />
-      <sequenceFlow id="device-needed" sourceRef="device-choice" targetRef="device-resolve"><conditionExpression xsi:type="tFormalExpression">=inputs.device != ""</conditionExpression></sequenceFlow>
-      <sequenceFlow id="device-free" sourceRef="device-choice" targetRef="preview" />
-      <callActivity id="device-resolve" name="解析验收设备" calledElement="resolve-testbed">
-        <extensionElements><coda:param name="device" value="=inputs.device" /></extensionElements>
-      </callActivity>
-      <sequenceFlow id="device-resolved" sourceRef="device-resolve" targetRef="device-lock" />
-      <serviceTask id="device-lock" name="等验收设备" coda:action="hold-group" coda:status="等验收设备 {{inputs.device}}">
-        <extensionElements><coda:param name="group" value="=device-resolve.group" /><coda:param name="capacity" value="1" /><coda:param name="borrow" value="no" /></extensionElements>
-      </serviceTask>
-      <sequenceFlow id="device-locked" sourceRef="device-lock" targetRef="preview" />
-      <userTask id="preview" name="安装预览版" coda:noteLabel="装了什么、怎样验收，或回到登记的原因">
-        <documentation>本阶段要在设备上验收的提交：
-{{hook-next.heads}}
-
-只装改到的那一端：改了 Mac 用 workflow_run 在那个项目发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，都传上面的 commit。{{if inputs.device = "" then "" else "ios-preview-install 还要传 device=\"" + inputs.device + "\"，它会借本段占着的设备。"}}
-发布成功不等于装好：确认设备上就是这些提交，再选「已装好」，备注写装了什么、怎样验收。验收结束后把换上的测试版换回正式版。
-要先改代码就选「回到登记」，备注写原因。</documentation>
-        <extensionElements>
-          <coda:choice id="installed" name="已装好" primary="true" note="required" />
-          <coda:choice id="back" name="回到登记" note="required" />
-        </extensionElements>
-      </userTask>
-      <sequenceFlow id="preview-how" sourceRef="preview" targetRef="after-preview" />
-      <exclusiveGateway id="after-preview" name="装好了吗" default="preview-device" />
-      <sequenceFlow id="preview-back" sourceRef="after-preview" targetRef="accepted"><conditionExpression xsi:type="tFormalExpression">=preview.chose.back</conditionExpression></sequenceFlow>
-      <sequenceFlow id="preview-device" sourceRef="after-preview" targetRef="device" />
-      <userTask id="device" name="设备验收" coda:assignee="user" coda:noteLabel="验收意见">
-        <documentation>需求：{{init.title}}
-请在设备上验收这些提交：
-{{hook-next.heads}}
-
-{{preview.note}}
-
-选「不行」时写具体意见或附截图，会交回主 Agent 修改。</documentation>
-        <extensionElements>
-          <coda:fields value='="[]"' />
-          <coda:choice id="yes" name="通过" primary="true" />
-          <coda:choice id="no" name="不行" />
-        </extensionElements>
-      </userTask>
-      <sequenceFlow id="device-how" sourceRef="device" targetRef="accepted" />
-      <scriptTask id="accepted" name="记下验收" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-        <extensionElements>
-          <coda:env name="PREVIEW" value="=preview" />
-          <coda:env name="RESPONSE" value="=device" />
-          <coda:output name="route" />
-        </extensionElements>
-        <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" accepted</script>
-      </scriptTask>
-      <sequenceFlow id="accepted-end" sourceRef="accepted" targetRef="acceptance-end" />
-      <endEvent id="acceptance-end"><extensionElements><coda:output name="route" value="=accepted.route" /></extensionElements></endEvent>
-    </subProcess>
-    <sequenceFlow id="acceptance-how" sourceRef="acceptance" targetRef="after-acceptance" />
-    <exclusiveGateway id="after-acceptance" name="验收结论" default="acceptance-sign" />
-    <sequenceFlow id="acceptance-collect" sourceRef="after-acceptance" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=acceptance.route = "collect"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="acceptance-sign" sourceRef="after-acceptance" targetRef="sign-next" />
-
-    <!-- 签署：先列出本阶段每个成员的合并后流程。满足合并策略就自动签署，否则用户在一张卡上批准；超过 12 项时先分页勾选。 -->
+    <!-- 签署：先列出每个成员的合并后流程。满足合并策略就自动签署，否则用户在一张卡上批准；超过 12 项时先分页勾选。 -->
     <scriptTask id="sign-next" name="下一个待列的成员" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:output name="route" /><coda:output name="member" /><coda:output name="project" /><coda:output name="commit" />
@@ -437,104 +367,22 @@
     <sequenceFlow id="hook-stuck-again" sourceRef="after-hook-stuck" targetRef="hook-stuck"><conditionExpression xsi:type="tFormalExpression">=hook-stuck-result.route = "stuck"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-stuck-next" sourceRef="after-hook-stuck" targetRef="hook-next" />
 
-    <!-- 依赖发布：先自动核验合并提交上的发布运行（GitHub Actions 与本机 Coda）与 npm，核实了就落盘；失败、超时或这一步出错才请主 Agent 交回执。
-         出错时可能已经落盘：「整理依赖发布」看台账，不欠了就走核实后的出口，不出卡。
-         核实后只作废 dependents 点名的成员，它们更新依赖版本、重新过门禁再登记；没有作废的、预计目录也登记全了，就直接进下一阶段。 -->
-    <scriptTask id="release-auto" name="自动核验依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="15" coda:status="自动核验依赖发布">
-      <extensionElements>
-        <coda:output name="route" /><coda:output name="feedback" />
-      </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-auto</script>
-    </scriptTask>
-    <boundaryEvent id="release-auto-broke" attachedToRef="release-auto"><errorEventDefinition /></boundaryEvent>
-    <sequenceFlow id="release-auto-error" sourceRef="release-auto-broke" targetRef="release-ask" />
-    <sequenceFlow id="release-auto-how" sourceRef="release-auto" targetRef="after-release-auto" />
-    <exclusiveGateway id="after-release-auto" name="核实了吗" default="release-auto-ask" />
-    <sequenceFlow id="release-auto-next" sourceRef="after-release-auto" targetRef="hook-next"><conditionExpression xsi:type="tFormalExpression">=release-auto.route = "next"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-auto-collect" sourceRef="after-release-auto" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-auto.route = "collect"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-auto-ask" sourceRef="after-release-auto" targetRef="release-ask" />
-    <scriptTask id="release-ask" name="整理依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements>
-        <coda:output name="route" /><coda:output name="stage" /><coda:output name="text" />
-      </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-ask</script>
-    </scriptTask>
-    <sequenceFlow id="release-ask-how" sourceRef="release-ask" targetRef="after-release-ask" />
-    <exclusiveGateway id="after-release-ask" name="还欠回执吗" default="release-ask-wait" />
-    <sequenceFlow id="release-ask-next" sourceRef="after-release-ask" targetRef="hook-next"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "next"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-ask-collect" sourceRef="after-release-ask" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "collect"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-ask-wait" sourceRef="after-release-ask" targetRef="release" />
-    <userTask id="release" name="等依赖发布" coda:noteLabel="发布回执（每行一个 JSON）">
-      <documentation>本阶段已合并，进下一阶段前要核实这些发布：
-{{release-ask.text}}
-
-流程自动核验过，没有通过：{{if release-auto.feedback = null then "这一步出错，见运行日志" else release-auto.feedback}}
-先查明原因，发布失败就修好重发。发到 npm 后答复，备注每项一行：{"member":"发布它的成员运行","package":"…","version":"…","integrity":"sha512-…","sourceRun":"发布它的运行"}
-sourceRun 是那个合并提交上跑成功的 GitHub Actions 运行（数字 ID）或本机 Coda 运行；integrity 用 npm view &lt;包>@&lt;版本> dist.integrity 查。流程会逐项向 GitHub、Coda 与 npm 核对。
-{{if release-result.route = "release" then release-result.feedback else ""}}</documentation>
-      <extensionElements>
-        <coda:choice id="published" name="已发布" primary="true" note="required" />
-      </extensionElements>
-    </userTask>
-    <sequenceFlow id="release-record" sourceRef="release" targetRef="release-result" />
-    <scriptTask id="release-result" name="核实发布" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements>
-        <coda:env name="RESPONSE" value="=release" />
-        <coda:env name="STAGE" value="=release-ask.stage" />
-        <coda:output name="route" /><coda:output name="feedback" />
-      </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release</script>
-    </scriptTask>
-    <sequenceFlow id="release-how" sourceRef="release-result" targetRef="after-release" />
-    <exclusiveGateway id="after-release" name="回执齐了吗" default="release-next" />
-    <sequenceFlow id="release-again" sourceRef="after-release" targetRef="release"><conditionExpression xsi:type="tFormalExpression">=release-result.route = "release"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-collect" sourceRef="after-release" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-result.route = "collect"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="release-next" sourceRef="after-release" targetRef="hook-next" />
     <scriptTask id="summary" name="整理交付结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="text" />
+        <coda:env name="TITLE" value="=init.title" />
+        <coda:output name="result" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" summary</script>
     </scriptTask>
-    <sequenceFlow id="summary-live" sourceRef="summary" targetRef="live" />
-    <userTask id="live" name="真实环境验证" coda:noteLabel="验证产物、没验到的原因或问题详情">
-      <documentation>需求：{{init.title}}
-{{init.goal}}
+    <sequenceFlow id="summary-tell" sourceRef="summary" targetRef="tell" />
 
-各仓都已合并：
-{{summary.text}}
-
-从真实入口把整个需求走一遍，然后选一个，备注都必填：
-- 「通过」：写在哪个真实入口验的、看到的产物或结果。
-- 「没验到（写明原因）」：当前环境实测不了就如实选它，写为什么、还差什么。不要当成通过。
-- 「有问题」：写实际现象和没达到的地方。
-{{if live-record.feedback = null then "" else live-record.feedback}}</documentation>
-      <extensionElements>
-        <coda:choice id="passed" name="通过" primary="true" note="required" />
-        <coda:choice id="unverified" name="没验到（写明原因）" note="required" />
-        <coda:choice id="failed" name="有问题" note="required" />
-      </extensionElements>
-    </userTask>
-    <sequenceFlow id="live-how" sourceRef="live" targetRef="live-record" />
-    <scriptTask id="live-record" name="记下验证结论" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements>
-        <coda:env name="RESPONSE" value="=live" />
-        <coda:output name="route" /><coda:output name="feedback" />
-      </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" live</script>
-    </scriptTask>
-    <sequenceFlow id="live-recorded" sourceRef="live-record" targetRef="after-live" />
-    <exclusiveGateway id="after-live" name="写了依据吗" default="live-tell" />
-    <sequenceFlow id="live-again" sourceRef="after-live" targetRef="live"><conditionExpression xsi:type="tFormalExpression">=live-record.route = "again"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="live-tell" sourceRef="after-live" targetRef="tell" />
-
-    <!-- 固定格式的短通知：备注与各仓结果在运行输出里，免得超过消息的字数上限。 -->
+    <!-- 固定格式的短通知：各仓结果在运行输出里，免得超过消息的字数上限。 -->
     <serviceTask id="tell" name="告诉发起会话" coda:action="tell-session">
-      <extensionElements><coda:param name="key" value='=run.id + ":verified"' /><coda:param name="text" value='="需求「" + (if string length(init.title) > 40 then substring(init.title, 1, 40) + "…" else init.title) + "」已全部合并，真实环境验证：" + (if live.chose.passed then "通过" else if live.chose.failed then "有问题" else "没验到") + "。\n各仓的合并提交与验证备注见 coda://workflow-runs/" + run.id' /></extensionElements>
+      <extensionElements><coda:param name="key" value='=run.id + ":merged"' /><coda:param name="text" value='="需求「" + (if string length(init.title) > 40 then substring(init.title, 1, 40) + "…" else init.title) + "」已全部合并。\n各仓的合并提交见 coda://workflow-runs/" + run.id' /></extensionElements>
     </serviceTask>
     <sequenceFlow id="tell-done" sourceRef="tell" targetRef="done" />
-    <endEvent id="done" name="已交付" coda:status='=if live.chose.passed then "已交付，真实环境验证通过" else if live.chose.failed then "已交付，真实环境有问题" else "已交付，真实环境没验到"'>
-      <extensionElements><coda:output name="merged" value="=summary.text" /><coda:output name="verification" value="=live.choice" /><coda:output name="note" value="=live.note" /></extensionElements>
+    <endEvent id="done" name="已交付" coda:status="已交付">
+      <extensionElements><coda:output name="outcome" value="merged" /><coda:output name="result" value="=summary.result" /></extensionElements>
     </endEvent>
   </process>
 </definitions>

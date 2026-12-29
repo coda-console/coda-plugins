@@ -1,4 +1,4 @@
-// canon 流程测试共用：照流程定义（BPMN）逐个节点走，脚本真跑、git 用真仓库，只有 coda、gh、npm 与核验会话是替身。
+// canon 流程测试共用：照流程定义（BPMN）逐个节点走，脚本真跑、git 用真仓库，只有 coda、gh 与核验会话是替身。
 // 表达式用与引擎同版本的 FEEL（../composer/feel.mjs）求值；人工任务与宿主动作由用例回答。
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -31,15 +31,19 @@ if (args[0] === 'resources') { say('title  核验者甲'); process.exit(0); }
 if (args[0] !== 'self') no('替身没有这个命令');
 const input = JSON.parse(args[2]);
 if (args[1] === 'run') say(world.runs[input.run] ?? { found: false });
-else if (args[1] === 'owner-context') say(world.context);
+else if (args[1] === 'owner-context') {
+  // threads 给了就真跑只读桥（main.mjs）：会话与运行的记录、需求原文都由用例写在这个世界里。
+  if (!world.threads) say(world.context);
+  else import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(async ({ activate }) => {
+    const handlers = {};
+    await activate({ self: { handle: (name, handler) => { handlers[name] = handler; return { dispose() {} }; } }, list: async () => [],
+      get: async ({ kind, id }) => (kind === 'coda/thread@1' ? world.threads : world.runs)[id] ?? null,
+      query: async ({ id }) => { if (!Object.hasOwn(world.requirements, id)) throw new Error('读不到'); return { message: world.requirements[id] }; } });
+    say(await handlers['owner-context'](input));
+  }).catch(error => no(error.message));
+}
 else if (args[1] === 'pull-request-runs') say({ runs: world.followers[input.url] ?? [] });
-else if (args[1] === 'publish-runs') {
-  // local 是「项目 提交」下的本机 Coda 运行；给的是列表的列表时每查一次用掉一项，最后一项留着，null 是读不到。
-  let runs = world.local;
-  if (Array.isArray(runs[0]) || runs[0] === null) { runs = world.local[0]; if (world.local.length > 1) { world.local.shift(); save(); } }
-  if (!runs) no('读不到');
-  say({ runs: runs.filter(run => run.project === input.project && run.commit === input.commit) });
-} else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
+else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
 else no('未知：' + args[1]);`,
   'coda-agent': `
 const prompt = readFileSync(args[args.indexOf('--prompt-file') + 1], 'utf8');
@@ -48,23 +52,15 @@ const answer = world.answers.shift();
 save();
 if (answer === undefined) no('没有准备核验答复');
 say({ session: 'verify-session', answer });`,
-  npm: `
-const found = world.npm[args.slice(1).join(' ')];
-if (!found) process.exit(1);
-say(found);`,
   gh: `
-const live = pr => pr.branch && pr.state === 'OPEN' ? { ...pr, headRefOid: execFileSync('git', ['-C', process.env.ORIGIN, 'rev-parse', 'refs/heads/' + pr.branch], { encoding: 'utf8' }).trim() } : pr;
+const tip = branch => execFileSync('git', ['-C', process.env.ORIGIN, 'rev-parse', 'refs/heads/' + branch], { encoding: 'utf8' }).trim();
+// 与 GitHub 一样：baseRef 是目标分支此刻的提交（没有真仓库的用例写在 baseTip），baseRefOid 停在旧提交上。
+const live = found => { const pr = { ...found, baseRef: { target: { oid: found.baseTip ?? tip(found.baseRefName) } } }; delete pr.baseTip; return pr.branch && pr.state === 'OPEN' ? { ...pr, headRefOid: tip(pr.branch) } : pr; };
 const value = name => args[args.indexOf(name) + 1];
 if (args[0] === 'api' && args[1] !== 'graphql') {
   const path = args.find(a => a.startsWith('repos/'));
   if (!Object.hasOwn(world.api, path)) no('gh: Not Found (HTTP 404)');
   say(world.api[path]);
-} else if (args[0] === 'run' && args[1] === 'list') {
-  // actions 是运行 ID → 运行；lists 给了就每查一次用掉一项，最后一项留着，null 是读不到。
-  let runs = Object.entries(world.actions).map(([id, run]) => ({ databaseId: Number(id), ...run }));
-  if (world.lists) { runs = world.lists[0]; if (world.lists.length > 1) { world.lists.shift(); save(); } }
-  if (!runs) no('network');
-  say(runs.filter(run => !run || run.headSha === value('--commit')));
 } else if (args[0] === 'pr' && args[1] === 'view') { const pr = world.prs[args[2]] ? live(world.prs[args[2]]) : no('没有这个 PR'); say({ headRefOid: pr.headRefOid, baseRefName: pr.baseRefName }); }
 else if (args[0] === 'api') {
   const [owner, name, number] = ['owner', 'name', 'number'].map(key => args.find(a => a.startsWith(key + '=')).slice(key.length + 1));
@@ -84,8 +80,7 @@ else if (args[1] === 'merge') {
   if (pr.headRefOid !== value('--match-head-commit')) no('head changed');
   Object.assign(world.prs[url], world.merge === 'queue' ? { mergeQueueEntry: { id: 'q' } } : { state: 'MERGED', headRefOid: pr.headRefOid, mergeCommit: { oid: (pr.number + 'e').repeat(40).slice(0, 40) } });
   save();
-} else if (args[0] === 'run') { const run = world.actions[args[2]]; if (!run) no('没有这次运行'); say(run); }
-else no('替身没有这个命令：' + args.join(' '));`,
+} else no('替身没有这个命令：' + args.join(' '));`,
 };
 
 export function world(t, over = {}) {
@@ -97,11 +92,11 @@ export function world(t, over = {}) {
   writeFileSync(at('calls'), '');
   const read = () => JSON.parse(readFileSync(at('world.json'), 'utf8'));
   const change = edit => { const now = read(); edit(now); writeFileSync(at('world.json'), JSON.stringify(now)); };
-  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, npm: {}, actions: {}, api: {}, lists: null, local: [], answers: [], prompts: [], merge: '',
-    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '' }, ...over }));
+  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, api: {}, threads: null, requirements: {}, answers: [], prompts: [], merge: '',
+    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '' }, ...over }));
   // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的开工来历、设置与会话。
   const env = { ...process.env, PATH: `${at('bin')}:${process.env.PATH}`, WORLD: at('world.json'), CALLS: at('calls'), ORIGIN: at('origin.git'), CODA_ARTIFACTS: at('artifacts'), RUNNER_TEMP: at('tmp'), CODA_PLUGIN_PATH: PLUGIN,
-    GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01', RELEASE_POLL_MS: '1', RELEASE_TIMEOUT_MS: '1',
+    GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01',
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid', GH_REPO: undefined,
     // 登录脚本会改 PATH，绕过替身；真的 gh 也不给它任何登录信息。
     BASH_ENV: undefined, ENV: undefined, GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_CONFIG_DIR: at('gh-config') };
@@ -128,17 +123,23 @@ export function repository(w) {
   return { git, commit, first };
 }
 
+// 一条检查子运行：把它的记录写进世界，返回 run-workflows 批次里的那一项（没有提交号，提交号只在记录里）。
+export function child(w, { id, workflow = id, plugin = null, commit, inputs = {}, state = 'succeeded', outputs = {} }) {
+  w.change(now => { now.runs[id] = { found: true, id, local: true, project: 'p-app', plugin, workflow, state, spec: { commit, inputs }, status: { state, outputs } }; });
+  return { workflow, runId: id, state, outputs };
+}
 const text = value => value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 // 走一条流程，直到结束事件。answers[任务] 是答复或 (任务) => 答复，一个任务出几次就给几项的数组；actions[动作或节点] 是 (参数) => 输出，抛错就走错误边界。
 // replay 里的脚本步骤走到时跑两遍、丢掉第一遍的输出，列几次就对前几次有效：状态已落盘、输出还没记下就中断，恢复后重跑这一步。gh pr checks 的替身给的是列表的列表时，每读一次用掉一项，最后一项留着。
+// before[步骤] 在走到这个步骤、还没跑它的时候调用：这时外面变了什么。
 // unwritable 里的脚本步骤第一次正式跑时写不了 GITHUB_OUTPUT（磁盘满、目录没了），这一步因此失败。
-export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], limit = 400 } = {}) {
+export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], before = {}, limit = 400 } = {}) {
   const { root, problem } = await readWorkflow(readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8'), name);
   assert.ok(!problem, problem);
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
   const defaults = Object.fromEntries(of(process_, 'Input').map(({ name, type, default: value }) => [name, type === 'agent' ? null : typedValue(value ?? '')]));
   assert.deepEqual(Object.keys(inputs).filter(key => !Object.hasOwn(defaults, key)), [], '宿主拒收流程没声明的输入');
-  const context = { inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'claude-sdk', model: 'opus', effort: 'high' }, sessionAgentImpl: 'claude-sdk' } } } };
+  const context = { inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'writer', model: 'opus', effort: 'high' }, sessionAgentImpl: 'writer' } } } };
   const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluateTyped(raw.slice(1), { ...context, ...local }) : raw;
   const render = (raw, local = {}) => String(raw ?? '').replace(/\{\{([\s\S]*?)\}\}/g, (_, expression) => text(value(`=${expression}`, local)));
   const interrupted = [...replay], unwritten = [...unwritable], asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
@@ -159,7 +160,8 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     writeFileSync(w.env.GITHUB_OUTPUT, '');
     const cwd = node.checkout === false || !existsSync(w.at('repo')) ? w.root : w.at('repo');
     await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra, ...more } }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout)) : resolve()));
-    const found = Object.fromEntries([...readFileSync(w.env.GITHUB_OUTPUT, 'utf8').matchAll(/([\w-]+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , out]) => [key, typedValue(out)]));
+    // 两种写法都收：名字<<标记 的多行，与 名字=值 的单行。
+    const found = Object.fromEntries([...readFileSync(w.env.GITHUB_OUTPUT, 'utf8').matchAll(/^([\w-]+)(?:<<([^\n]+)\n([\s\S]*?)\n\2|=(.*))$/gm)].map(([, key, , block, line]) => [key, typedValue(block ?? line)]));
     const declared = of(node, 'Output').map(output => output.name);
     assert.deepEqual(Object.keys(found).filter(key => !declared.includes(key)), [], `${node.id} 写了没声明的输出`);
     return found;
@@ -174,6 +176,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     let node = flows.find(e => e.$type === 'bpmn:StartEvent');
     for (let steps = 0; steps < limit; steps++) {
       path.push(node.id);
+      before[node.id]?.();
       let from = node;
       try {
         if (node.$type === 'bpmn:ScriptTask') {
@@ -185,13 +188,12 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
         else if (node.$type === 'bpmn:SubProcess') context[node.id] = await scope(node);
         else if (node.$type === 'bpmn:UserTask' && node.loopCharacteristics) context[node.id] = value(node.loopCharacteristics.inputCollection).map((item, i) => answerOf(node, { loopCounter: i + 1, [node.loopCharacteristics.inputElement]: item }));
         else if (node.$type === 'bpmn:UserTask') context[node.id] = answerOf(node);
-        else if (node.$type === 'bpmn:EndEvent') return { end: node.id, ...Object.fromEntries(of(node, 'Output').map(({ name, value: raw }) => [name, value(raw)])) };
+        else if (node.$type === 'bpmn:EndEvent') return { end: node.id, ...Object.fromEntries(of(node, 'Output').map(({ name, value: raw }) => [name, text(value(raw))])) };
       } catch (error) {
         if (error.code === 'ERR_ASSERTION') throw error;
         from = flows.find(e => e.$type === 'bpmn:BoundaryEvent' && e.attachedToRef === node);
         if (!from) throw error;
-        // 与引擎一样：失败的这一次没有输出。
-        context[node.id] = null;
+        // 与引擎一样：失败的这一次没有输出，步骤上一轮成功时的结果还在。
         w.change(now => { (now.history[node.id] ??= []).push({ executionId: String(steps), state: 'failed', error: error.message, called: error.called ?? [] }); });
       }
       const out = flows.filter(e => e.$type === 'bpmn:SequenceFlow' && e.sourceRef === from);
