@@ -1425,3 +1425,17 @@ test('revoking takes the update record back with the grant', async t => {
   await h.holder.self['grants.revoke']({ grant });
   await until(() => !world.records.some(record => ['friends/rpc-grant', 'friends/rpc-grant-update'].includes(record.kind)), '两条都撤回');
 });
+
+test('a gateway too old to say whether updating is included is told apart from one that says it is not', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world), input = { what: 'backend', updateId: UPDATE_ID, to: 'v2' };
+  h.exec.answer = updatable;
+  const grant = await granted(h, c);
+  await rejectsWith(c.update('updates', grant, {}), 'update_not_granted', 'none', '没有包含更新');
+  // 旧版网关授出的：只有授权记录，没有说包不包含更新的那条。
+  const old = randomUUID(), record = grantRecord({ holder: HM, grantee: ROOT, grant: old, spec: { ...SPEC, name: 'old' }, available: true, grantedAt: START });
+  world.inject({ author: HM, ...record });
+  await until(() => c.mine().some(row => row.key === proxyKey(HM, old)), '旧版授出的登记');
+  for (const [op, given] of [['updates', {}], ['update', input]]) await rejectsWith(c.update(op, old, given), 'holder_outdated', 'none', '版本太旧');
+  assert.equal(c.requests().length, 0, 'nothing is sent, and no exec instead');
+  assert.equal(h.exec.runs, 0);
+});

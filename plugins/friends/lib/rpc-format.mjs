@@ -3,8 +3,9 @@
 // 校验的结果一律是 `{ ok: true, ... }` 或 `{ ok: false, code }`：码是稳定的，持有方与调用方会把它记进操作记录。
 // 授权的范围（整台机器，或仅限目录的 `restrict`）：整台机器的授权正文是 v1，与加范围之前逐字节一样；仅限目录的授权正文是 v2，多一项 `restrict`。
 // v1 校验严格拒绝未知字段与 v2，所以旧版好友看不到仅限目录的授权（见 README「新旧版本互通」）；范围只在网关与目标机强制，好友一侧的只用来展示。
-// 授权里包不包含更新（目标机的 Coda 后端与插件）另发一条 friends/rpc-grant-update，与授权同号：授权正文一字不改，旧版好友不认识这一种、照旧能执行命令。
-// 更新的两个操作（updates、update）的调用与回答是 v2，exec 的始终是 v1；只有收到过那条附带记录的调用方才会发 v2，所以旧版持有方不会收到看不懂的请求。
+// 授权里包不包含更新（目标机的 Coda 后端与插件）另发一条 friends/rpc-grant-update，与授权同号，包含不包含都发：授权正文一字不改，旧版好友不认识这一种、照旧能执行命令；
+// 好友收到授权却没有这一条，就知道对方的网关太旧、不认识更新。
+// 更新的两个操作（updates、update）的调用与回答是 v2，exec 的始终是 v1；只有收到那条附带记录说包含的调用方才会发 v2，所以旧版持有方不会收到看不懂的请求。
 // 第四种 friends/rpc-agents 是借给好友的 Agent 的定向目录：持有机给每台受授好友机器一条，受众恰是那台的机器钥匙，列出授给它的 Agent。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
@@ -193,7 +194,7 @@ const SHAPES = {
     optional: { restrict: restrictOk },
   },
   [KIND_GRANT_UPDATE]: {
-    required: { v: v => v === 1, holder: isAuthor, grantee: isAuthor, grant: v => isText(v) && UUID.test(v), grantedAt: isTime },
+    required: { v: v => v === 1, holder: isAuthor, grantee: isAuthor, grant: v => isText(v) && UUID.test(v), update: v => typeof v === 'boolean', grantedAt: isTime },
     optional: {},
   },
   [KIND_CALL]: {
@@ -333,8 +334,8 @@ function build(kind, body) {
 export const grantRecord = ({ holder, grantee, grant, spec, available, grantedAt, restrict }) =>
   build(KIND_GRANT, { v: restrict ? 2 : 1, holder, grantee, grant, protocol: PROTOCOL, ops: ['exec'], spec, available, grantedAt, ...(restrict ? { restrict } : {}) });
 
-/** 授权包含更新时附带的那条：id 与授权同号，只说这一条授权包含更新。 */
-export const grantUpdateRecord = ({ holder, grantee, grant, grantedAt }) => build(KIND_GRANT_UPDATE, { v: 1, holder, grantee, grant, grantedAt });
+/** 授权附带的那条：id 与授权同号，说这一条授权包不包含更新。 */
+export const grantUpdateRecord = ({ holder, grantee, grant, update, grantedAt }) => build(KIND_GRANT_UPDATE, { v: 1, holder, grantee, grant, update, grantedAt });
 
 /** 定向目录：id 由受授机器钥匙派生，受众是那台机器的钥匙。`agents` 是 `[{ grant, spec }]`。 */
 export const agentsRecord = ({ holder, grantee, bridge, agents }) => build(KIND_AGENTS, { v: 1, holder, grantee, bridge, agents });

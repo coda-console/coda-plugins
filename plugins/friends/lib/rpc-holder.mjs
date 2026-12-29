@@ -15,7 +15,7 @@
 // - 授权的范围（授权行的 `restrict`）：没有是整台机器，有是仅限目录。范围只在这里强制：好友请求里的 `restrict` 与任何未知字段在重建输入时丢掉，
 //   不透传；仅限目录的授权，每次调用都带授权行里的 `restrict`（提交那一刻读最新的授权行记进在途项，改范围对之后的调用立即生效、已提交的不动），
 //   没给 cwd 就让目标机用第一条 `rw` 目录。授「仅限目录」与改成仅限目录之前，先向目标机发一次带这份 `restrict` 的探测，目标机拒绝就不授、不改。
-// - 授权包不包含更新（授权行的 `update`，只有整台机器的能有）：另签一条与授权同号的 friends/rpc-grant-update 告诉好友；更新的两个操作（updates、update）
+// - 授权包不包含更新（授权行的 `update`，只有整台机器的能有）：每条授权都另签一条同号的 friends/rpc-grant-update 告诉好友包不包含（没有这一条的，好友就知道网关太旧）；更新的两个操作（updates、update）
 //   准入与提交时都核对它，没有就以 update_not_granted 拒绝。它们与 exec 走同一条路，转给目标机的远程执行插件做；对方本人有没有确认由对方那一侧负责，这里核验不了。
 //   授出包含更新之前先问目标机一次，太旧不认识的不授。
 // - 持有方始终以机器出现：授权记录与回答用本机机器钥匙签（rpc-format 的 machineOf，网关带 `signer: "machine"`），与有没有绑个人身份、
@@ -289,8 +289,8 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (row.revokedAt !== undefined) {
       if (row.retractedAt !== undefined) return true;
       if (stopped || me.machine !== row.holder.machine) return false;
-      await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: me.machine });
       await retractRpc({ kind: KIND_GRANT, id, author: me.machine });
+      await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: me.machine });
       await store.markGrantRetracted(id);
       return true;
     }
@@ -300,15 +300,16 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     // 签之前再读一次：撤了，或这时落进了待落盘的失效，都不发（失效落盘后再来撤）。
     const latest = await store.getGrant(id);
     if (stopped || latest?.revokedAt !== undefined || pendingEnd(latest)) return false;
-    if (mine?.local !== true || !isDeepStrictEqual(mine.body, record.body)) await signRpc(record);
+    // 附带的那条先发：好友看到授权时已经知道包不包含更新，不会误当成网关太旧。
     await syncUpdate(latest, me);
+    if (stopped) return false;
+    if (mine?.local !== true || !isDeepStrictEqual(mine.body, record.body)) await signRpc(record);
     return true;
   }
-  // 附带的「包含更新」跟上授权行：包含就有，不包含就撤。
+  // 附带的那条跟上授权行：写明包不包含更新。
   async function syncUpdate(row, me) {
     if (stopped || me.machine !== row.holder.machine) return;
-    if (!row.update) { await retractRpc({ kind: KIND_GRANT_UPDATE, id: row.id, author: me.machine }); return; }
-    const record = grantUpdateRecord({ holder: row.holder.machine, grantee: row.grantee, grant: row.id, grantedAt: row.createdAt });
+    const record = grantUpdateRecord({ holder: row.holder.machine, grantee: row.grantee, grant: row.id, update: row.update === true, grantedAt: row.createdAt });
     const [mine] = (await coda.query(ACCORD, 'records', { kind: KIND_GRANT_UPDATE, author: me.machine, id: row.id, limit: 1 }))?.records ?? [];
     if (mine?.local !== true || !isDeepStrictEqual(mine.body, record.body)) await signRpc(record);
   }
@@ -375,8 +376,8 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     const row = await store.getGrant(id);
     if (row) return row.revokedAt === undefined || syncGrantNow(id);
     if (stopped) return false;
-    await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: machine });
     await retractRpc({ kind: KIND_GRANT, id, author: machine });
+    await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: machine });
     return true;
   }
 

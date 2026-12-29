@@ -24,7 +24,8 @@
 //   放行与限制都在持有方与目标机。代理记录的 `spec` 形状不变（登记在 remote-exec/machine@1 下，加字段旧节点会丢掉整条记录）：仅限目录的授权，
 //   `spec.cwd` 是授权记录里写的第一条 rw 目录。旧版收不下 v2 的授权记录（见 rpc-format），所以仅限目录的授权旧版好友看不到、已登记的会标成不可用。
 //   代理记录的 exec 不收 `restrict`：范围由授权定，当场拒绝，免得调用方以为自己收紧了、实际没有。
-// - 更新（updates、update）：授权另附了 friends/rpc-grant-update 的才能调，没有的当场以 update_not_granted 拒绝，不发请求、也不改用 exec。
+// - 更新（updates、update）：授权附带的 friends/rpc-grant-update 说包含的才能调。说不包含的以 update_not_granted 拒绝；没有这一条的，
+//   是对方的网关太旧，以 holder_outdated 拒绝。都是当场拒绝，不发请求、也不改用 exec。
 //   只收本机空间里远程执行插件的调用：它的「更新机器」流程由本人在卡上确认之后才走到这里，会话直接调的拒绝。
 // - 本机作者变了：旧作者下的代理记录停用，正在等的请求不再处理，要等重新授予。
 // - 签名只经网关的内部入口（signRpc、retractRpc）。
@@ -107,10 +108,10 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       const checked = verifyGrant(record, { self: me.author, peer: record.author });
       if (checked.ok) found.set(proxyKey(record.author, checked.body.grant), { friend, body: checked.body });
     }
-    // 哪些授权包含更新：同一把机器钥匙签的、与授权同号的附带记录。
-    const updatable = new Set();
+    // 各条授权包不包含更新：同一把机器钥匙签的、与授权同号的附带记录；没有的（undefined）是对方网关太旧。
+    const updatable = new Map();
     for (const record of found.size ? (await pages({ kind: KIND_GRANT_UPDATE, includeAudience: true }, Infinity)).records : []) {
-      if (record?.local !== true && verifyGrantUpdate(record, { self: me.author, peer: record?.author }).ok) updatable.add(proxyKey(record.author, record.body.grant));
+      if (record?.local !== true && verifyGrantUpdate(record, { self: me.author, peer: record?.author }).ok) updatable.set(proxyKey(record.author, record.body.grant), record.body.update);
     }
     // 本机已有的代理记录（含重启前登记的）都要跟上。
     const mine = new Map((await coda.list(PROTOCOL, { scope: 'local' })).filter(entry => entry.plugin === coda.plugin.id && entry.key).map(entry => [entry.key, entry]));
@@ -121,7 +122,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       known.set(key, { holder, grant, grantee: null, spec: entry.spec, stem: entry.spec.name.slice(0, entry.spec.name.lastIndexOf('#')), tail, offered: false, present: false, scopeSynced: false });
     }
     for (const [key, { friend, body }] of found) {
-      known.set(key, { holder: body.holder, grant: body.grant, grantee: body.grantee, spec: body.spec, restrict: body.restrict, update: updatable.has(key) && body.restrict === undefined, ...stemOf(body.spec.name, friend), offered: body.available, present: true });
+      known.set(key, { holder: body.holder, grant: body.grant, grantee: body.grantee, spec: body.spec, restrict: body.restrict, update: updatable.get(key), ...stemOf(body.spec.name, friend), offered: body.available, present: true });
     }
     const contests = new Map();
     for (const [key, grant] of known) {
@@ -194,7 +195,8 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
     const me = await identity(), grant = known.get(ctx.record?.key), problem = problemOf(grant, me);
     if (problem) throw fail(...PROBLEMS[problem]);
     if (input?.restrict !== undefined) throw fail('invalid_input', 'restrict 不能由调用方给：好友的授权已定了范围（整台机器，或授权里列的目录），要收得更紧就在命令里自己做');
-    if (op !== 'exec' && !grant.update) throw fail('update_not_granted', '好友的这条授权没有包含更新，或对方的插件版本太旧');
+    if (op !== 'exec' && grant.update === undefined) throw fail('holder_outdated', '对方的好友插件版本太旧，还不支持更新');
+    if (op !== 'exec' && !grant.update) throw fail('update_not_granted', '好友的这条授权没有包含更新');
     const rebuilt = rebuildInput(op, input);
     if (!rebuilt.ok) throw fail('invalid_input', rebuilt.message);
     const request = requestId(ctx.id), createdAt = now();

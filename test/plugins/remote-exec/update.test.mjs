@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { update, updates } from '../../../plugins/remote-exec/lib/update.mjs';
-import { findMachine, planOf, settled, shownVersion } from '../../../plugins/remote-exec/scripts/update-machine.mjs';
+import { cardFields, explained, findMachine, planOf, settled, shownVersion } from '../../../plugins/remote-exec/scripts/update-machine.mjs';
 import { failureOf } from '../../../plugins/remote-exec/scripts/step.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { setup } from './support.mjs';
@@ -62,15 +62,36 @@ test('卡片写出从哪个版本到哪个版本，确认的就是查到的那�
   const backend = { state: 'available', channel: 'stable', from: '20261228010203-aaaaaaaaaaaa-1', to: '20261229063012-f9ae4e3f4e22-2' };
   const one = planOf('backend', { backend });
   assert.deepEqual(one.input, { to: backend.to });
-  assert.match(one.text, /2026-12-28 01:02（aaaaaaa） → 2026-12-29 06:30（f9ae4e3）/);
+  assert.match(one.pages[0], /2026-12-28 01:02（aaaaaaa） → 2026-12-29 06:30（f9ae4e3）/);
   assert.equal(planOf('backend', { backend: { state: 'current', from: 'x' } }).nothing, true);
   assert.equal(planOf('backend', { backend: { state: 'unavailable', message: '不能' } }).nothing, false);
   const plugins = [{ id: 'a', outcome: 'available', from: '1', to: '2', target: 'k' }, { id: 'b', outcome: 'up_to_date', from: '1' }, { id: 'c', outcome: 'blocked', from: '1', message: '要先升级' }];
   const many = planOf('plugins', { plugins });
   assert.deepEqual(many.input, { plugins: [{ id: 'a', target: 'k' }] });
-  assert.equal(many.text, 'a  1 → 2\n\n不会更新：\nc：要先升级');
+  assert.deepEqual([many.pages, many.left], [['a  1 → 2'], 'c：要先升级']);
   assert.equal(planOf('plugins', { plugins: [plugins[1]] }).nothing, true);
   assert.equal(shownVersion('0.1'), '0.1');
+});
+
+test('要更新的每一个都完整写在卡片上：一页写不下就分页，写不进卡片的这次不更新并说明', () => {
+  const many = (count, size = 23) => Array.from({ length: count }, (_, i) => ({ id: `plugin-${String(i).padStart(4, '0')}`.padEnd(39, 'x'), outcome: 'available', from: '1'.repeat(size), to: '2'.repeat(size), target: `k${i}` }));
+  const shownIn = fields => fields.filter(one => one.id.startsWith('changes')).flatMap(one => one.text.split('\n'));
+  for (const [plugins, all] of [[many(200), true], [many(260), false], [many(200, 400), false], [[...many(1, 9000), ...many(3)], false]]) {
+    const plan = planOf('plugins', { plugins }), fields = cardFields(plan), rows = shownIn(fields);
+    assert.deepEqual(plan.input.plugins.map(({ id }) => { const one = plugins.find(each => each.id === id && rows.includes(`${id}  ${each.from} → ${each.to}`)); return one?.id; }), plan.input.plugins.map(({ id }) => id), '请求里的每一个，卡片上都有完整的一行');
+    assert.equal(rows.length, plan.input.plugins.length, '卡片上的也都在请求里');
+    assert.equal(plan.input.plugins.length === plugins.length, all);
+    if (!all) assert.match(fields.find(one => one.id === 'left').text, new RegExp(`另有 ${plugins.length - rows.length} 个.*再发起一次`));
+    assert.ok(plan.input.plugins.length <= 200 && fields.length <= 12 && new Set(fields.map(one => one.id)).size === fields.length && fields.every(one => (one.text ?? '').length <= 16384));
+  }
+});
+
+test('更新不了时分清是哪一样：目标机太旧、对方的好友网关太旧、授权没有包含更新', () => {
+  const said = code => explained({ code, reason: '原因' }, { name: 'mac@xt', friend: true });
+  assert.match(said('not_found'), /远程执行插件太旧/);
+  assert.match(said('holder_outdated'), /对方的好友插件版本太旧/);
+  assert.match(said('update_not_granted'), /授权没有包含更新/);
+  assert.doesNotMatch(said('update_not_granted'), /太旧/);
 });
 
 test('等结局：连不上时接着等，说没有这次更新要连着几次才算，等不到就是未知', async () => {

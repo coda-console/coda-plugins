@@ -25,19 +25,44 @@ export const shownVersion = version => {
   return y ? `${y}-${mo}-${d} ${h}:${mi}（${commit}）` : version || '（未知版本）';
 };
 
-// 这次会改什么：`{ input, text }`，没有可更新的给 `{ reason }`。
+// 卡片一个字段写得下的字数（上限 16384）、版本变化最多分几页，与一次更新最多几个插件（操作 update 的上限）。
+const FIELD = 16_000, PAGES = 4, AT_ONCE = 200;
+// 一段说明写进一个字段：写不下的整行略去，注明还有几行。
+function within(lines) {
+  let size = 0, count = 0;
+  while (count < lines.length && (size += lines[count].length + 1) <= FIELD - 40) count++;
+  return [...lines.slice(0, count), ...(count < lines.length ? [`……另有 ${lines.length - count} 条没有列出`] : [])].join('\n');
+}
+
+// 这次会改什么：`{ input, pages, left }`，没有可更新的给 `{ reason }`。`input` 里的每一个都在 `pages` 上有完整的一行：
+// 写不进卡片的不放进这次更新，和更新不了的一起写在 `left` 里。
 export function planOf(what, found) {
   if (what === 'backend') {
     const { state, from, to, message, channel } = found.backend;
     if (state !== 'available') return { nothing: state === 'current', reason: state === 'current' ? `后端已是最新：${shownVersion(from)}` : `后端更新不了：${message}` };
-    return { input: { to }, text: `Coda 后端（${channel === 'preview' ? '预览版' : '正式版'}）\n${shownVersion(from)} → ${shownVersion(to)}` };
+    return { input: { to }, pages: [`Coda 后端（${channel === 'preview' ? '预览版' : '正式版'}）\n${shownVersion(from)} → ${shownVersion(to)}`], left: '' };
   }
   const ready = found.plugins.filter(one => one.outcome === 'available'), other = found.plugins.filter(one => ['blocked', 'failed'].includes(one.outcome));
-  const left = other.map(one => `${one.id}：${one.message ?? one.outcome}`);
-  if (!ready.length) return { nothing: !other.length, reason: ['没有可更新的插件', ...left].join('\n') };
-  return { input: { plugins: ready.map(({ id, target }) => ({ id, target })) },
-    text: [...ready.map(one => `${one.id}  ${one.from} → ${one.to}`), ...(left.length ? ['', '不会更新：', ...left] : [])].join('\n') };
+  const pages = [], chosen = [];
+  for (const one of ready) {
+    const line = `${one.id}  ${one.from} → ${one.to}`, page = pages.at(-1);
+    if (chosen.length === AT_ONCE || line.length > FIELD) continue;
+    if (page !== undefined && page.length + 1 + line.length <= FIELD) pages[pages.length - 1] = `${page}\n${line}`;
+    else if (pages.length < PAGES) pages.push(line);
+    else continue;
+    chosen.push({ id: one.id, target: one.target });
+  }
+  const later = ready.length - chosen.length;
+  const left = within([...(later ? [`另有 ${later} 个可更新的插件在这张卡片上写不下，这次不更新：更新完再发起一次`] : []), ...other.map(one => `${one.id}：${one.message ?? one.outcome}`)]);
+  if (!chosen.length) return { nothing: !left, reason: ['没有可更新的插件', left].filter(Boolean).join('\n') };
+  return { input: { plugins: chosen }, pages, left };
 }
+
+// 确认卡的字段。
+export const cardFields = ({ pages, left }) => [
+  ...pages.map((text, i) => ({ id: `changes-${i + 1}`, type: 'code', label: pages.length > 1 ? `版本变化（${i + 1}/${pages.length}）` : '版本变化', text })),
+  ...(left ? [{ id: 'left', type: 'code', label: '这次不更新', text: left }] : []),
+  { id: 'note', type: 'text', label: '不更新的理由', required: false, maxLength: 2000 }];
 
 async function check() {
   const { WHAT: what, TARGET: target = '' } = process.env;
@@ -52,13 +77,14 @@ async function check() {
   const plan = planOf(what, read.value);
   if (!plan.input) return stop(plan.nothing ? 'nothing' : 'failed', `${machine.name}：${plan.reason}`);
   writeOutputs({ result: 'ask', reason: '', id: machine.id, name: machine.name, input: JSON.stringify({ what, updateId: randomUUID(), ...plan.input }),
-    fields: JSON.stringify([{ id: 'changes', type: 'code', label: '版本变化', text: plan.text.slice(0, 16_000) }, { id: 'note', type: 'text', label: '不更新的理由', required: false, maxLength: 2000 }]) });
+    fields: JSON.stringify(cardFields(plan)) });
 }
 
 // 对方版本太旧时说清楚，不退回用执行命令去更新。
-function explained({ code, reason }, { name, friend }) {
+export function explained({ code, reason }, { name, friend }) {
   if (['not_found', 'unsupported', 'invalid_input'].includes(code)) return `${name} 上的远程执行插件太旧，还不支持更新：请先在那台机器上更新 Coda 后端与远程执行插件（${reason}）`;
-  if (code === 'update_not_granted') return `${name} 是好友授来的，授权里没有包含更新，或对方的插件版本太旧：请对方更新好友插件，再在「修改范围」里打开「包含更新」`;
+  if (code === 'holder_outdated') return `${name} 是好友授来的，对方的好友插件版本太旧，还不支持更新：请对方把好友插件更新到 0.48.0 及以上，再在「修改范围」里打开「包含更新」`;
+  if (code === 'update_not_granted') return `${name} 是好友授来的，授权没有包含更新：请对方在「修改范围」里打开「包含更新」（仅限目录的授权不能包含）`;
   return friend || !reason.includes(name) ? `${name}：${reason}` : reason;
 }
 
