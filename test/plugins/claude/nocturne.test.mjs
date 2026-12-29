@@ -322,7 +322,7 @@ test('a fallback file commit updates only the original file and refuses deletion
   assert.equal(await readFile(file, 'utf8'), '{"login":2}');
 });
 
-test('lendProcess reports login marks matching currentLogin on read and committed writeback only', { timeout: 30_000 }, async t => {
+test('lendProcess reports login marks matching currentLogin only on committed writeback, not on read, conflict, or rejection', { timeout: 30_000 }, async t => {
   onMac(t);
   const dir = await scratch(), home = join(dir, 'home'), storage = join(dir, 'storage');
   await mkdir(home);
@@ -354,7 +354,9 @@ createInterface({ input: channel }).on('line', line => {
     send({ id: 4, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: rev2, data: null } });
   } else if (id === 4) {
     outcomes.push(result.result);
-    console.log(JSON.stringify({ outcomes }));
+    send({ id: 5, method: 'credential.read', params: { id: 'login', version: 'v1' } });
+  } else if (id === 5) {
+    console.log(JSON.stringify({ outcomes, readAfterCommit: Boolean(result.data) }));
     process.exit(0);
   }
 });
@@ -395,14 +397,135 @@ send({ id: 1, method: 'credential.read', params: { id: 'login', version: 'v1' } 
   const expectedFirst = await currentLogin(env, undefined, security);
   const firstRun = await runOnce();
   const expectedSecond = await currentLogin(env, undefined, security);
-  assert.deepEqual(firstRun.payload.outcomes, ['committed', 'conflict', 'rejected']);
+  assert.deepEqual(firstRun.payload, { outcomes: ['committed', 'conflict', 'rejected'], readAfterCommit: true });
   assert.notEqual(expectedSecond, expectedFirst);
-  assert.deepEqual(firstRun.reported, [expectedFirst, expectedSecond]);
+  assert.deepEqual(firstRun.reported, [expectedSecond]);
 
   item = null;
   const loggedOutRun = await runOnce();
   assert.deepEqual(loggedOutRun.payload.read, { data: null });
-  assert.deepEqual(loggedOutRun.reported, [undefined]);
+  assert.deepEqual(loggedOutRun.reported, []);
+});
+
+test('a credential.read after an external login change or logout does not mask restarting the CLI on the next prompt', { timeout: 30_000 }, async t => {
+  onMac(t);
+  const dir = await scratch(), sessionDir = join(dir, 'session'), storage = join(dir, 'storage');
+  await mkdir(sessionDir);
+  await mkdir(storage);
+  const runnerScript = `#!${process.execPath}
+import { Socket } from 'node:net';
+import { createInterface } from 'node:readline';
+if (process.argv[2] === 'version') {
+  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(FEATURES)} }));
+  process.exit(0);
+}
+const channel = new Socket({ fd: 4 }), send = message => channel.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+let nextId = 1, revision;
+const pending = new Map();
+createInterface({ input: channel }).on('line', line => {
+  const { id, method, result } = JSON.parse(line);
+  if (method === 'stop') process.exit(0);
+  const kind = pending.get(id);
+  if (!kind) return;
+  pending.delete(id);
+  if (kind === 'read') {
+    revision = result.revision;
+    console.log('read:' + Boolean(result.data));
+  } else if (kind === 'commit') {
+    if (result.revision) revision = result.revision;
+    console.log('commit:' + result.result);
+  }
+});
+createInterface({ input: process.stdin }).on('line', line => {
+  const id = nextId++;
+  if (line === 'read') {
+    pending.set(id, 'read');
+    send({ id, method: 'credential.read', params: { id: 'login', version: 'v1' } });
+  } else if (line.startsWith('commit:')) {
+    const token = line.slice('commit:'.length);
+    pending.set(id, 'commit');
+    send({ id, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: revision,
+      data: Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: token }, mcpOAuth: { a: 1 } })).toString('base64') } });
+  }
+});
+send({ method: 'readiness', params: { installed: true } });
+send({ method: 'state', params: { phase: 'running', projectEnvironment: { aligned: true, root: ${JSON.stringify(sessionDir)} } } });
+`;
+  await writeFile(join(dir, 'nocturne-lend'), runnerScript, { mode: 0o755 });
+  await writeFile(join(dir, 'nocturne'), 'nocturne', { mode: 0o755 });
+  const artifact = async name => {
+    const bytes = await readFile(join(dir, name));
+    return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  };
+  const manifestText = JSON.stringify({ schema: 'nocturne-release@1', artifacts: [await artifact('nocturne-lend'), await artifact('nocturne')] });
+  await writeFile(join(dir, 'manifest.json'), manifestText);
+  const manifest = { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifestText) };
+
+  let item = JSON.stringify({ claudeAiOauth: { accessToken: 'account-a' } });
+  const security = async (_args, _signal, input) => {
+    if (!input) {
+      if (item !== null) return item;
+      throw Object.assign(new Error('not found'), { code: 44 });
+    }
+    const hex = input.match(/-X "([0-9a-f]+)"/i)?.[1];
+    item = Buffer.from(hex, 'hex').toString('utf8');
+  };
+
+  const { fixtureSdk: makeFixtureSdk } = await import('./fixture-sdk.mjs');
+  const fixture = makeFixtureSdk(), launches = [];
+  const env = { HOME: sessionDir, USER: 'lender', CLAUDE_SECURESTORAGE_CONFIG_DIR: storage };
+  const layout = await privateLayout(env, sessionDir);
+  const askRunner = (child, command) => new Promise(resolve => {
+    let buffer = '';
+    const onData = chunk => {
+      buffer += chunk;
+      const nl = buffer.indexOf('\n');
+      if (nl !== -1) { child.stdout.off('data', onData); resolve(buffer.slice(0, nl)); }
+    };
+    child.stdout.on('data', onData);
+    child.stdin.write(command + '\n');
+  });
+  const sdk = { ...fixture, query(input) {
+    const query = fixture.query(input);
+    const child = input.options.spawnClaudeCodeProcess({ command: '/sdk/claude', args: [], cwd: sessionDir, env: input.options.env });
+    const close = query.close.bind(query);
+    query.close = () => { close(); child.kill(); };
+    launches.push({ query, child });
+    return query;
+  } };
+  const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne', borrowed: {
+    directory: sessionDir, login: (given, signal) => currentLogin(given, signal, security),
+    server: { type: 'http', url: 'http://127.0.0.1:9/token' }, isolated: { signal: new AbortController().signal },
+    initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: sessionDir } } } }),
+    layer: {
+      linux: false,
+      unready: async () => ({ supported: true, identity: { provider: 'nocturne', implementation: 'nocturne' },
+        release: manifest, sha256: '1'.repeat(64), supportsExecRead: false, untimed: true, gitRead: false }),
+      spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...chosen, callback: 'http://127.0.0.1:9/callback',
+        home: layout.env.HOME, onRunning, security, stderr: quiet, ...mac }),
+    },
+  } });
+  t.after(() => session.close());
+  session.client = { notify: async () => {} };
+  const { sessionId } = await session.open({ cwd: sessionDir, ...opening });
+
+  // Sandbox #1 reads Account A and commits a self-refresh to A2: next prompt keeps the hot CLI.
+  assert.equal(await askRunner(launches[0].child, 'read'), 'read:true');
+  assert.equal(await askRunner(launches[0].child, 'commit:account-a-refreshed'), 'commit:committed');
+  assert.equal((await say(session, sessionId, 'first')).stopReason, 'end_turn');
+  assert.equal(launches.length, 1);
+
+  // Lender switches externally to Account B, and sandbox #1 triggers credential.read (e.g. Credential.Stat) before the next prompt.
+  item = JSON.stringify({ claudeAiOauth: { accessToken: 'account-b' } });
+  assert.equal(await askRunner(launches[0].child, 'read'), 'read:true');
+  assert.equal((await say(session, sessionId, 'second')).stopReason, 'end_turn');
+  assert.equal(launches.length, 2);
+
+  // Lender logs out externally, and sandbox #2 triggers credential.read before the next prompt.
+  item = null;
+  assert.equal(await askRunner(launches[1].child, 'read'), 'read:false');
+  assert.equal((await say(session, sessionId, 'third')).stopReason, 'end_turn');
+  assert.equal(launches.length, 3);
 });
 
 test('cloud credentials keep Claude out of Nocturne unless a setup token overrides them', async t => {

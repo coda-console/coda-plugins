@@ -307,11 +307,7 @@ export function lendProcess(launch, { manifest, callback, home, onRunning, onLog
   const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, untimed, gitRead, tmp });
   const auth = descriptor.credentials && lendAuth(launch.env, stderr, security);
   const adapter = { descriptor, ...auth && {
-    async readCredential(signal) {
-      const result = await auth.readCredential(signal);
-      onLogin?.(loginMark(result?.data));
-      return result;
-    },
+    ...auth,
     async commitCredential(params, signal) {
       const outcome = await auth.commitCredential(params, signal);
       const mark = outcome?.result === 'committed' && loginMark(params?.data);
