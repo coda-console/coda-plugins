@@ -186,14 +186,14 @@ test('轻点按目录状态分支：ready 在 Mac 开输入框、在 iPhone 直�
   assert.equal(tapped({ status: 'ready' }, { tucked: 'left', panel: 'menu' }), 'untuck', '半藏的先探出');
 });
 
-test('准备管家目录的结果：新排上去控制面，复用的去控制面并可强制重新发起；明确拒绝、没发起与结果不明分开，都不强制', () => {
+test('准备管家目录的结果：新排上的与复用的都在信箱里批，复用的可强制重新发起；明确拒绝、没发起与结果不明分开，都不强制', () => {
   assert.deepEqual(preparedOutcome({ ok: true, status: 'pending', actionId: 'a' }), { kind: 'open' });
   assert.deepEqual(preparedOutcome({ ok: true, status: 'reused', actionId: 'a', canForce: true }), { kind: 'reused', force: true });
   assert.deepEqual(preparedOutcome({ ok: true, status: 'exists' }), { kind: 'done' });
   assert.deepEqual(preparedOutcome({ ok: false, status: 'error', error: { message: '读不到控制面的待签' } }), { kind: 'error', text: '读不到控制面的待签', force: false },
     '查不到待签就不知道排没排着，重试不强制');
   assert.deepEqual(preparedOutcome({ ok: false, status: 'rejected', error: { message: '没有权限' } }), { kind: 'rejected', text: '没有权限', force: false });
-  assert.deepEqual(preparedOutcome({ ok: false, status: 'unknown', error: { message: '请到控制面页确认' } }), { kind: 'unknown', text: '请到控制面页确认', force: false },
+  assert.deepEqual(preparedOutcome({ ok: false, status: 'unknown', error: { message: '请看 Coda 的信箱确认' } }), { kind: 'unknown', text: '请看 Coda 的信箱确认', force: false },
     '不知道排没排上：再试只走不带 force 的安全重入');
   assert.equal(preparedOutcome({ ok: false, status: 'error' }).text, '准备没有成功，请重试');
 });
@@ -204,9 +204,9 @@ test('待签数：0 不显示，正数显示数字，未知是问号而不是 0'
   assert.equal(badgeOf(150).text, '99+');
   assert.deepEqual(badgeOf(null), { show: true, text: '?', unknown: true });
   assert.equal(badgeOf(undefined).text, '?');
-  assert.equal(menuModel({ pendingCount: 0 }).control, '');
-  assert.equal(menuModel({ pendingCount: 2 }).control, '2');
-  assert.equal(menuModel({ pendingCount: null }).control, '?');
+  assert.equal(menuModel({ pendingCount: 0 }).waiting, '');
+  assert.equal(menuModel({ pendingCount: 2 }).waiting, '2 项操作等你批准：在发起它的会话里，或在信箱里');
+  assert.equal(menuModel({ pendingCount: null }).waiting, '等你批准的操作数暂时读不到');
 });
 
 test('菜单：最近会话至多 5 条，设置项只是一行路径提示，目录问题收在提示行', () => {

@@ -409,10 +409,10 @@ export const canRestore = (text, last) => text.trim() === '' && Boolean(last);
 export const isRestore = (event, text, last) => event.key === 'ArrowUp' && !event.isComposing && event.keyCode !== 229 && canRestore(text, last);
 
 /**
- * 管家目录准备的结果。排进控制面只是提议，要本人签署才会创建目录，绝不当成已批准：
- * `open` 新排了一条待签、`reused` 查到匹配待签，都去控制面签；`unconfirmed` 只记得旧编号，先手动核对；
+ * 管家目录准备的结果。提交只是提议，要本人在信箱里批准才会创建目录，绝不当成已批准：
+ * `open` 新排了一条待签、`reused` 查到匹配待签，都在信箱里批；`unconfirmed` 只记得旧编号，先手动核对；
  * `done` 目录已就绪无事可做；`rejected` 控制面明确拒绝、`error` 没有发起（读不到目录或待签、没发出去等），都展示 `text` 并可重试（`force` 为重试时要带 force）；
- * `unknown` 不知道有没有排上，展示 `text`，先去控制面核对，再试只走不带 force 的安全重入（先查待签、复用已有的那条）。
+ * `unknown` 不知道有没有排上，展示 `text`，先看信箱，再试只走不带 force 的安全重入（先查待签、复用已有的那条）。
  */
 export function preparedOutcome(message) {
   if (message?.ok === true) {
@@ -462,14 +462,14 @@ export function badgeOf(count) {
   return count > 0 ? { show: true, text: count > 99 ? '99+' : String(count), unknown: false } : { show: false, text: '', unknown: false };
 }
 
-/** 菜单里要显示的：最近的管家会话（至多 5 条）、控制面（带待签数）、收起到边缘、设置，与目录的提示行。 */
+/** 菜单里要显示的：最近的管家会话（至多 5 条）、有几项操作等你批准、收起到边缘、设置，与目录的提示行。 */
 export function menuModel(state) {
   const badge = badgeOf(state?.pendingCount ?? null), project = state?.project;
   const hints = [];
   if (project?.status === 'ready' && project.missingControl) hints.push('这个目录没有开启「控制面」插件，去它的环境页打开');
   if (project?.status === 'unknown') hints.push(unreadNote(project));
   if (project?.staleProjectId) hints.push('设置里的管家目录已不存在');
-  return { threads: (state?.threads ?? []).slice(0, 5), control: badge.show ? badge.text : '', hints, settingsHint: SETTINGS_HINT };
+  return { threads: (state?.threads ?? []).slice(0, 5), waiting: !badge.show ? '' : badge.unknown ? '等你批准的操作数暂时读不到' : `${badge.text} 项操作等你批准：在发起它的会话里，或在信箱里`, hints, settingsHint: SETTINGS_HINT };
 }
 
 // MARK: 几何提交与页面摆位
