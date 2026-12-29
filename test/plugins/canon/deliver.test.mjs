@@ -224,10 +224,77 @@ test('下游还没登记：预计目录里有它就回登记；确实没有别�
 test('自动核验会等：运行没登记、还在跑、npm 还没更新都接着查，好了就过；带 scope 的包默认源查不到再查公网源', async t => {
   const f = setup(t, { policy: true }), busy = { databaseId: 99, ...flow({ status: 'in_progress', conclusion: '' }) }, done = { databaseId: 99, ...flow() };
   f.w.env.RELEASE_TIMEOUT_MS = '60000';
-  f.w.change(now => { now.lists = [null, [], [{ databaseId: 7, ...flow({ workflowName: 'CI', name: 'CI', conclusion: 'failure' }) }], [busy], [done]]; now.npm = { [`${VIEW} --registry=https://registry.npmjs.org --@acme:registry=https://registry.npmjs.org`]: onNpm() }; });
+  f.w.change(now => { now.actions = { 99: flow() }; now.lists = [null, [], [{ databaseId: 7, ...flow({ workflowName: 'CI', name: 'CI', conclusion: 'failure' }) }], [busy], [done]]; now.npm = { [`${VIEW} --registry=https://registry.npmjs.org --@acme:registry=https://registry.npmjs.org`]: onNpm() }; });
   const result = await f.go({ collect: [register(staged(undefined, 'run-app'), clear)] });
   assert.deepEqual([result.end, result.times('release'), f.w.calls().filter(call => call.args[0] === 'run' && call.args[1] === 'list').length], ['done', 0, 5]);
   assert.ok(f.w.calls().some(call => call.args[1] === 'list' && call.args.includes('--commit') && call.args.includes(OID) && call.args.includes('github.com/acme/api')));
+});
+
+// 本机 Coda 上的发布运行：publish-runs 列得到，回执核对时 run 也读得到。
+const coda = (id, state = 'succeeded', over = {}) => ({ id, project: 'p-api', commit: OID, workflow: 'publish', state, startedAt: START, finishedAt: state === 'running' ? null : END, ...over });
+const recordOf = run => ({ found: true, id: run.id, local: true, project: run.project, plugin: null, workflow: run.workflow, state: run.state, spec: { commit: run.commit }, status: { startedAt: run.startedAt, finishedAt: run.finishedAt } });
+const onCoda = (f, lists, npm = { [VIEW]: onNpm() }) => f.w.change(now => { now.local = lists; now.npm = npm; for (const run of lists.flat()) if (run) now.runs[run.id] = recordOf(run); });
+
+test('发布跑在本机 Coda 上也自动核验：没有 GitHub 发布运行、或它们全红时，等本机的跑完就过，不出卡', async t => {
+  const auto = [register(staged(undefined, 'run-app'), clear)], red = { 98: flow({ conclusion: 'failure' }) };
+  for (const [name, lists, actions, reads] of [
+    ['只有本机的，已成功', [coda('pub-1')], {}, 1],
+    ['GitHub 全红，本机还在跑，随后成功', [[coda('pub-1', 'running')], [coda('pub-1')]], red, 2],
+    ['GitHub 全红，本机已成功', [coda('pub-0', 'failed'), coda('pub-1')], red, 1],
+    ['GitHub 全红，本机先读不到', [null, [coda('pub-1')]], red, 2],
+    ['本机先失败、又起了一次', [[coda('pub-0', 'failed'), coda('pub-1', 'waiting')], [coda('pub-0', 'failed'), coda('pub-1')]], {}, 2],
+  ]) await t.test(name, async t => {
+    const f = setup(t, { policy: true });
+    f.w.env.RELEASE_TIMEOUT_MS = '60000';
+    onCoda(f, lists);
+    f.w.change(now => { now.actions = actions; now.runs['pub-1'] = recordOf(coda('pub-1')); });
+    const result = await f.go({ collect: auto });
+    assert.deepEqual([result.end, result.times('release'), f.w.artifact('deliver').stages[0].receipts[0].sourceRun], ['done', 0, 'pub-1']);
+    assert.equal(f.w.calls().filter(call => call.args[1] === 'publish-runs').length, reads);
+  });
+  // 等也没用的立刻停：两边都查得到，且都没有还在跑或成功的。别的流程、别的提交不算。
+  for (const [name, lists, actions, why] of [
+    ['只有本机的，全失败', [coda('pub-1', 'failed'), coda('pub-2', 'cancelled'), coda('ci', 'running', { workflow: 'ci' }), coda('old', 'running', { commit: sha('d') })], {}, /发布运行没有成功：publish（pub-1） failed、publish（pub-2） cancelled/],
+    ['两边全失败', [coda('pub-1', 'failed')], red, /没有成功：Publish（98） failure、publish（pub-1） failed/],
+    ['本机的时间对不上', [coda('pub-1', 'succeeded', { startedAt: '2026-04-01T00:00:00Z', finishedAt: '2026-04-01T00:05:00Z' })], {}, /不在这次运行的起止/],
+  ]) await t.test(name, async t => {
+    const f = setup(t, { policy: true });
+    f.w.env.RELEASE_TIMEOUT_MS = '600000';
+    onCoda(f, lists);
+    f.w.change(now => { now.actions = actions; });
+    const result = await f.go({ collect: auto, release: [card => { assert.match(card.text, why); publish(f); return { choice: 'published', note: JSON.stringify({ ...after(), integrity: 'sha512-ok', sourceRun: '99' }) }; }] });
+    assert.deepEqual([result.end, result.times('release')], ['done', 1]);
+  });
+});
+
+test('两个包先后核实：下游的门禁时间门槛按它点名的那几份回执里最晚的算，不看回执的排列', async t => {
+  const f = setup(t, { members: [ready('api'), ready('app'), ready('docs')] }), LIB = '@acme/lib@2.0.0';
+  Object.assign(f.w.env, { RELEASE_POLL_MS: '300', RELEASE_TIMEOUT_MS: '60000' });
+  // 第一轮 @acme/api 的发布还没登记、@acme/lib 已经好了；第二轮 @acme/api 才好。@acme/lib 排在后面，它的回执却更早。
+  const done = { databaseId: 99, ...flow() };
+  f.w.change(now => { now.actions = { 99: flow() }; now.lists = [[], [done], [done]]; now.npm = { [VIEW]: onNpm(), [`${LIB} time dist.integrity --json`]: JSON.stringify({ time: { '2.0.0': '2026-03-01T00:06:00Z' }, 'dist.integrity': 'sha512-lib' }) }; });
+  const note = JSON.stringify({ stages: [{ members: ['run-api'], after: [after(['run-app']), after(['run-docs'], { package: '@acme/lib', version: '2.0.0' })] }, { members: ['run-app', 'run-docs'] }] });
+  const at = name => Date.parse(f.w.artifact('deliver').stages[0].receipts.find(r => r.package === name).at), docs = () => { f.put(ready('docs', { runId: 'run-docs-2', head: sha('d') }), new Date(at('@acme/lib') + 1).toISOString()); f.board.value = snapshot(...f.board.value.members.slice(1).map(m => m.mount === 'docs' ? { ...m, head: sha('d') } : m)); };
+  const result = await f.go({ collect: [register(note),
+    () => { assert.ok(at('@acme/lib') < at('@acme/api')); docs(); renew(f, 'run-app-2', sha('c'), new Date(at('@acme/api') - 1).toISOString()); return register('run-app-2\nrun-docs-2'); },
+    () => { renew(f, 'run-app-3', sha('c'), new Date(at('@acme/api') + 1).toISOString()); return register('run-app-3\nrun-docs-2'); }], approve: [{ choice: 'approve' }, { choice: 'approve' }] }, { ...wide, limit: 800 });
+  assert.match(result.cards('collect')[2].text, /run-app-2 的门禁在依赖发布回执（.*）之前就完成了/);
+  assert.deepEqual([result.end, result.times('collect'), f.merges()], ['done', 3, ['api', 'app', 'docs']], '只点名先核实那个包的，不受后一份拖累');
+});
+
+test('自动核验写不出结果：没落盘就照常请人交回执；已经落盘的不再要回执，自己回到正确的出口', async t => {
+  const answer = { choice: 'published', note: JSON.stringify({ ...after(), integrity: 'sha512-ok', sourceRun: '99' }) };
+  const first = setup(t, { policy: true });
+  publish(first);
+  const asked = await first.go({ collect: [register(staged(undefined, 'run-app'), clear)], release: [() => { assert.deepEqual(first.w.artifact('deliver').stages[0].receipts, [], '结果没写出去就不落盘'); return answer; }] }, { unwritable: ['release-auto'] });
+  assert.deepEqual([asked.end, asked.times('release')], ['done', 1]);
+  // 上一次已落盘，重跑又写不出结果：走到「整理依赖发布」时已经不欠了。
+  for (const [dependents, collects] of [[undefined, 1], [['run-app'], 2]]) {
+    const f = setup(t, { policy: true });
+    publish(f);
+    const result = await f.go({ collect: [register(staged(dependents, 'run-app'), clear), () => { renew(f, 'run-app-2', sha('c')); return register('run-app-2', clear); }] }, { replay: ['release-auto'], unwritable: ['release-auto'] });
+    assert.deepEqual([result.end, result.times('release-ask'), result.times('release'), result.times('collect'), f.merges()], ['done', 1, 0, collects, ['api', 'app']]);
+  }
 });
 
 test('自动核验没过才出「等依赖发布」卡并写明原因：发布运行都失败、时间对不上立刻停，超时才停的写明在等什么', async t => {
@@ -284,7 +351,7 @@ test('合并冲突只作废这个成员：先合的保留，它由新运行换�
     }, { choice: 'approve' }] }, { ...wide, limit: 800 });
   assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app', 'docs']]);
   const texts = result.cards('collect').map(card => card.text);
-  assert.match(texts[1], /与签署的不符：与 main 有冲突[\s\S]*重新发起 develop（inputs 带 report，沿用原来的分支与 PR）/);
+  assert.match(texts[1], /与签署的不符：与 main 有冲突[\s\S]*重新发起 develop（inputs 带 report，沿用原来的 PR）/);
   assert.match(texts[2], /须重新登记剩余的成员，缺 app 的新运行（原来是 run-app）/);
   assert.match(texts[3], /run-app 是作废的旧运行/);
   assert.match(texts[4], /docs 要更新依赖版本/);

@@ -99,13 +99,20 @@ export const sameReceipt = (a, b) => a.member === b?.member && a.package === b.p
 export const receiptsDone = stage => stage.after.every(a => stage.receipts.some(r => sameReceipt(a, r)));
 // 发布流程：点了名（after.workflow）就只认它，否则名字里有 publish 或 release。
 export const isPublish = (after, ...flows) => flows.some(name => after.workflow ? name === after.workflow : /publish|release/i.test(name ?? ''));
-// 合并提交上的 GitHub Actions 运行里挑发布运行：{ done } 是成功的，新的在前；{ failed } 是都跑完了却没有一个成功；都没有就还要等，why 说明在等什么。
-export function publishRuns(after, oid, runs) {
-  const found = runs.filter(run => run.headSha === oid && isPublish(after, run.workflowName, run.name)), named = run => `${run.workflowName || run.name}（${run.databaseId}）`;
-  const done = found.filter(run => run.status === 'completed' && run.conclusion === 'success').sort((a, b) => b.databaseId - a.databaseId), busy = found.filter(run => run.status !== 'completed');
-  if (done.length) return { done, busy: busy.length > 0 };
-  if (found.length && !busy.length) return { failed: `合并提交 ${oid} 上的发布运行没有成功：${found.map(run => `${named(run)} ${run.conclusion}`).join('、')}` };
-  return { why: busy.length ? `发布运行还没跑完：${busy.map(named).join('、')}` : `合并提交 ${oid} 上还没有发布运行` };
+// 合并提交上的发布运行：GitHub Actions 的（github）与本机 Coda 的（local）合在一起看，null 是那一边读不到。
+// done 是成功的，新的在前；final 是再等也不会有别的结果：两边都读到了，也没有还在跑的。failed 是 final 且没有一个成功；其余没有成功的还要等，why 说明在等什么。
+export function publishRuns(after, oid, github, local) {
+  const all = [
+    ...(github ?? []).filter(run => run.headSha === oid && isPublish(after, run.workflowName, run.name)).map(run => ({ id: String(run.databaseId), name: run.workflowName || run.name,
+      state: run.status !== 'completed' ? 'busy' : run.conclusion === 'success' ? 'done' : run.conclusion, start: run.startedAt || run.createdAt, end: run.updatedAt })),
+    ...(local ?? []).filter(run => isPublish(after, run.workflow)).map(run => ({ id: run.id, name: run.workflow,
+      state: run.state === 'succeeded' ? 'done' : ['failed', 'cancelled'].includes(run.state) ? run.state : 'busy', start: run.startedAt, end: run.finishedAt })),
+  ];
+  const named = run => `${run.name}（${run.id}）`, busy = all.filter(run => run.state === 'busy'), done = all.filter(run => run.state === 'done').sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+  const unread = [!github && 'GitHub Actions', !local && '本机 Coda'].filter(Boolean), final = !busy.length && !unread.length;
+  if (done.length) return { done, final };
+  if (final && all.length) return { done, failed: `合并提交 ${oid} 上的发布运行没有成功：${all.map(run => `${named(run)} ${run.state}`).join('、')}` };
+  return { done, why: [busy.length ? `发布运行还没跑完：${busy.map(named).join('、')}` : `合并提交 ${oid} 上还没有${all.length ? '成功的' : ''}发布运行`, unread.length && `读不到 ${unread.join('、')} 的运行`].filter(Boolean).join('，') };
 }
 // npm 上的发布时刻须在发布运行的起止之间：早了是拿旧版本冒充。npm 异步处理，允许晚于运行结束 15 分钟。没问题是空串。
 export function timeProblem(published, start, end) {

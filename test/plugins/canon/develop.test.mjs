@@ -1,7 +1,8 @@
 // 单仓开发（develop.bpmn）：照流程定义真跑脚本，核验、返工上限、签署、合并与交付成员。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/canon/main.mjs';
 import { agent, DELIVERY, later, PLUGIN, repository, RUN, walk, world } from './engine.mjs';
@@ -229,11 +230,11 @@ function handoff(f, text) {
   return { head, inputs: { title: '环境需求', delivery: DELIVERY, handoffRef: ref, handoffHead: head, base: 'main' } };
 }
 
-test('交付成员：从交接提交开 canon/<交付>，过了门禁交出 memberReady 就成功结束，不出批准卡也不等合并', async t => {
+test('交付成员：从交接提交开自己的本地分支、推到远端 canon/<交付>，过了门禁交出 memberReady 就成功结束，不出批准卡也不等合并', async t => {
   const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })], runs: { [DELIVERY]: delivering },
     context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '只做 app 里的五种型号', deliveryRequirement: 'api 加字段，app 支持五种型号' } });
   const { head, inputs } = handoff(f, '冻结工作树里的改动');
-  const fixed = () => { f.repo.commit('修好反例', MEMBER); return { choice: 'fixed', note: '修好了' }; };
+  const fixed = () => { f.repo.commit('修好反例', f.branch); return { choice: 'fixed', note: '修好了' }; };
   const result = await f.go({ report: [{ choice: 'done', note: REPORT }], triage: [fixed] }, { inputs: { ...inputs, devices: true } });
   assert.deepEqual([result.end, result.path.at(-1), result.times('preview'), result.times('approve'), result.times('merge')], ['delivered', 'delivered', 0, 0, 0]);
   assert.deepEqual(result.asked.map(card => card.id), ['report', 'triage']);
@@ -264,25 +265,63 @@ test('发起时直接带汇报：合规又有新提交就不出「交上改动�
   const one = await f.go({ report: [], triage: [{ choice: 'declined', note: '到不了' }] }, { inputs: { ...first.inputs, report: `\n${REPORT}\n`, noProtectedChanges: true }, replay: ['lane', 'push'] });
   assert.deepEqual([one.end, one.times('report'), one.context.lane.route, one.context.push.route], ['delivered', 0, 'push', 'checks']);
   const state = f.w.artifact('develop'), old = f.ready();
-  assert.deepEqual([state.report, state.awaits, state.noProtectedChanges, state.branch, old.head, old.declinedReason], [REPORT, '', false, MEMBER, first.head, '到不了']);
+  assert.deepEqual([state.report, state.awaits, state.noProtectedChanges, state.branch, old.head, old.declinedReason], [REPORT, '', false, f.branch, first.head, '到不了']);
   assert.match(f.pr().body, /型号 E 没有实机验过/);
   assert.match(f.w.read().prompts[0].prompt, /型号 E 没有实机验过/);
 
-  // 新的一条运行：自己的产物目录，同一个仓库。
-  const again = name => { mkdirSync(f.w.at(name)); f.w.env.CODA_ARTIFACTS = f.w.at(name); f.w.env.GITHUB_RUN_ID = RUN; };
-  const second = handoff(f, '第二版');
-  again('artifacts-2');
+  // 新的一条运行：自己的运行 ID、产物目录与本地分支，同一个仓库；上一条的本地分支正被工作树检出也不碍事。
+  f.repo.git('worktree', 'add', '--quiet', f.w.at('wt'), f.branch);
+  const second = handoff(f, '第二版'), id = another(f, 'second');
   const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } });
   const ready = JSON.parse(two.memberReady);
-  assert.deepEqual([two.end, two.times('report'), ready.head, ready.pr.url, Object.keys(f.w.read().prs).length], ['delivered', 0, second.head, old.pr.url, 1]);
-  assert.equal(f.repo.git('rev-parse', MEMBER), second.head);
+  assert.deepEqual([two.end, two.times('report'), two.context.lane.branch, ready.head, ready.pr.url, Object.keys(f.w.read().prs).length], ['delivered', 0, `canon/${id}`, second.head, old.pr.url, 1]);
+  assert.deepEqual([f.repo.git('rev-parse', f.branch), f.repo.git('ls-remote', 'origin', `refs/heads/${MEMBER}`).split('\t')[0]], [first.head, second.head]);
+  assert.equal(f.repo.git('branch', '--list', MEMBER), '', '本地没有按交付共用的分支');
+});
 
-  // 分支正被工作树检出：停在指着的提交上没有关系，要改指时说清怎么办，不动那个工作树。
-  f.repo.git('worktree', 'add', '--quiet', f.w.at('wt'), MEMBER);
-  const third = handoff(f, '第三版');
-  again('artifacts-3');
-  await assert.rejects(f.go({ report: [] }, { inputs: { ...third.inputs, report: REPORT } }), /git switch --detach/);
-  assert.equal(f.repo.git('rev-parse', MEMBER), second.head);
+// 换成另一条运行：自己的运行 ID 与产物目录，返回运行 ID。
+function another(f, name) {
+  const id = `run-${name}`;
+  mkdirSync(f.w.at(id));
+  Object.assign(f.w.env, { GITHUB_RUN_ID: id, CODA_ARTIFACTS: f.w.at(id) });
+  f.w.change(now => { now.runs[id] = { ...now.runs[RUN], id }; });
+  return id;
+}
+
+test('同一交付并发发起两条：各在自己的本地分支上，先准备的推的仍是自己的提交与汇报；远端被另一条推过就停下，不混用', async t => {
+  const f = setup(t, { runs: { [DELIVERY]: delivering } }), mine = REPORT, theirs = REPORT.replace('五种', '六种');
+  const step = (action, env = {}) => spawnSync('bash', ['-c', `node "${PLUGIN}/scripts/develop.mjs" ${action}`], { cwd: f.w.at('repo'), env: { ...f.w.env, ...env }, encoding: 'utf8' });
+  const lane = ({ inputs }, report) => step('lane', { DELIVERY, HANDOFF_REF: inputs.handoffRef, HANDOFF_HEAD: inputs.handoffHead, BASE: 'main', TITLE: 'x', REPORT: report }), ok = done => assert.equal(done.status, 0, done.stderr);
+  const remote = () => f.repo.git('ls-remote', 'origin', `refs/heads/${MEMBER}`).split('\t')[0], [a, b] = [handoff(f, '甲'), handoff(f, '乙')];
+  const of = env => { const state = JSON.parse(readFileSync(join(env.CODA_ARTIFACTS, 'develop.json'), 'utf8')); return [state.head, state.report]; };
+  const first = { ...f.w.env };
+  ok(lane(a, mine));
+  another(f, 'b');
+  ok(lane(b, theirs));
+  // 甲：乙已经准备好了，推上去的仍是甲的提交配甲的汇报。
+  ok(step('push', first));
+  assert.deepEqual([remote(), ...of(first)], [a.head, a.head, mine]);
+  ok(step('push'));
+  assert.deepEqual([remote(), ...of(f.w.env)], [b.head, b.head, theirs]);
+  ok(step('pr'));
+  // 甲再去开 PR：远端已经是乙的提交，不能把甲的汇报写到乙的 PR 上。
+  const { body } = f.pr();
+  assert.match(body, /六种/);
+  writeFileSync(f.w.env.GITHUB_OUTPUT, '');
+  ok(step('pr', first));
+  assert.equal(f.pr().body, body);
+  assert.match(readFileSync(f.w.env.GITHUB_OUTPUT, 'utf8'), /fix/);
+  assert.match(JSON.parse(readFileSync(join(first.CODA_ARTIFACTS, 'develop.json'), 'utf8')).feedback, /另一条运行/);
+});
+
+test('发起时的汇报只配它说的那个提交：推送前分支变了就退到「修改后答复」，不拿旧汇报推新提交', async t => {
+  const f = setup(t, { answers: [block()], runs: { [DELIVERY]: delivering } }), { head, inputs } = handoff(f, '第一版');
+  const { status } = spawnSync('bash', ['-c', `node "${PLUGIN}/scripts/develop.mjs" lane`], { cwd: f.w.at('repo'), env: { ...f.w.env, DELIVERY, HANDOFF_REF: inputs.handoffRef, HANDOFF_HEAD: head, BASE: 'main', TITLE: 'x', REPORT } });
+  assert.equal(status, 0);
+  const moved = f.repo.commit('后来又提交的', f.branch);
+  const result = await f.go({ report: [], fix: [{ choice: 'done', note: '又补了一处' }] }, { inputs: { ...inputs, report: REPORT } });
+  assert.match(result.cards('fix')[0].text, new RegExp(`汇报说的是 ${head}[\\s\\S]*${moved}`));
+  assert.deepEqual([result.end, JSON.parse(result.memberReady).head, f.w.artifact('develop').notes], ['delivered', moved, ['又补了一处']]);
 });
 
 test('带来的汇报缺自报一节，或分支上还没有新提交：照旧出「交上改动」，卡上写明原因', async t => {
@@ -377,7 +416,7 @@ test('交付开工时没写需求、在「写需求」卡补的整单目标也�
   const promptOf = async () => {
     const context = await handlers.get('owner-context')({ thread: 'root', run: RUN, delivery: DELIVERY });
     const f = setup(t, { answers: [block()], runs: { [DELIVERY]: delivering }, context });
-    await f.go({ report: [() => { f.repo.commit('改动', MEMBER); return { choice: 'done', note: REPORT }; }] }, { inputs: { title: '五种型号', delivery: DELIVERY }, message: said[RUN] });
+    await f.go({ report: [() => { f.repo.commit('改动', f.branch); return { choice: 'done', note: REPORT }; }] }, { inputs: { title: '五种型号', delivery: DELIVERY }, message: said[RUN] });
     return f.w.read().prompts[0].prompt;
   };
   const added = await promptOf();
@@ -393,12 +432,17 @@ test('交付开工时没写需求、在「写需求」卡补的整单目标也�
   assert.doesNotMatch(same, /「写需求」卡/);
 });
 
-test('不是多仓环境的成员没有交接提交：分支上已有的提交原样沿用，不退回目标分支', async t => {
-  const f = setup(t, { answers: [block()], runs: { [DELIVERY]: delivering } });
-  f.repo.git('branch', MEMBER);
-  const head = f.repo.commit('上一条运行之后补的', MEMBER);
-  const result = await f.go({ report: [] }, { inputs: { title: '环境需求', delivery: DELIVERY, report: REPORT } });
-  assert.deepEqual([result.end, result.times('report'), JSON.parse(result.memberReady).head], ['delivered', 0, head]);
+test('成员没有交接提交：从远端 canon/<交付> 上一版接着做；那一版已经合并，或还没有，就从目标分支开', async t => {
+  const f = setup(t, { answers: [block(), block()], runs: { [DELIVERY]: delivering } }), inputs = { title: '环境需求', delivery: DELIVERY };
+  const one = await f.go({ report: [card => { assert.match(card.text, /从 main 的最新提交开的/); f.repo.commit('第一版', f.branch); return { choice: 'done', note: REPORT }; }] }, { inputs });
+  const old = JSON.parse(one.memberReady).head;
+  another(f, 'second');
+  const two = await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } });
+  assert.deepEqual([two.end, two.context.lane.branch, JSON.parse(two.memberReady).head, Object.keys(f.w.read().prs).length], ['delivered', 'canon/run-second', old, 1]);
+  // 合并过的那一版不能再接着做：squash 之后它相对目标分支永远「有新提交」。
+  f.w.change(now => { Object.assign(Object.values(now.prs)[0], { state: 'MERGED', headRefOid: old, mergeCommit: { oid: 'e'.repeat(40) } }); });
+  another(f, 'third');
+  await assert.rejects(f.go({ report: [card => { assert.match(card.text, /从 main 的最新提交开的[\s\S]*还没有比 main 新的提交/); throw new Error('到此为止'); }] }, { inputs: { ...inputs, report: REPORT } }), /到此为止/);
 });
 
 test('仓库没有 CI：读到没有检查就放行，只读一次；有 pull_request 工作流但还没登记就等满窗口', async t => {

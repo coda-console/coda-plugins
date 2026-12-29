@@ -52,8 +52,9 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
     self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose: () => handlers.delete(name) }; } },
     get: async ({ kind, id }) => { reads.push(id); const found = (kind === 'coda/thread@1' ? threads : runs)[id]; if (found instanceof Error) throw found; return found ?? null; },
     query: async ({ id }, name) => { if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
-    list: async () => [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }],
+    list: async (kind, filter) => { assert.deepEqual([kind, filter], ['coda/workflow-run@1', { scope: 'local' }]); return listed; },
   });
+  let listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
   t.after(deactivate);
   const context = input => handlers.get('owner-context')(input);
   threads.child = { spec: { parent: { kind: 'coda/thread@1', id: 'middle' } } };
@@ -88,6 +89,11 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   assert.deepEqual(await handlers.get('run')({ run: 'run' }), { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'develop', state: 'running', spec: runs.run.spec, status: runs.run.status, requirement: requirements.run });
   assert.deepEqual(await handlers.get('run')({ run: 'gone' }), { found: false });
   assert.deepEqual((await handlers.get('pull-request-runs')({ project: 'p', url: 'https://github.com/A/b/pull/1' })).runs.map(run => run.id), ['a']);
+  // 合并提交上的本机运行：只要这个项目、这个提交的本机记录；提交记在 spec 或输出里都算，不替脚本挑是不是发布流程。
+  const commit = sha('1'), row = (id, over = {}, spec = {}, status = {}) => ({ id, local: true, ...over, spec: { project: 'p', workflow: 'publish', commit, ...spec }, status: { state: 'succeeded', startedAt: 's', finishedAt: 'f', ...status } });
+  listed = [row('one'), row('two', {}, { commit: undefined }, { state: 'running', finishedAt: undefined, outputs: { commit } }), row('copy', { local: false }), row('other', {}, { project: 'q' }), row('old', {}, { commit: sha('2') }), row('none', {}, { commit: undefined })];
+  assert.deepEqual(await handlers.get('publish-runs')({ project: 'p', commit }), { runs: [{ id: 'one', workflow: 'publish', state: 'succeeded', startedAt: 's', finishedAt: 'f' }, { id: 'two', workflow: 'publish', state: 'running', startedAt: 's', finishedAt: null }] });
+  await assert.rejects(handlers.get('publish-runs')({ project: 'p' }), /需要 project 与 commit/);
   assert.deepEqual(await handlers.get('node-history')({ run: 'run', node: 'x' }), { instances: [{ executionId: 'e' }] });
   await deactivate();
   assert.equal(handlers.size, 0);

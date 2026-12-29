@@ -55,6 +55,13 @@ export async function activate(coda) {
         .filter(({ spec, status }) => spec.project === project && spec.workflow === 'pull-request' && spec.key === key && !ENDED.includes(status.state))
         .map(({ id, spec, status }) => ({ id, plugin: spec.plugin ?? null, state: status.state })) };
     }),
+    // 项目在这个提交上的本机运行（提交是发起时给的，或运行自己输出的）。哪些是发布流程、成没成由脚本判断。
+    coda.self.handle('publish-runs', async ({ project, commit } = {}) => {
+      if (!isId(project) || !isId(commit)) throw new Error('需要 project 与 commit');
+      return { runs: (await coda.list(RUN, { scope: 'local' }))
+        .filter(({ local, spec, status }) => local && spec.project === project && (spec.commit ?? status.outputs?.commit) === commit)
+        .map(({ id, spec, status }) => ({ id, workflow: spec.workflow, state: status.state, startedAt: status.startedAt ?? null, finishedAt: status.finishedAt ?? null })) };
+    }),
     // 一个节点这一轮的实例，最新在最后：各自的 executionId、state、error 与 called 子运行。
     coda.self.handle('node-history', async ({ run, node } = {}) => {
       if (!isId(run) || !isId(node)) throw new Error('需要 run 与 node');

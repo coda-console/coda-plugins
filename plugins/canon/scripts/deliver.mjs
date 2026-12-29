@@ -46,7 +46,7 @@ const collect = (text, changes = {}) => { save({ feedback: text, approval: null,
 const stale = (member, reason, gone = false) => { Object.assign(member, { stale: { reason, gone } }); delete member.merging; };
 // 依赖发布后的门槛按项目记：成员换了运行也还在。旧台账按成员运行记。
 const guardOf = (project, ...ids) => [project, ...ids].map(key => ledger.guards[key]).find(Boolean);
-const AGAIN = '在它的目录里改好并提交，重新扫描后照「交接」重新发起 develop（inputs 带 report，沿用原来的分支与 PR），过了门禁再登记剩余的成员：换过的写新的运行 ID，没作废的仍写原来的';
+const AGAIN = '在它的目录里改好并提交，重新扫描后照「交接」重新发起 develop（inputs 带 report，沿用原来的 PR），过了门禁再登记剩余的成员：换过的写新的运行 ID，没作废的仍写原来的';
 function recheck(member, reason, gone) {
   stale(member, reason, gone);
   collect(`${reason}\n已停止后续合并，合并过的保留。${member.name} 要交出新版本：${AGAIN}。`);
@@ -92,7 +92,7 @@ function contextText() {
     if (unscoped.length) lines.push('', '### 先核对范围', '这些目录有改动，但不在开工预计里，或核对过后提交又变了。确认是本需求的就选「核对本次范围」，备注写全部目录名；归属不明先问用户，不要擅自提交或清理。',
       ...unscoped.map(m => `- ${m.mount}（${m.repo}）${m.head}`));
     if (handoff.length) {
-      lines.push('', '### 交接', '每个目录照做一次，不再 confirm。还在进行中的成员继续用原来那条运行，不要重复发起；已经结束、又有新提交的才照新的命令再发起一次，它沿用同一条分支与 PR。',
+      lines.push('', '### 交接', '每个目录照做一次，不再 confirm。还在进行中的成员继续用原来那条运行，不要重复发起；已经结束、又有新提交的才照新的命令再发起一次，它用自己的本地分支，推到同一条远端分支、沿用同一个 PR。',
         '发起前把 `report` 换成你写的三节汇报（`### 做了什么`、`### 需要你知道`、`### 自报未做与未验`），就不用再答「交上改动」。');
       for (const m of handoff) {
         const ref = `refs/heads/delivery/${runId}/${m.head}`;
@@ -104,7 +104,7 @@ function contextText() {
     }
     if (!blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
   } else if (mode === 'plain') lines.push('这不是多仓环境的会话：请在各项目分别发起 canon 的 develop，inputs 带 '
-    + `delivery="${runId}" 与 title，message 写本仓分工，等它们过了门禁成功结束再登记；要交新版本就在 canon/<交付> 分支上提交，再发起一次。别的项目的成员只合并，不跑合并后流程；要跑请从多仓环境的会话发起交付。`);
+    + `delivery="${runId}" 与 title，message 写本仓分工，等它们过了门禁成功结束再登记；要交新版本就照样再发起一次，它从远端 canon/${runId} 的上一版开自己的分支，沿用同一个 PR。别的项目的成员只合并，不跑合并后流程；要跑请从多仓环境的会话发起交付。`);
   else lines.push(`读取冻结环境失败，不能登记，也不能按没有改动结束：${ledger.error}\n排查后选「重新扫描」。`);
   if (ledger.members.length) lines.push('', '### 已登记', ...ledger.members.map(({ id, name, ready, merge, stale: old }) =>
     `- ${name} ${ready.pr.url}（运行 ${id}，${short(ready.head)}）${merge ? `已合并 ${merge.oid}` : old ? `须交出新版本：${old.reason}` : ''}`));
@@ -146,9 +146,9 @@ function npmOf({ package: name, version }) {
   }
   return null;
 }
-// sourceRun 须是这个成员的合并提交上成功的发布运行：GitHub Actions（数字 ID）或本机 Coda 运行；发布时刻与 integrity 向 npm 核对。没问题是空串。
-function receiptProblem(after, { integrity, sourceRun }) {
-  const { merge, ready } = byId(after.member), spec = `${after.package}@${after.version}`;
+// sourceRun 须是这个成员的合并提交上成功的发布运行：GitHub Actions（数字 ID）或本机 Coda 运行；发布时刻与 integrity 向 npm 核对。没问题是空串。自动核验也走这里，npm 上的 found 已经查过就不再查。
+function receiptProblem(after, { integrity, sourceRun }, found = null) {
+  const { merge, ready } = byId(after.member);
   let start, end;
   if (/^\d+$/.test(sourceRun)) {
     const run = ask('gh', ['run', 'view', sourceRun, '-R', ready.repo, '--json', RUN_FIELDS]);
@@ -161,36 +161,44 @@ function receiptProblem(after, { integrity, sourceRun }) {
     if (!isPublish(after, run.workflow)) return `Coda 运行 ${sourceRun}（${run.workflow}）不是发布流程`;
     [start, end] = [run.status.startedAt, run.status.finishedAt];
   }
-  const found = npmOf(after);
+  found ??= npmOf(after);
   if (!found?.published) return 'npm 上还查不到它的发布时间，请稍后重试';
   return timeProblem(found.published, start, end) || (found.integrity === integrity ? '' : `npm 上的 integrity 是「${found.integrity || '查不到'}」，与回执不符`);
 }
 // 自动核验一项发布：{ receipt } 是核实过的；{ fatal } 是等也没用，交人看；{ why } 是还没好，接着等。
+// 发布可能跑在 GitHub Actions，也可能跑在本机 Coda：有一次成功且对得上就采纳；两边都读到了、都没有还在跑的，才说得上等也没用。
 function probe(after) {
   const { merge, ready } = byId(after.member), spec = `${after.package}@${after.version}`, about = text => `${spec}：${text}`;
   const runs = ask('gh', ['run', 'list', '-R', ready.repo, '--commit', merge.oid, '--limit', '100', '--json', `databaseId,${RUN_FIELDS}`]);
-  if (!Array.isArray(runs)) return { why: about(`读不到 ${ready.repo} 的 GitHub Actions 运行`) };
-  const { done, busy, failed, why } = publishRuns(after, merge.oid, runs);
+  const { done, final, failed, why } = publishRuns(after, merge.oid, Array.isArray(runs) ? runs : null, trySelf('publish-runs', { project: ready.projectId, commit: merge.oid })?.runs ?? null);
   if (failed) return { fatal: about(failed) };
-  if (!done) return { why: about(why) };
+  if (!done.length) return { why: about(why) };
   const found = npmOf(after);
   if (!found?.published || !found.integrity) return { why: about('发布运行成功了，npm 上还查不到发布时间或 integrity') };
-  const problems = done.map(run => timeProblem(found.published, ...spanOf(run))), at = problems.indexOf('');
-  if (at < 0) return { [busy ? 'why' : 'fatal']: about(problems[0]) };
-  return { receipt: { member: after.member, package: after.package, version: after.version, integrity: found.integrity, sourceRun: String(done[at].databaseId), at: now() } };
+  const fits = done.filter(run => !timeProblem(found.published, run.start, run.end));
+  if (!fits.length) return { [final ? 'fatal' : 'why']: about(timeProblem(found.published, done[0].start, done[0].end)) };
+  let problem;
+  for (const { id } of fits) {
+    const receipt = { member: after.member, package: after.package, version: after.version, integrity: found.integrity, sourceRun: id };
+    problem = receiptProblem(after, receipt, found);
+    if (!problem) return { receipt: { ...receipt, at: now() } };
+  }
+  return { why: about(problem) };
 }
-// 回执落盘，自动与手动共用：只作废点名依赖这些产物的成员，它们须换新提交、重新过门禁、重新登记与签署。没点名的不受影响。
+// 回执记进台账，自动与手动共用。只改内存，由 released 写出结果后落盘：只作废点名依赖这些产物的成员，它们须换新提交、重新过门禁、重新登记与签署。没点名的不受影响。
 function settle(stage, receipts) {
   const named = new Set(stage.after.flatMap(a => a.dependents ?? [])), hit = ledger.members.filter(m => !m.merge && named.has(m.id));
   const what = receipts.map(r => `${r.package}@${r.version}`).join('、');
   for (const m of hit) {
-    const used = stage.after.filter(a => a.dependents?.includes(m.id)).map(a => `${a.package}@${a.version}`).join('、'), key = m.ready.projectId;
+    const uses = stage.after.filter(a => a.dependents?.includes(m.id)), used = uses.map(a => `${a.package}@${a.version}`).join('、'), key = m.ready.projectId, old = guardOf(key, m.id);
+    // 门槛是它依赖的那几份回执里最晚核实的一份（各份是先后核实的，与排列无关），也不早于原来的门槛。
+    const at = [...receipts.filter(r => uses.some(a => sameReceipt(a, r))).map(r => r.at), ...old ? [old.at] : []].reduce((a, b) => Date.parse(b) > Date.parse(a) ? b : a);
     stale(m, `依赖 ${used} 已发布，须更新依赖版本`);
-    ledger.guards[key] = { heads: [...new Set([...guardOf(key, m.id)?.heads ?? [], m.ready.head])], at: receipts.at(-1).at };
+    ledger.guards[key] = { heads: [...new Set([...old?.heads ?? [], m.ready.head])], at };
   }
   stage.receipts = receipts;
   const absent = unlisted();
-  save({ approval: null, acceptance: null, sign: null, feedback: afterRelease() === 'next' ? '' : [`已核实发布：${what}。`, hit.length && `${hit.map(m => m.name).join('、')} 要更新依赖版本：${AGAIN}。`,
+  Object.assign(ledger, { approval: null, acceptance: null, sign: null, feedback: afterRelease() === 'next' ? '' : [`已核实发布：${what}。`, hit.length && `${hit.map(m => m.name).join('、')} 要更新依赖版本：${AGAIN}。`,
     absent.length && `预计目录里还没登记：${absent.join('、')}。要改的更新依赖后照常交接、登记，连同没合并的成员一起写。`,
     '没有别的成员了就选「无待交付成员」，接着做真实环境验证。'].filter(Boolean).join('\n') });
 }
@@ -205,6 +213,12 @@ function unlisted() {
 function afterRelease() {
   const left = ledger.members.filter(m => !m.merge);
   return left.some(m => m.stale) || unlisted().length || !left.length && !ledger.plan.expected.length ? 'collect' : 'next';
+}
+
+// 发布核实了：先写出结果再落盘。写不出（磁盘满、文件没了）这一步就失败，台账仍欠着回执，照常重来或请人交；落盘后才中断的，重跑时已经不欠，照样走到这里。
+function released() {
+  outputs({ route: afterRelease(), feedback: '' });
+  save();
 }
 
 // 登记：全部核对过才改台账。不通过抛出原因。
@@ -486,12 +500,14 @@ switch (action) {
     outputs({ route: 'next', feedback: '' });
     break;
   }
+  // 要主 Agent 交哪些回执。自动核验落盘后才出错的，到这里已经不欠了，直接走它本来的出口。
   case 'release-ask': {
     const stage = owed();
-    outputs({ stage: stage.id, text: stage.after.map(a => `- ${a.package}@${a.version}，由 ${byId(a.member).name}（运行 ${a.member}）的合并提交 ${byId(a.member).merge.oid} 发布`).join('\n') });
+    if (!stage) { outputs({ route: afterRelease(), stage: '', text: '' }); break; }
+    outputs({ route: 'ask', stage: stage.id, text: stage.after.map(a => `- ${a.package}@${a.version}，由 ${byId(a.member).name}（运行 ${a.member}）的合并提交 ${byId(a.member).merge.oid} 发布`).join('\n') });
     break;
   }
-  // 自动核验欠着的发布：查合并提交上的发布运行与 npm，都核实了就落盘；发布失败立刻、等到上限仍没好，就交「等依赖发布」。
+  // 自动核验欠着的发布：查合并提交上的发布运行（GitHub Actions 与本机 Coda）与 npm，都核实了就落盘；发布失败立刻、等到上限仍没好，就交「等依赖发布」。
   case 'release-auto': {
     const stage = owed(), every = Number(env.RELEASE_POLL_MS) || 10_000, limit = Number(env.RELEASE_TIMEOUT_MS) || 480_000, until = Date.now() + limit, receipts = new Map();
     // 没有欠着的：上一次已经落盘、出口还没记下就中断了，照原出口走。
@@ -507,7 +523,7 @@ switch (action) {
       console.log(waiting.join('\n'));
       await delay(every);
     }
-    outputs({ route: afterRelease(), feedback: '' });
+    released();
     break;
   }
   // 手动给的回执：逐项核实后与自动的一样落盘。
@@ -524,7 +540,7 @@ switch (action) {
         return { member: a.member, package: a.package, version: a.version, integrity: receipt.integrity, sourceRun: receipt.sourceRun, at: now() };
       }));
     }
-    outputs({ route: afterRelease(), feedback: '' });
+    released();
     break;
   }
   case 'summary': {

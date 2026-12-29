@@ -33,7 +33,13 @@ const input = JSON.parse(args[2]);
 if (args[1] === 'run') say(world.runs[input.run] ?? { found: false });
 else if (args[1] === 'owner-context') say(world.context);
 else if (args[1] === 'pull-request-runs') say({ runs: world.followers[input.url] ?? [] });
-else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
+else if (args[1] === 'publish-runs') {
+  // local 是「项目 提交」下的本机 Coda 运行；给的是列表的列表时每查一次用掉一项，最后一项留着，null 是读不到。
+  let runs = world.local;
+  if (Array.isArray(runs[0]) || runs[0] === null) { runs = world.local[0]; if (world.local.length > 1) { world.local.shift(); save(); } }
+  if (!runs) no('读不到');
+  say({ runs: runs.filter(run => run.project === input.project && run.commit === input.commit) });
+} else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
 else no('未知：' + args[1]);`,
   'coda-agent': `
 const prompt = readFileSync(args[args.indexOf('--prompt-file') + 1], 'utf8');
@@ -65,7 +71,7 @@ else if (args[0] === 'api') {
   const pr = world.prs['https://' + value('--hostname') + '/' + owner + '/' + name + '/pull/' + number];
   if (!pr) no('没有这个 PR');
   say(live(pr));
-} else if (args[1] === 'list') say(Object.values(world.prs).filter(pr => pr.state === 'OPEN' && pr.branch === value('--head')).map(pr => ({ url: pr.url, headRefName: pr.branch, baseRefName: pr.baseRefName, isCrossRepository: false })));
+} else if (args[1] === 'list') say(Object.values(world.prs).filter(pr => pr.state === value('--state').toUpperCase() && pr.branch === value('--head')).map(pr => ({ url: pr.url, headRefOid: pr.headRefOid, headRefName: pr.branch, baseRefName: pr.baseRefName, isCrossRepository: false })));
 else if (args[1] === 'create') {
   const number = Object.keys(world.prs).length + 1, url = 'https://github.com/acme/app/pull/' + number;
   world.prs[url] = { url, number, state: 'OPEN', branch: value('--head'), title: value('--title'), body: readFileSync(value('--body-file'), 'utf8'), baseRefName: value('--base'), baseRefOid: 'b'.repeat(40), mergeCommit: null, mergeable: 'MERGEABLE' };
@@ -91,7 +97,7 @@ export function world(t, over = {}) {
   writeFileSync(at('calls'), '');
   const read = () => JSON.parse(readFileSync(at('world.json'), 'utf8'));
   const change = edit => { const now = read(); edit(now); writeFileSync(at('world.json'), JSON.stringify(now)); };
-  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, npm: {}, actions: {}, api: {}, lists: null, answers: [], prompts: [], merge: '',
+  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, npm: {}, actions: {}, api: {}, lists: null, local: [], answers: [], prompts: [], merge: '',
     context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '' }, ...over }));
   // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的开工来历、设置与会话。
   const env = { ...process.env, PATH: `${at('bin')}:${process.env.PATH}`, WORLD: at('world.json'), CALLS: at('calls'), ORIGIN: at('origin.git'), CODA_ARTIFACTS: at('artifacts'), RUNNER_TEMP: at('tmp'), CODA_PLUGIN_PATH: PLUGIN,
@@ -125,7 +131,8 @@ export function repository(w) {
 const text = value => value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 // 走一条流程，直到结束事件。answers[任务] 是答复或 (任务) => 答复，一个任务出几次就给几项的数组；actions[动作或节点] 是 (参数) => 输出，抛错就走错误边界。
 // replay 里的脚本步骤走到时跑两遍、丢掉第一遍的输出，列几次就对前几次有效：状态已落盘、输出还没记下就中断，恢复后重跑这一步。gh pr checks 的替身给的是列表的列表时，每读一次用掉一项，最后一项留着。
-export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], limit = 400 } = {}) {
+// unwritable 里的脚本步骤第一次正式跑时写不了 GITHUB_OUTPUT（磁盘满、目录没了），这一步因此失败。
+export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], limit = 400 } = {}) {
   const { root, problem } = await readWorkflow(readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8'), name);
   assert.ok(!problem, problem);
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
@@ -134,7 +141,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
   const context = { inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'claude-sdk', model: 'opus', effort: 'high' }, sessionAgentImpl: 'claude-sdk' } } } };
   const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluateTyped(raw.slice(1), { ...context, ...local }) : raw;
   const render = (raw, local = {}) => String(raw ?? '').replace(/\{\{([\s\S]*?)\}\}/g, (_, expression) => text(value(`=${expression}`, local)));
-  const interrupted = [...replay], asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
+  const interrupted = [...replay], unwritten = [...unwritable], asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
 
   const answerOf = (node, local) => {
     const card = { id: node.id, name: node.name, text: render(node.documentation?.[0]?.text, local), owner: node.assignee === 'user',
@@ -147,11 +154,11 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     assert.ok(Object.hasOwn(card.choices, given.choice), `「${node.name}」没有选项 ${given.choice}`);
     return { result: 'completed', note: '', options: {}, inputs: {}, attachments: [], ...card.owner ? owner : agent, ...given, chose: Object.fromEntries(Object.keys(card.choices).map(id => [id, id === given.choice])) };
   };
-  const script = async node => {
+  const script = async (node, more = {}) => {
     const extra = Object.fromEntries(of(node, 'Env').map(({ name, value: raw }) => [name, text(value(raw))]));
     writeFileSync(w.env.GITHUB_OUTPUT, '');
     const cwd = node.checkout === false || !existsSync(w.at('repo')) ? w.root : w.at('repo');
-    await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra } }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout)) : resolve()));
+    await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra, ...more } }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout)) : resolve()));
     const found = Object.fromEntries([...readFileSync(w.env.GITHUB_OUTPUT, 'utf8').matchAll(/([\w-]+)<<([^\n]+)\n([\s\S]*?)\n\2\n/g)].map(([, key, , out]) => [key, typedValue(out)]));
     const declared = of(node, 'Output').map(output => output.name);
     assert.deepEqual(Object.keys(found).filter(key => !declared.includes(key)), [], `${node.id} 写了没声明的输出`);
@@ -169,7 +176,11 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
       path.push(node.id);
       let from = node;
       try {
-        if (node.$type === 'bpmn:ScriptTask') { if (interrupted.includes(node.id)) { interrupted.splice(interrupted.indexOf(node.id), 1); await script(node); } context[node.id] = await script(node); }
+        if (node.$type === 'bpmn:ScriptTask') {
+          if (interrupted.includes(node.id)) { interrupted.splice(interrupted.indexOf(node.id), 1); await script(node); }
+          const lost = unwritten.indexOf(node.id);
+          context[node.id] = await script(node, lost < 0 ? {} : { GITHUB_OUTPUT: join(w.root, unwritten.splice(lost, 1)[0], '不在的目录', 'outputs') });
+        }
         else if (['bpmn:ServiceTask', 'bpmn:CallActivity'].includes(node.$type)) context[node.id] = act(node);
         else if (node.$type === 'bpmn:SubProcess') context[node.id] = await scope(node);
         else if (node.$type === 'bpmn:UserTask' && node.loopCharacteristics) context[node.id] = value(node.loopCharacteristics.inputCollection).map((item, i) => answerOf(node, { loopCounter: i + 1, [node.loopCharacteristics.inputElement]: item }));

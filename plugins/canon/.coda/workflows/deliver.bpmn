@@ -437,7 +437,8 @@
     <sequenceFlow id="hook-stuck-again" sourceRef="after-hook-stuck" targetRef="hook-stuck"><conditionExpression xsi:type="tFormalExpression">=hook-stuck-result.route = "stuck"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-stuck-next" sourceRef="after-hook-stuck" targetRef="hook-next" />
 
-    <!-- 依赖发布：先自动核验合并提交上的发布运行与 npm，核实了就落盘；失败、超时或这一步出错才请主 Agent 交回执。
+    <!-- 依赖发布：先自动核验合并提交上的发布运行（GitHub Actions 与本机 Coda）与 npm，核实了就落盘；失败、超时或这一步出错才请主 Agent 交回执。
+         出错时可能已经落盘：「整理依赖发布」看台账，不欠了就走核实后的出口，不出卡。
          核实后只作废 dependents 点名的成员，它们更新依赖版本、重新过门禁再登记；没有作废的、预计目录也登记全了，就直接进下一阶段。 -->
     <scriptTask id="release-auto" name="自动核验依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="15" coda:status="自动核验依赖发布">
       <extensionElements>
@@ -454,11 +455,15 @@
     <sequenceFlow id="release-auto-ask" sourceRef="after-release-auto" targetRef="release-ask" />
     <scriptTask id="release-ask" name="整理依赖发布" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="stage" /><coda:output name="text" />
+        <coda:output name="route" /><coda:output name="stage" /><coda:output name="text" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" release-ask</script>
     </scriptTask>
-    <sequenceFlow id="release-ask-wait" sourceRef="release-ask" targetRef="release" />
+    <sequenceFlow id="release-ask-how" sourceRef="release-ask" targetRef="after-release-ask" />
+    <exclusiveGateway id="after-release-ask" name="还欠回执吗" default="release-ask-wait" />
+    <sequenceFlow id="release-ask-next" sourceRef="after-release-ask" targetRef="hook-next"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "next"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-ask-collect" sourceRef="after-release-ask" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=release-ask.route = "collect"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="release-ask-wait" sourceRef="after-release-ask" targetRef="release" />
     <userTask id="release" name="等依赖发布" coda:noteLabel="发布回执（每行一个 JSON）">
       <documentation>本阶段已合并，进下一阶段前要核实这些发布：
 {{release-ask.text}}
