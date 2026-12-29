@@ -104,6 +104,9 @@ test('管家 Skill 有合法的 frontmatter，并写明现场硬查、控制面�
   for (const needle of ['control_console_invoke', 'pending', '用户本人']) assert.ok(text.includes(needle), needle);
   assert.equal(text.split('mode: "propose"').length - 1, 2, '普通写操作与 create-thread 两处都明确传 mode: "propose"');
   assert.ok(!text.includes('可复用'), '不复用限时授权直接执行');
+  const pending = text.split('\n').filter(line => line.includes('返回 `pending`'));
+  assert.equal(pending.length, 2);
+  for (const line of pending) for (const needle of ['runId', '卡片', '信箱']) assert.ok(line.includes(needle), `${needle}：${line}`);
   for (const needle of ['coda/project@1', 'create-thread', '[title](reference)', '独立根会话']) assert.ok(text.includes(needle), needle);
 });
 

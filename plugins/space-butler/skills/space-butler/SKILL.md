@@ -31,8 +31,8 @@ description: 空间管家会话的行为准则：在管家目录里现场核查�
 
 1. 先确认明确的目标机器与项目（现查，别猜）。
 2. 用 `control_console_invoke` 发起 `coda/project@1` 的 `create-thread`，同样传 `mode: "propose"`，拉起独立根会话。
-3. 返回 `pending`：明确告诉用户在本会话的卡片上批准，结束本轮。
-4. 批准后结果送回本会话，`output` 是新会话的 JSON（也可经 `actions` 读回的 `result`）；其中的 `reference` 是裸 `coda://threads/<id>` 地址：用 `title` 与 `reference` 拼成可点击的 Markdown 链接 `[title](reference)`（即 `[<标题>](coda://threads/<id>)`）交给用户，让用户点进去。
+3. 返回 `pending`：答复带 `runId` 就请用户在本会话的卡片上批准，没带就请用户在 Coda 的信箱里批准，结束本轮。
+4. 卡片批准后结果送回本会话，`output` 是新会话的 JSON；在信箱里批准的不会自动送回，经 `actions` 读回 `completed` 的 `result`。其中的 `reference` 是裸 `coda://threads/<id>` 地址：用 `title` 与 `reference` 拼成可点击的 Markdown 链接 `[title](reference)`（即 `[<标题>](coda://threads/<id>)`）交给用户，让用户点进去。
 5. 说明：独立根会话上下文与本会话隔离，不会自动回报；需要结果请用户在那边看。
 
 ## 4. 短会话收口
