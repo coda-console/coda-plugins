@@ -174,6 +174,7 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   assert.equal(descriptor.home.files['.claude/shell-snapshots'], '');
   // Named for a runner that reads ahead, never required.
   assert.ok(descriptor.startupFiles.includes('CLAUDE.md') && descriptor.startupFiles.includes('.claude/settings.json'));
+  assert.ok(descriptor.startupFiles.includes('.claude/skills'));
   assert.deepEqual(descriptor.exec, { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: { inherit: ['TERM', 'LANG'] } });
   for (const path of ['/bin', '/bin/sh', '/bin/bash', '/bin/zsh']) assert.ok(!descriptor.view.absent.includes(path));
   assert.ok(!JSON.stringify(descriptor).includes(dir));

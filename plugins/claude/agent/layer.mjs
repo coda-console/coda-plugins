@@ -37,7 +37,7 @@ export const RUN_RENEWED_AFTER_MS = 3600_000;
 // What Claude Code looks for in the workspace as it starts, read ahead by a runner with `startup-files`.
 const CLAUDE_STARTUP_FILES = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore',
   '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
-  '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
+  '.claude/skills', '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const SECURITY = '/usr/bin/security';
 // Claude Code's Grep and Glob. On the guest's workspace, a network mount, they run past their 20 seconds, so a Linux runner with
 // `exec-read` (lend@1 `provider-read`) has the project machine run them; where it does not, the CLI itself is started here as `rg`,

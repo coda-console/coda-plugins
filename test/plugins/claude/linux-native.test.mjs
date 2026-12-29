@@ -30,7 +30,7 @@ const SETTING = { 'claude.lendIsolation': 'nocturne' };
 const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec', 'startup-files'];
 const STARTUP = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore', '.rgignore',
   '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
-  '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
+  '.claude/skills', '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 // The guest's `git`: hidden, or run by the project machine where it says so and the runner can have it (layer.mjs).
 const GIT = ['/usr/bin/git', '/bin/git'];
