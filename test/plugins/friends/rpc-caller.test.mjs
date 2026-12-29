@@ -152,9 +152,9 @@ function nodeOf(world, { author, certificate = null, machine = author, friends =
 // 持有方本机的 remote-exec：每个幂等键执行一次；`plan(input)` 给结果就完成、给 Error 就失败、给 'hang' 就挂着；中止时以 interrupted、unknown 失败。
 function execFake() {
   const ok = command => ({ exitCode: 0, signal: null, stdout: `ran ${command}`, stderr: '', timedOut: false, truncated: false, outputDir: null, ms: 7 });
-  const fake = { jobs: new Map(), runs: 0, plan: input => ok(input.command) };
+  const fake = { updates: [], answer: () => fail('not_found', '没有这个操作'), jobs: new Map(), runs: 0, plan: input => ok(input.command) };
   fake.call = async (ref, operation, input, options = {}) => {
-    assert.equal(operation, 'exec');
+    if (operation !== 'exec') { fake.updates.push([operation, structuredClone(input)]); const answer = fake.answer(operation, input); if (answer instanceof Error) throw answer; return answer; }
     let job = fake.jobs.get(options.id);
     if (!job) {
       fake.runs++;
@@ -237,6 +237,7 @@ async function holderOf(t, world, { author = HM, certificate = null, machine = H
   await holder.start();
   t.after(() => { holder.stop(); gateway.stop(); base.host.close(); });
   return { ...base, node, exec, targets, holder,
+    grantUpdate: async friend => (await holder.self['grants.grant']({ friend, target: { kind: MACHINE, id: 'rx-1' }, update: true })).grant,
     grant: async friend => (await holder.self['grants.grant']({ friend, target: { kind: MACHINE, id: 'rx-1' } })).grant,
     answers: (caller, request) => node.calls.filter(call => call.kind === ANSWER && call.id === answerId(caller, request)).map(call => call.body.state ?? 'retracted'),
     lastAnswer: (caller, request) => node.calls.filter(call => call.kind === ANSWER && call.id === answerId(caller, request)).at(-1)?.body };
@@ -272,6 +273,11 @@ async function callerOf(t, world, { author = ROOT, certificate = ACTIVE, machine
       const promise = handlers.get('exec').run(input, ctxOf(id, proxyKey(holder, grant), controller.signal, deadline));
       promise.catch(() => {});
       return { promise, controller, request: requestId(id), id };
+    },
+    // 调代理记录的更新操作；`plugin` 是发起的插件（确认流程的步骤是 remote-exec）。
+    update(op, grant, input, { plugin = 'remote-exec' } = {}) {
+      const ctx = ctxOf(`call-${++counter}`, proxyKey(HM, grant), new AbortController().signal, world.clock.now + 3 * MINUTE);
+      return handlers.get(op).run(input, { ...ctx, caller: { ...ctx.caller, ...(plugin ? { plugin } : {}) } });
     },
     resume: ({ grant, holder = HM, id, canceled = false }) =>
       handlers.get('exec').resume({ id, record: { kind: MACHINE, id: 'proxy', key: proxyKey(holder, grant) }, op: 'exec', input: {}, progress: null, canceled },
@@ -1348,4 +1354,74 @@ test('after a restart a proxy that is only read back from its record (the grant 
   world.inject({ author: HM, kind: GRANT, id: grant, body: { ...grantRecord({ holder: HM, grantee: ROOT, grant, spec: SPEC, available: true, grantedAt: START }).body, v: 3 }, audience: [ROOT] });
   const next = await restarted(t, world, c);
   assert.deepEqual(await next.caller.list(), [{ key: proxyKey(HM, grant), grant, holder: HM, name: 'box@zzy#1948', os: 'linux', user: 'u', status: 'channel', scope: 'unsynced' }]);
+});
+
+// ---- 更新：授权里包含的才能调，经本人确认的流程才能发起 ----
+
+const UPDATE_ID = '11111111-2222-4333-8444-555555555555';
+// 目标机的远程执行认识更新的样子；查不存在的更新（授予前的核对）给 unknown。
+const updatable = (operation, input) => operation === 'update' ? { updateId: input.updateId, what: input.what, state: 'running', later: 'x' }
+  : input.updateId ? { update: { updateId: input.updateId, state: input.updateId === UPDATE_ID ? 'done' : 'unknown' } }
+    : { backend: { state: 'available', channel: 'stable', from: 'v1', to: 'v2' }, plugins: [{ id: 'a', outcome: 'available', from: '1', to: '2', target: 'k' }] };
+
+test('a grant that includes updating lets the friend read and start updates through the confirmed flow, and exec stays as it was', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
+  h.exec.answer = updatable;
+  const grant = await h.grantUpdate(ROOT);
+  await until(async () => (await c.caller.list()).some(row => row.update === true && row.status === 'available'), '代理记录带上更新');
+  const found = await c.update('updates', grant, {});
+  assert.deepEqual(found, updatable('updates', {}));
+  const started = await c.update('update', grant, { what: 'backend', updateId: UPDATE_ID, to: 'v2' });
+  assert.deepEqual(started, { updateId: UPDATE_ID, what: 'backend', state: 'running' }, 'what this version does not know is dropped');
+  assert.deepEqual(await c.update('updates', grant, { updateId: UPDATE_ID }), { update: { updateId: UPDATE_ID, state: 'done' } });
+  assert.deepEqual(h.exec.updates.slice(1), [['updates', {}], ['update', { what: 'backend', updateId: UPDATE_ID, to: 'v2' }], ['updates', { updateId: UPDATE_ID }]]);
+  // 没经确认流程的（会话直接调、别的插件调）当场拒绝，不发请求。
+  const sent = c.requests().length;
+  for (const plugin of [null, 'other']) await rejectsWith(c.update('update', grant, { what: 'backend', updateId: UPDATE_ID, to: 'v2' }, { plugin }), 'confirmation_required', 'none');
+  assert.equal(c.requests().length, sent);
+  // 执行命令的授权、请求、回答的写法一字不改：旧版好友照旧能用。
+  assert.equal((await c.exec({ grant }).promise).exitCode, 0);
+  const plain = h.node.calls.find(call => call.kind === GRANT).body;
+  assert.deepEqual([plain.v, plain.ops, Object.hasOwn(plain, 'update')], [1, ['exec'], false]);
+  assert.deepEqual([c.requests().at(-1).body.v, h.lastAnswer(ROOT, c.requests().at(-1).id).v], [1, 1]);
+  const rows = await h.store.readLedger({ limit: 10 });
+  assert.deepEqual(rows.map(row => row.op).sort(), ['exec', 'update', 'updates', 'updates']);
+  assert.ok(rows.some(row => row.command.summary === '更新 Coda 后端到 v2'));
+});
+
+test('a grant without updating refuses it before anything is sent; turning it on and off in the scope takes effect, directories never include it', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
+  h.exec.answer = updatable;
+  const grant = await granted(h, c), input = { what: 'plugins', updateId: UPDATE_ID, plugins: [{ id: 'a', target: 'k' }] };
+  await rejectsWith(c.update('update', grant, input), 'update_not_granted', 'none');
+  assert.equal(c.requests().length, 0);
+  assert.equal((await h.holder.self['grants.restrict']({ grant, update: true })).update, true);
+  await until(async () => (await c.caller.list())[0].update === true, '好友看到包含更新');
+  assert.equal((await c.update('update', grant, input)).state, 'running');
+  // 关掉之后，还没看到新范围的好友发来的也被持有方拒绝。
+  c.node.deaf = true;
+  await h.holder.self['grants.restrict']({ grant, update: false });
+  const asked = h.exec.updates.length;
+  await rejectsWith((async () => { const run = c.update('update', grant, input); c.node.deaf = false; return run; })(), 'update_not_granted', 'none');
+  assert.equal(h.exec.updates.length, asked, 'nothing reached the machine');
+  await until(async () => (await c.caller.list())[0].update === undefined, '好友看到不再包含');
+  await assert.rejects(h.holder.self['grants.restrict']({ grant, update: true, restrict: { dirs: [{ path: '/tmp', access: 'rw' }] } }), { code: 'invalid_input' });
+});
+
+test('a machine whose remote exec is too old to update is not granted updating, and says so; the plain grant still goes', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
+  await assert.rejects(h.grantUpdate(ROOT), error => error.code === 'update_unsupported' && /版本太旧/.test(error.message));
+  assert.deepEqual(await h.store.listGrants(), []);
+  const grant = await granted(h, c);
+  assert.equal((await c.exec({ grant }).promise).exitCode, 0);
+});
+
+test('revoking takes the update record back with the grant', async t => {
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world);
+  h.exec.answer = updatable;
+  const grant = await h.grantUpdate(ROOT);
+  await until(() => c.mine().length === 1, '代理记录登记');
+  assert.ok(world.records.some(record => record.kind === 'friends/rpc-grant-update' && record.id === grant));
+  await h.holder.self['grants.revoke']({ grant });
+  await until(() => !world.records.some(record => ['friends/rpc-grant', 'friends/rpc-grant-update'].includes(record.kind)), '两条都撤回');
 });

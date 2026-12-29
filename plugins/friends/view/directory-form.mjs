@@ -55,6 +55,7 @@ const FAIL_TEXT = {
   target_changed: '目标已经不是授权时的那台机器的记录了：关掉这张表单重新选',
   timeout: '目标机 30 秒内没有回应，没有授出：确认它在线、远程执行已打开，再试一次',
   restrict_overlap: OVERLAP,
+  update_unsupported: '目标机上的「远程执行」或 Coda 后端版本太旧，还不支持更新：先在那台机器上更新，或去掉「包含更新」再提交',
   restrict_too_large: '范围太大，签不出授权记录：减少目录，或缩短路径',
   already_granted: '已经授给 TA 一条范围不同的授权：到那一行的菜单选「修改范围…」',
   disabled: '目标机上的远程执行没打开',
@@ -80,8 +81,8 @@ export function problemOf(dirs, error) {
   return { text: hit ? `第 ${hit.i + 1} 行（${hit.dir.path}）：${one}` : (any ?? `没有成功（${error.code}）`), detail: error.message, rows: hit ? [hit.i] : [] };
 }
 
-/** 范围的摘要：整台机器，或「仅限目录 · N 个（K 个读写）」。 */
-export const scopeSummary = restrict => (restrict ? `仅限目录 · ${restrict.dirs.length} 个（${restrict.dirs.filter(d => d.access === 'rw').length} 个读写）` : '整台机器');
+/** 范围的摘要：整台机器（包不包含更新），或「仅限目录 · N 个（K 个读写）」。 */
+export const scopeSummary = (restrict, update) => (restrict ? `仅限目录 · ${restrict.dirs.length} 个（${restrict.dirs.filter(d => d.access === 'rw').length} 个读写）` : update ? '整台机器 · 包含更新' : '整台机器');
 
 /**
  * 目录编辑器：`dirs` 是表单持有的数组（就地改）。打字只改这一行的值、重算各行内联错误，不重建任何输入框；加、删行才重建行。

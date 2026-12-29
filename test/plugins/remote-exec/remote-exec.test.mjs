@@ -46,8 +46,8 @@ test('manifest and definition pass the protocol checks, and the machine is a res
   assert.deepEqual(definition.resource.columns, ['name', 'os', 'user', 'cwd']);
   assert.equal(definition.spec.additionalProperties, false);
   assert.ok(definition.title && definition.description);
-  assert.deepEqual(manifest.uses, { 'coda/machine@1': ['read'] });
-  assert.ok(manifest.engines.coda >= 15);
+  assert.deepEqual(manifest.uses, { 'coda/machine@1': ['read', 'update'] });
+  assert.ok(manifest.engines.coda >= 113);
 });
 
 test('exec is an operation that does things, and the three paths are in one group open to sessions', () => {
@@ -55,7 +55,7 @@ test('exec is an operation that does things, and the three paths are in one grou
   assert.equal(exec.safe, undefined);
   assert.equal(exec.idempotent, undefined);
   assert.ok(exec.timeout > MAX_TIMEOUT);
-  assert.deepEqual(Object.keys(definition.operations), ['exec']);
+  assert.deepEqual(Object.keys(definition.operations), ['exec', 'updates', 'update'], '更新的两个操作不在给会话的那组里');
   assert.equal(definition.streams.pull.shape, 'read');
   assert.equal(definition.streams.push.shape, 'write');
   const groups = Object.values(definition.capabilities);

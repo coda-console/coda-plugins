@@ -15,6 +15,9 @@
 // - 授权的范围（授权行的 `restrict`）：没有是整台机器，有是仅限目录。范围只在这里强制：好友请求里的 `restrict` 与任何未知字段在重建输入时丢掉，
 //   不透传；仅限目录的授权，每次调用都带授权行里的 `restrict`（提交那一刻读最新的授权行记进在途项，改范围对之后的调用立即生效、已提交的不动），
 //   没给 cwd 就让目标机用第一条 `rw` 目录。授「仅限目录」与改成仅限目录之前，先向目标机发一次带这份 `restrict` 的探测，目标机拒绝就不授、不改。
+// - 授权包不包含更新（授权行的 `update`，只有整台机器的能有）：另签一条与授权同号的 friends/rpc-grant-update 告诉好友；更新的两个操作（updates、update）
+//   准入与提交时都核对它，没有就以 update_not_granted 拒绝。它们与 exec 走同一条路，转给目标机的远程执行插件做；对方本人有没有确认由对方那一侧负责，这里核验不了。
+//   授出包含更新之前先问目标机一次，太旧不认识的不授。
 // - 持有方始终以机器出现：授权记录与回答用本机机器钥匙签（rpc-format 的 machineOf，网关带 `signer: "machine"`），与有没有绑个人身份、
 //   证书是否有效无关；证书过期照常准入、执行、签回答、撤回答。授权记下授予时的机器钥匙，机器钥匙变了授权就此失效；
 //   本机绑定、解绑个人身份或换根都不影响它授出的授权。
@@ -26,10 +29,11 @@
 // - 在途表是唯一的工作队列：准入、提交、终态（连同要记的那一行操作记录）、记账、签出、撤回答都落在它上面，重启与证书恢复后照它接着做；
 //   这几步都做完的才会被清掉。
 // - 签名只经网关的内部入口（signRpc、retractRpc），签不了时什么也不发。
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { certStateOf, statusOf } from './friends.mjs';
-import { KIND_ANSWER, KIND_CALL, KIND_GRANT, PROTOCOL, answerId, answerRecord, cleanRestrict, clockWentBack, firstRw, grantRecord, idempotencyKey, isAuthor, rebuildExecInput,
+import { KIND_ANSWER, KIND_CALL, KIND_GRANT, KIND_GRANT_UPDATE, PROTOCOL, answerId, answerRecord, cleanRestrict, clockWentBack, firstRw, grantRecord, grantUpdateRecord, idempotencyKey, isAuthor, rebuildInput,
   machineNameOk, machineOf, replayWindow, requestDigest, verifyCall } from './rpc-format.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
 import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, requestOf } from './request-log.mjs';
@@ -45,6 +49,8 @@ export const POLL_MS = 15_000;
 // exec 不给 timeout 时 remote-exec 的默认时限（秒）；remote-exec 的操作时限比命令时限多 30 秒（630 对 600），收尾用。
 // 跨机调用的总时限是命令时限加 CALL_GRACE_MS（remote-exec 的 30 秒余量，再留 30 秒给结局送回）：到点由内核放弃，排着没送出的不会再执行。
 const DEFAULT_TIMEOUT_S = 120, CALL_GRACE_MS = 60_000;
+// 更新的两个操作在目标机上的时限（plugins/remote-exec/package.json）：查来源要联网。
+const UPDATE_TIMEOUT_S = 150;
 // 授「仅限目录」前探测目标机的时限：够目标机起一次沙箱、跑一条 `true`；目标机没有及时回应就按没通过。
 const PROBE_TIMEOUT_MS = 30_000;
 // 见过的最大时刻至多每分钟落一次盘。
@@ -69,6 +75,7 @@ const REASONS = {
   target_unreachable: '此刻读不到授权的目标机器上的这条记录（那台不在空间里）',
   target_offline: '授权的目标机器此刻离线',
   expired: '过了最晚启动时刻',
+  update_not_granted: '授权里没有包含更新',
 };
 
 const message = e => String(e?.message ?? e);
@@ -272,6 +279,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
         // 别台的目标此刻读不到：已发出的授权记录原样留着（只拒不失效），那台回来后照常。
         // 但授权的范围改过、新正文还没签出的，待发布要留着（返回 false，由后面的节拍再来），目标回来后签出新范围。
         else if (check.problem) {
+          await syncUpdate(row, me);
           const [mine] = (await coda.query(ACCORD, 'records', { kind: KIND_GRANT, author: me.machine, id, limit: 1 }))?.records ?? [];
           return isDeepStrictEqual(mine?.body?.restrict ?? null, row.restrict ?? null);
         }
@@ -281,6 +289,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (row.revokedAt !== undefined) {
       if (row.retractedAt !== undefined) return true;
       if (stopped || me.machine !== row.holder.machine) return false;
+      await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: me.machine });
       await retractRpc({ kind: KIND_GRANT, id, author: me.machine });
       await store.markGrantRetracted(id);
       return true;
@@ -292,7 +301,16 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     const latest = await store.getGrant(id);
     if (stopped || latest?.revokedAt !== undefined || pendingEnd(latest)) return false;
     if (mine?.local !== true || !isDeepStrictEqual(mine.body, record.body)) await signRpc(record);
+    await syncUpdate(latest, me);
     return true;
+  }
+  // 附带的「包含更新」跟上授权行：包含就有，不包含就撤。
+  async function syncUpdate(row, me) {
+    if (stopped || me.machine !== row.holder.machine) return;
+    if (!row.update) { await retractRpc({ kind: KIND_GRANT_UPDATE, id: row.id, author: me.machine }); return; }
+    const record = grantUpdateRecord({ holder: row.holder.machine, grantee: row.grantee, grant: row.id, grantedAt: row.createdAt });
+    const [mine] = (await coda.query(ACCORD, 'records', { kind: KIND_GRANT_UPDATE, author: me.machine, id: row.id, limit: 1 }))?.records ?? [];
+    if (mine?.local !== true || !isDeepStrictEqual(mine.body, record.body)) await signRpc(record);
   }
   const pickSpec = spec => ({ name: spec?.name, os: spec?.os, user: spec?.user, cwd: spec?.cwd });
   // 一条授权发给好友的授权记录。仅限目录的授权，记录里的默认目录是第一条 rw 目录（目标机上不给 cwd 时用的也是它）。
@@ -357,6 +375,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     const row = await store.getGrant(id);
     if (row) return row.revokedAt === undefined || syncGrantNow(id);
     if (stopped) return false;
+    await retractRpc({ kind: KIND_GRANT_UPDATE, id, author: machine });
     await retractRpc({ kind: KIND_GRANT, id, author: machine });
     return true;
   }
@@ -409,7 +428,8 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     }
     if (!admitting) return false;
     const grant = await store.getGrant(body.grant);
-    const problem = grant && grant.grantee !== author ? 'no_grant' : grantProblem(grant, me, grant ? await targetCheck(grant, me, { live: true }) : null);
+    const problem = grant && grant.grantee !== author ? 'no_grant' : grantProblem(grant, me, grant ? await targetCheck(grant, me, { live: true }) : null)
+      ?? (body.op !== 'exec' && grant.update !== true ? 'update_not_granted' : null);
     if (problem) {
       await invalidate(grant, problem);
       if (!(await answerRefusal(record, body, digest, grant, me, problem))) await reject(author, problem);
@@ -419,12 +439,12 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (!window.ok) { await reject(author, window.code); return true; }
     const { verdict } = await store.quota(author);
     if (!verdict.ok) { await reject(author, verdict.code); return true; }
-    const input = rebuildExecInput(body.input);
+    const input = rebuildInput(body.op, body.input);
     if (!input.ok) { await reject(author, input.code); return true; }
     if (stopped) return false;
     const key = inflightKey(author, body.request);
     since.set(key, monotonic());
-    const admitted = await store.admit({ caller: author, request: body.request, grant: grant.id, digest, key: idempotencyKey(author, body.request),
+    const admitted = await store.admit({ caller: author, request: body.request, op: body.op, grant: grant.id, digest, key: idempotencyKey(author, body.request),
       notAfter: body.expiresAt, call: { target: grant.target, input: input.input }, canceled: body.cancel === true, version: record.version });
     if (!admitted.ok) { since.delete(key); await reject(author, admitted.code); return true; }
     drive(author, body.request);
@@ -438,11 +458,11 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     const caller = body.caller;
     if (!grant || !REASONS[problem] || grant.grantee !== caller || !me.bound.has(caller) || me.machine !== grant.holder.machine || body.cancel === true || stopped) return false;
     if (!replayWindow(body.createdAt, body.expiresAt, now()).ok) return false;
-    const input = rebuildExecInput(body.input);
+    const input = rebuildInput(body.op, body.input);
     if (!input.ok) return false;
     const call = { target: grant.target, input: input.input };
-    const refusal = await closing({ caller, request: body.request, grant: grant.id, call }, refused(problem));
-    const admitted = await store.admit({ caller, request: body.request, grant: grant.id, digest, key: idempotencyKey(caller, body.request),
+    const refusal = await closing({ caller, request: body.request, op: body.op, grant: grant.id, call }, refused(problem));
+    const admitted = await store.admit({ caller, request: body.request, op: body.op, grant: grant.id, digest, key: idempotencyKey(caller, body.request),
       notAfter: body.expiresAt, call, version: record.version, refusal });
     if (!admitted.ok) return false;
     drive(caller, body.request);
@@ -450,7 +470,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
   }
 
   const answerBody = (entry, grant, { state, finishedAt, result, error }) =>
-    ({ holder: grant.holder.machine, caller: entry.caller, grant: entry.grant, request: entry.request, digest: entry.digest, state, acceptedAt: entry.admittedAt, finishedAt, result, error });
+    ({ holder: grant.holder.machine, caller: entry.caller, grant: entry.grant, request: entry.request, op: entry.op, digest: entry.digest, state, acceptedAt: entry.admittedAt, finishedAt, result, error });
 
   // 取消：没提交的标记后答 canceled；已提交的中止那次调用，结局见 execute。`by` 是授权失效的原因：撤销与失效取消已提交的调用时给，
   // 记在在途项上，结局与回答里写明。
@@ -547,8 +567,8 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       // 先登记中止的手柄、再读一次：取消落在这之前的，这里看得到；落在之后的，会经手柄中止。
       if ((await store.get(entry.caller, entry.request))?.canceled) controller.abort();
       // 范围取自提交那一刻记下的（见 store.markSubmitted），不取好友的请求；重启后接手的也是同一份。
-      const { target, input: given, restrict } = entry.call, input = restrict ? { ...given, restrict } : given;
-      const limit = (input.timeout ?? DEFAULT_TIMEOUT_S) * 1000 + CALL_GRACE_MS;
+      const { target, input: given, restrict } = entry.call, op = entry.op ?? 'exec', input = restrict ? { ...given, restrict } : given;
+      const limit = (op === 'exec' ? input.timeout ?? DEFAULT_TIMEOUT_S : UPDATE_TIMEOUT_S) * 1000 + CALL_GRACE_MS;
       let outcome = outcomes.get(key);
       if (outcome === undefined && controller.signal.aborted) {
         // 「没发出」的标记留到终态落盘成功：落盘失败重来时仍签 canceled。重启后接手的不在 `unissued` 里。
@@ -559,7 +579,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
         outcome = interrupted('重启前这次调用是否已发出无法确认，此刻已不允许首次启动、不再重调');
       } else if (outcome === undefined) try {
         unissued.delete(key);
-        outcome = { state: 'completed', result: await coda.call({ kind: target.kind, id: target.id }, 'exec', input,
+        outcome = { state: 'completed', result: await coda.call({ kind: target.kind, id: target.id }, op, input,
           { id: entry.key, timeout: limit, signal: controller.signal }) };
       } catch (e) {
         const by = (await store.get(entry.caller, entry.request))?.canceledBy;
@@ -615,11 +635,15 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     try { name = (await targetOf(target))?.spec?.name || target.id; } catch { /* 名字只是展示 */ }
     // 当时的授权范围：提交过的是提交那一刻记下的，没提交过的（拒绝、取消）取授权行此刻的。
     const restrict = entry.call.restrict !== undefined ? entry.call.restrict : (await store.getGrant(entry.grant))?.restrict;
-    const row = { v: 1, at: finishedAt, request: entry.request, friend: entry.caller, grant: entry.grant, target: { kind: target.kind, id: target.id, name }, op: 'exec',
-      command: commandInfo(input.command), outcome: state, ...(error ? { code: error.code } : {}), ...(result && 'exitCode' in result ? { exitCode: result.exitCode } : {}),
+    const row = { v: 1, at: finishedAt, request: entry.request, friend: entry.caller, grant: entry.grant, target: { kind: target.kind, id: target.id, name }, op: entry.op ?? 'exec',
+      command: commandInfo(told(entry.op, input)), outcome: state, ...(error ? { code: error.code } : {}), ...(result && 'exitCode' in result ? { exitCode: result.exitCode } : {}),
       ...(restrict ? { restrict } : {}), ms: Math.round(monotonic() - (since.get(key) ?? monotonic())) };
     return { state, ending: { finishedAt, ...(result === undefined ? {} : { result }), ...(error === undefined ? {} : { error }) }, row };
   }
+
+  // 操作记录里怎么写这一次：命令原文，或更新的是什么。
+  const told = (op = 'exec', input) => op === 'exec' ? input.command : op === 'updates' ? (input.updateId ? '查更新的结果' : '查可更新的版本')
+    : input.what === 'backend' ? `更新 Coda 后端到 ${input.to}` : `更新插件：${input.plugins.map(one => one.id).join('、')}`;
 
   // 把随终态落盘的那一行写进操作记录（按调用方 + 请求号幂等），再去掉它。写不进去不吞掉：留在在途项上，下一次扫在途表时补写。
   async function log(entry) {
@@ -766,6 +790,19 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (result?.exitCode !== 0) throw fail('sandbox_failed', `没有授出仅限目录的范围，目标机探测没通过（${PROBE_CAUSES.sandbox_failed}）：true 退出码 ${result?.exitCode}，${String(result?.stderr ?? '').trim()}`);
   }
 
+  // 授出「包含更新」之前问目标机一次（查一次不存在的更新，不联网、没有副作用）：远程执行太旧的没有这个操作，不授，免得好友以为能更新。
+  async function probeUpdate(target) {
+    try { await coda.call({ kind: target.kind, id: target.id }, 'updates', { updateId: randomUUID() }, { timeout: PROBE_TIMEOUT_MS }); } catch (e) {
+      const old = ['not_found', 'unsupported', 'invalid_input'].includes(e?.code), code = old ? 'update_unsupported' : e?.code === 'peer_offline' ? 'target_offline' : String(e?.code ?? 'probe_failed');
+      throw fail(code, old ? '没有授出更新：目标机上的远程执行或 Coda 后端版本太旧，还不支持更新。先在那台机器上更新，或去掉「包含更新」再授' : `没有授出更新，目标机没有通过核对：${message(e)}`);
+    }
+  }
+  const updateOf = (update, scope) => {
+    if (update !== undefined && typeof update !== 'boolean') throw invalid('update 须是 true 或 false');
+    if (update && scope) throw invalid('仅限目录的授权不能包含更新');
+    return update === true;
+  };
+
   // 带 `requestId` 的写：同时到达的同号请求合流成一次（异参直接 conflict）；同号重试在任何检查与探测之前给回首次记下的完整回答（同号不同参数报 conflict）。
   // 回答在写授权行的同一个串行操作里拼好、与授权行一同落盘；只有真正首次落盘的（replayed 为 false）才发授权记录、取消在途。
   const flights = createInFlight();
@@ -777,10 +814,10 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     return flights.run(request, () => grantNow(input, request));
   }
 
-  async function grantNow({ friend, target, restrict }, request) {
+  async function grantNow({ friend, target, restrict, update }, request) {
     const prior = request && await store.findRequest(request);
     if (prior) return prior.outcome;
-    const scope = scopeOf(restrict);
+    const scope = scopeOf(restrict), updates = updateOf(update, scope);
     if (!isAuthor(friend)) throw invalid('friend 须是好友的公钥（ed25519:…）');
     if (!target || typeof target !== 'object' || target.kind !== PROTOCOL || typeof target.id !== 'string' || !target.id) throw invalid(`target 须是一条 ${PROTOCOL} 记录的 { kind, id }`);
     const entry = await targetOf(target);
@@ -793,7 +830,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     if (!me.bound.has(friend)) throw invalid('这位不是已绑定好友通道的好友');
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
     const at = { owner: entry.owner, provider: entry.plugin, kind: target.kind, id: target.id };
-    const fields = { holder: { machine: me.machine }, grantee: friend, granteePerson: me.bound.get(friend), target: at, createdAt: now(), ...(scope ? { restrict: scope } : {}) };
+    const fields = { holder: { machine: me.machine }, grantee: friend, granteePerson: me.bound.get(friend), target: at, createdAt: now(), ...(scope ? { restrict: scope } : {}), ...(updates ? { update: true } : {}) };
     // 给回已有的有效授权时，状态与 grants.list 一样按目标此刻的实况（离线就是 target_offline），只是不做 exec 探测。
     const liveCheck = await targetCheck({ target: at }, me, { live: true }).catch(() => ({ entry: null, problem: 'target_unreachable' }));
     // 新授出的：不归此前的失效管（与写入同一个串行操作里标上）。
@@ -810,6 +847,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
       if (entry.local !== true && await machineOffline(entry.owner)) throw fail('target_offline', `没有授出仅限目录的范围，目标机探测没通过（${REASONS.target_offline}）`);
       await probe(target, scope);
     }
+    if (updates) await probeUpdate(target);
     // 探测期间别处又授出了同一条：复用还是新建在 store 的同一个串行操作里定，给回的是实际生效的那一行，范围不同照样报已存在。
     const added = await store.addGrant(fields, pendingEnd, { request, respond });
     if (added.mismatch) throw alreadyGranted(added.entry);
@@ -826,20 +864,26 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     return flights.run(request, () => restrictNow(input, request));
   }
 
-  async function restrictNow({ grant: id, restrict }, request) {
+  async function restrictNow({ grant: id, restrict, update }, request) {
     const prior = request && await store.findRequest(request);
     if (prior) return prior.outcome;
     const scope = scopeOf(restrict), row = await store.getGrant(id);
     if (!row) throw fail('not_found', `没有授权 ${id}`);
     const gone = () => fail('invalid_state', '这条授权已撤销或已失效，不能改范围');
     if (row.revokedAt !== undefined || pendingEnd(row)) throw gone();
+    // 不写 `update`（旧版页面）：改成仅限目录就不再包含，还是整台机器的照原样。
+    const updates = updateOf(update ?? (scope ? false : row.update === true), scope);
     const me = await identity(), check = await targetCheck(row, me, { live: true });
+    if (updates && !row.update) {
+      if (check.problem) throw fail(check.problem, `没有改范围，目标机没有通过核对（${REASONS[check.problem]}）`);
+      await probeUpdate(row.target);
+    }
     if (scope) {
       if (check.problem) throw fail(check.problem, `没有改范围，目标机探测没通过（${REASONS[check.problem]}）`);
       checkFits(row.holder.machine, row.grantee, check.entry, scope);
       await probe(row.target, scope);
     }
-    const set = await store.setRestrict(id, scope, pendingEnd, { request, respond: one => describe(one, me, check) });
+    const set = await store.setRestrict(id, scope, pendingEnd, { request, update: updates, respond: one => describe(one, me, check) });
     if (!set.ok) throw set.code === 'not_found' ? fail('not_found', `没有授权 ${id}`) : gone();
     if (!set.replayed) await settle(id);
     return set.outcome;
@@ -885,7 +929,7 @@ export function createHolder(coda, { store, signRpc, retractRpc, onAccord, pages
     // `granteePerson`：授予时这位好友是不是个人作者（null 是当时宿主还不写）；`target.owner`：目标实际所在的持有机（本机作网关授出别台的就是那台）。
     return { grant: row.id, friend: row.grantee, granteePerson: row.granteePerson ?? null,
       target: { kind: row.target.kind, id: row.target.id, name: target?.spec?.name ?? null, owner: row.target.owner },
-      createdAt: row.createdAt, ...(row.restrict ? { restrict: row.restrict } : {}), ...(row.revokedAt === undefined ? {} : { revokedAt: row.revokedAt }), status };
+      createdAt: row.createdAt, ...(row.restrict ? { restrict: row.restrict } : {}), ...(row.update ? { update: true } : {}), ...(row.revokedAt === undefined ? {} : { revokedAt: row.revokedAt }), status };
   }
 
   async function list() {

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 更新机器：把一台可远程执行的机器（自己空间的，或好友授来的）的 Coda 后端或已装插件更新到最新。先查有什么可更新，在会话里出一张卡片写明
+     哪台、更新什么、从哪个版本到哪个版本，本人点「更新」才更新，再等到真实结局。版本在确认之后变了就不更新，重新查、重新出卡。
+     卡片的字段由 coda:fields 传入，所以一开始就归用户，任何一层的 Agent 都不能代答。
+     结果 result：done、failed、unknown（结果未知，不会自动重发）、cancelled（本人没有同意）、nothing（没有可更新的）。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/remote-exec" id="update-machine-definitions">
+  <process id="update-machine" name="更新机器" isExecutable="true" coda:inline="true" coda:title="更新机器：{{inputs.target}}">
+    <extensionElements>
+      <coda:input name="target" required="true" description="要更新的远程执行机器：机器名、记录 ID 或 coda:// 地址；好友授来的也可以" />
+      <coda:input name="what" required="true" description="更新什么：backend（Coda 后端，更新后那台后端会重启）或 plugins（全部已装的外部插件）；两样都要就先后各发起一次，先 backend" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-check" sourceRef="start" targetRef="check" />
+    <scriptTask id="check" name="查可更新的版本" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:env name="TARGET" value="=inputs.target" />
+        <coda:env name="WHAT" value="=inputs.what" />
+        <coda:output name="result" />
+        <coda:output name="reason" />
+        <coda:output name="id" />
+        <coda:output name="name" />
+        <coda:output name="input" />
+        <coda:output name="fields" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/update-machine.mjs" check</script>
+    </scriptTask>
+    <sequenceFlow id="checked" sourceRef="check" targetRef="found" />
+    <exclusiveGateway id="found" default="to-stopped" />
+    <sequenceFlow id="to-ask" sourceRef="found" targetRef="ask"><conditionExpression>=check.result = "ask"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-stopped" sourceRef="found" targetRef="stopped" />
+
+    <userTask id="ask" name="确认更新机器" coda:assignee="user" coda:status="等你确认更新 {{check.name}}">
+      <documentation>机器：{{check.name}}
+
+点「更新」后才开始。更新后端时那台机器的后端会重启，连接会短暂断开。</documentation>
+      <extensionElements>
+        <coda:fields value="=check.fields" />
+        <coda:choice id="update" name="更新" primary="true" fields="" />
+        <coda:choice id="cancel" name="不更新" fields="note" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="asked" sourceRef="ask" targetRef="answered" />
+    <exclusiveGateway id="answered" default="declined" />
+    <sequenceFlow id="confirmed" sourceRef="answered" targetRef="update"><conditionExpression>=ask.choice = "update"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="declined" sourceRef="answered" targetRef="cancelled" />
+
+    <scriptTask id="update" name="更新" scriptFormat="bash" coda:checkout="false" coda:timeout="35" coda:status="正在更新 {{check.name}}">
+      <extensionElements>
+        <coda:env name="ID" value="=check.id" />
+        <coda:env name="NAME" value="=check.name" />
+        <coda:env name="INPUT" value="=check.input" />
+        <coda:output name="result" />
+        <coda:output name="message" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/update-machine.mjs" update</script>
+    </scriptTask>
+    <sequenceFlow id="updated" sourceRef="update" targetRef="ended" />
+    <exclusiveGateway id="ended" default="to-done" />
+    <sequenceFlow id="changed" sourceRef="ended" targetRef="check"><conditionExpression>=update.result = "changed"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-done" sourceRef="ended" targetRef="done" />
+
+    <endEvent id="done"><extensionElements>
+      <coda:output name="result" value="=update.result" />
+      <coda:output name="message" value="=update.message" />
+    </extensionElements></endEvent>
+    <endEvent id="stopped"><extensionElements>
+      <coda:output name="result" value="=check.result" />
+      <coda:output name="message" value="没有更新。{{check.reason}}" />
+    </extensionElements></endEvent>
+    <endEvent id="cancelled"><extensionElements>
+      <coda:output name="result" value="cancelled" />
+      <coda:output name="message" value="用户没有同意更新 {{check.name}}，什么也没做。{{ask.values.note}}" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>

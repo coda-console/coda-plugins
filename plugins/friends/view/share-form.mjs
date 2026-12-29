@@ -271,7 +271,7 @@ export function createShareForm(env) {
   // 这张表单或叠在它上面的有写在途（含结果不明的这笔在后台重试、查回）时不换掉此刻的表单：在途的草稿与它的结果原样留着，给回 null。
   function open({ mode = 'grant', friend = null, type = null, resource = null, row = null, notice = null, trigger }) {
     if (!dialogs.canShow(dialog, true)) return null;
-    f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
+    f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole', update: row ? row.raw?.update === true : true,
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] }, catalogGen: 0, problem: null, notice,
       entry: null, busy: false, succeeded: false, edited: false, held: null, model: row?.type === 'model' ? modelDraft(models.scopedModels(row.raw) ?? []) : null };
     // 列出授权的管理机可以没有好友直连。开表时兼作直连入口的，不能在这条连接消失后改走别台。
@@ -502,6 +502,9 @@ export function createShareForm(env) {
         option('dirs', '仅限目录', canDirs ? 'TA 的命令只能读写下面列出的目录（外加系统运行所需的只读路径和本次专用的临时目录）；家目录里其余文件的内容、~/.ssh、Coda 数据读写不到'
           : `需要目标机是 macOS 并有 /usr/bin/sandbox-exec${target.os ? `（这台是 ${target.os}）` : ''}`, !canDirs)),
       f.exec.mode === 'whole' ? h('p', { class: 'warn-box' }, `整台机器：TA 能以 ${user ?? '目标机后端所在的系统用户'} 的身份在这台机器上读写任何这个账号能碰到的文件、执行任何命令。`) : null,
+      f.exec.mode === 'whole' ? h('div', { class: 'opts' }, h('label', { class: 'opt' },
+        h('input', { type: 'checkbox', checked: f.exec.update, disabled: locked(), onchange: e => { edit(); f.exec.update = e.target.checked; f.problem = null; update(); } }),
+        h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, '包含更新'), h('span', { class: 'g-sub' }, 'TA 能把这台机器的 Coda 后端与已装插件更新到最新版。每次由 TA 自己确认，不会问你；更新后端时会重启')))) : null,
       f.dirEditor?.node);
   }
 
@@ -540,6 +543,7 @@ export function createShareForm(env) {
     if (!type) return { problem: '先选一个资源' };
     if (type === 'agent') { const bad = labelProblem(f.label); if (bad) return { problem: bad, label: true }; }
     let restrict = null;
+    const updates = type === 'exec' && f.exec.mode === 'whole' && f.exec.update;
     if (type === 'exec' && f.exec.mode === 'dirs') {
       const check = dirProblems(f.exec.dirs);
       if (!check.ok) return { problem: check.form ?? '目录有要改的地方，见各行的提示' };
@@ -560,7 +564,7 @@ export function createShareForm(env) {
     // （页面共用的授权表 env.grantTable，经它授出、改范围的那台一定读过）；改名经列出这一行的那台转给持有机，看它的 agents.list 给这一行标的。
     if (f.mode === 'restrict') {
       const member = memberById(f.row.revokeTargetMachine);
-      return member ? { type, member, operation: 'grants.restrict', input: { grant: f.row.grantId, restrict }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined,
+      return member ? { type, member, operation: 'grants.restrict', input: { grant: f.row.grantId, restrict, ...(restrict ? {} : { update: updates }) }, scope: scopeSummary(restrict, updates), wait: restrict || updates ? PROBE_WAIT_MS : undefined,
         autoRetry: env.grantTable(member.id)?.idempotentRequests === true }
         : { problem: '签发这条授权的电脑不在这个视图里' };
     }
@@ -618,7 +622,7 @@ export function createShareForm(env) {
         autoRetry: r.raw.gateway === member.id && r.raw.idempotentRequests === true };
     }
     // 远程执行的目录可能读自别台（第一台授权表没确认健康时改经下一台授出），以实际经它授出的那台自己的 grants.list 为准。
-    return { type, member, operation: 'grants.grant', input: { friend: authorOf(friend), target: { kind: MACHINE_KIND, id: r.id }, ...(restrict ? { restrict } : {}) }, scope: scopeSummary(restrict), wait: restrict ? PROBE_WAIT_MS : undefined,
+    return { type, member, operation: 'grants.grant', input: { friend: authorOf(friend), target: { kind: MACHINE_KIND, id: r.id }, ...(restrict ? { restrict } : {}), ...(updates ? { update: true } : {}) }, scope: scopeSummary(restrict, updates), wait: restrict || updates ? PROBE_WAIT_MS : undefined,
       autoRetry: env.grantTable(member.id)?.idempotentRequests === true };
   }
   // 确认栏此刻的内容（对象、资源、持有机、权限）。
