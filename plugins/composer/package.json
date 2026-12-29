@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令与 Ultra",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "16.2.1",
+  "version": "16.3.0",
   "categories": [
     "工作流程"
   ],
@@ -36,11 +36,11 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "coda": 68
+    "coda": 112
   },
   "main": "main.mjs",
   "dependencies": {
-    "@coda-console/protocol": "6.105.0"
+    "@coda-console/protocol": "6.107.0"
   },
   "activationEvents": [
     "onStartupFinished"
@@ -49,6 +49,12 @@
     "configuration": {
       "title": "输入框模式",
       "properties": {
+        "composer.developmentWorkflows": {
+          "title": "启用旧版开发流程",
+          "type": "boolean",
+          "default": true,
+          "description": "开启时提供本插件的需求交付（deliver）、监督开发（develop）、契约开发（develop-contract）等开发工作流及开场开工说明；在已切换至新开发流程插件（如 canon）的目录或机器上关掉后，仅保留交接、子会话、! 命令与 Ultra 四种输入框模式。"
+        },
         "composer.templates": {
           "title": "模板",
           "description": "进入 Ultra 时可选的名单，一行一个执行者：同一个模板名的几行是一个模板，排第一的模板是进入时的默认。默认没有模板，执行者名单为空时沿用当前会话的 Agent 和模型。",
@@ -109,7 +115,7 @@
         }
       }
     },
-    "instructions": "合入默认分支前，每需求 workflow_run 带 confirm: true，message 写需求，开工再改。多仓环境均从入口开 deliver，inputs 给 title、environmentMode（小修 simple，监督 develop）、expected（目录空格分隔）；成员带 delivery 不再确认。单仓用 simple 或 develop（给 title）。",
+    "instructions": { "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/instructions.mjs\"" },
     "composerModes": [
       {
         "id": "handoff",

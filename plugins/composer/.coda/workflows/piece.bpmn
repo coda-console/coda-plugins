@@ -6,7 +6,7 @@
      合入结果带上是否带问题放行、理由、未关闭的必须修与退回次数，交回需求运行。不装机、不部署、不跑合并前检查。BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="piece-definitions" targetNamespace="https://coda.pub/plugins/composer">
-  <process id="piece" name="块" isExecutable="true" coda:title='="块：" + inputs.title'>
+  <process id="piece" name="块" isExecutable="true" coda:enabled="=vars.composer.developmentWorkflows" coda:title='="块：" + inputs.title'>
     <extensionElements>
       <coda:input name="branch" label="需求分支" type="string" required="true" description="这一块合进的需求分支名，执行者从它的 head 开工" />
       <coda:input name="base" label="目标分支" type="string" required="true" description="需求最后合进的分支；跟上目标分支的块把 origin/&lt;它&gt; 合并进来" />
