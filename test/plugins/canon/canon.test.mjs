@@ -198,11 +198,12 @@ test('要不要本人批准：两种写法的理由、说不清的地方、去�
   assert.deepEqual(ask(), { base: baseSha, head, items: [], unknown: [] });
   const reasons = outputs => { const { items, unknown } = ask({ approval: [item('guard', baseSha, outputs)] }); return [items, unknown.map(text => text.replace('检查 guard（运行 guard）：', ''))]; };
   for (const [outputs, items, unknown = []] of [
-    [{ approvalReason: '' }, []], [{ approvalReason: '[]' }, []], [{ ownerDecisions: '' }, []], [{ ownerDecisions: '[]' }, []],
+    [{ approvalReason: '' }, []], [{ approvalReason: '[]' }, []], [{ ownerDecisions: '[]' }, []], [{ approvalReason: '', ownerDecisions: '[]' }, []],
+    [{ ownerDecisions: '' }, [], ['ownerDecisions 不是合法 JSON']], [{ approvalReason: '甲', ownerDecisions: '' }, ['甲'], ['ownerDecisions 不是合法 JSON']], [{ ownerDecisions: '{}' }, [], ['ownerDecisions 不是 JSON 字符串数组']],
     [{ approvalReason: '改了 门禁\n\u0007第二行\u202e' }, ['改了 门禁 第二行']], [{ approvalReason: '{"a":1}' }, ['{"a":1}']], [{ approvalReason: 'null' }, ['null']],
     [{ approvalReason: '["甲","乙","甲"]', ownerDecisions: '["丙","乙"]' }, ['甲', '乙', '丙']],
     [{ approvalReason: ' \n ' }, [], ['approvalReason 只有空白']], [{ approvalReason: 3 }, [], ['approvalReason 不是字符串']], [{ approvalReason: ['甲'] }, [], ['approvalReason 不是字符串']],
-    [{ approvalReason: '["甲",3,""]' }, ['甲'], ['approvalReason 第 2 项不是非空文字']], [{ ownerDecisions: '一句话' }, [], ['ownerDecisions 不是 JSON 字符串数组']],
+    [{ approvalReason: '["甲",3,""]' }, ['甲'], ['approvalReason 第 2 项不是非空文字']], [{ ownerDecisions: '一句话' }, [], ['ownerDecisions 不是合法 JSON']],
   ]) assert.deepEqual(reasons(outputs), [items, unknown], JSON.stringify(outputs));
   const [[long]] = reasons({ approvalReason: '字'.repeat(201) }), [[full]] = reasons({ approvalReason: '字'.repeat(200) });
   assert.deepEqual([[...long].length, long.endsWith('…'), full], [200, true, '字'.repeat(200)]);
@@ -235,9 +236,23 @@ test('要不要本人批准：两种写法的理由、说不清的地方、去�
   assert.deepEqual(unknown({ approval: [item('theirs', baseSha, none, others), item('guard', baseSha, none)] }), []);
   // 没声明结束输出的流程，宿主给的是 {}：approval 必须写出结论，另两批可以不写；两个键写了一个就行。
   assert.deepEqual(unknown({ approval: [item('guard', baseSha)] }), ['检查 guard（运行 guard）：缺少 approvalReason 结束输出']);
-  assert.deepEqual(unknown({ approval: [item('guard', baseSha, { ownerDecisions: '' })], check: [item('ci', head, {}, { inputs: {} })], premerge: [item('late', head, {}, { inputs: {} })] }), []);
+  assert.deepEqual(unknown({ approval: [item('guard', baseSha, { ownerDecisions: '[]' })], check: [item('ci', head, {}, { inputs: {} })], premerge: [item('late', head, {}, { inputs: {} })] }), []);
   assert.match(unknown({ check: [item('ci', baseSha)] })[0], /不是待合并的提交/);
   assert.match(unknown({ premerge: [item('late', head, {}, { state: 'failed' })] })[0], /没有成功结束（failed）/);
+  // 三批都一样：批次与运行记录里都没有 outputs 这个对象是说不清；有对象、只是没写这两个键的 check 与 premerge 是未上报，不拦。
+  for (const [key, commit] of [['approval', baseSha], ['check', head], ['premerge', head]]) for (const missing of [undefined, null, 'x', []]) {
+    const lost = { ...item('lost', commit), outputs: missing };
+    records.lost.outputs = missing;
+    assert.deepEqual(unknown({ [key]: [lost] }), ['检查 lost（运行 lost）：缺少结束输出 outputs'], `${key}：${JSON.stringify(missing)}`);
+    records.lost.outputs = key === 'approval' ? none : {};
+    assert.deepEqual(unknown({ [key]: [lost] }), [], `${key}：批次没带，记录里有`);
+  }
+  assert.deepEqual(unknown({ check: [item('ci', head)] }, id => id === 'ci' ? null : records[id]), ['检查 ci（运行 ci）：读不到运行记录，核对不了它查的是哪个提交']);
+  // 整批没有成功：成功的那几条给出的理由照收，失败的写明；一条都没发起的只说整批，不说没有配置。
+  item('told', baseSha, { approvalReason: '改了门禁' }); item('broke', baseSha, {}, { state: 'failed', outputs: undefined });
+  const called = ['told', 'broke'].map(id => ({ workflow: id, runId: id, state: records[id].state })), part = ask({ approval: called, approvalFailed: true, approvalError: '其中一条失败' });
+  assert.deepEqual([part.items, part.unknown], [['改了门禁'], ['目标分支的保护检查（approval）没有成功：其中一条失败', '检查 broke（运行 broke）：缺少结束输出 outputs', '检查 broke（运行 broke）：运行没有成功结束（failed）']]);
+  assert.deepEqual(unknown({ approval: [], approvalFailed: true }), ['目标分支的保护检查（approval）没有成功']);
   const stale = ask({ approval: [item('guard', sha('d'), { approvalReason: '改了门禁' })] });
   assert.deepEqual([stale.items, stale.unknown.length], [['改了门禁'], 1]);
   // 批次里没带结束输出的，从运行记录里读；记录里也没有就是没给理由，提交仍要对得上。

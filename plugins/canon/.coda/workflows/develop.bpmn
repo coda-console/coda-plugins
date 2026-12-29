@@ -230,7 +230,7 @@ PR：{{pr.url}}
 
     <!-- 保护检查：流程定义与脚本都取自目标分支当前提交，待验提交只当数据交给它。
          任一步没成功，先由 *-failed 记下这一轮失败再往下走：宿主不清步骤上一轮的结果，不能只看 approval-check.runs 有没有。「核对版本」据此记成说不清，出批准卡。
-         目标分支在保护检查之后又前进了，「核对版本」、自动签署与合并前都会回到这里重跑，不用主 Agent 改代码。 -->
+         目标分支在这之后又前进了，「核对版本」、自动签署与合并前都会发现，不再自动签署，出批准卡。 -->
     <scriptTask id="approval-base" name="读目标分支的提交" scriptFormat="bash" coda:timeout="5" coda:retry="2">
       <extensionElements>
         <coda:output name="sha" />
@@ -301,7 +301,6 @@ PR：{{pr.url}}
     <exclusiveGateway id="after-ready" name="版本没变吗" default="ready-sign" />
     <sequenceFlow id="ready-fix" sourceRef="after-ready" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=ready.route = "fix"</conditionExpression></sequenceFlow>
     <sequenceFlow id="ready-delivered" sourceRef="after-ready" targetRef="delivered"><conditionExpression xsi:type="tFormalExpression">=ready.route = "ready"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="ready-approval" sourceRef="after-ready" targetRef="approval-base"><conditionExpression xsi:type="tFormalExpression">=ready.route = "approval"</conditionExpression></sequenceFlow>
     <sequenceFlow id="ready-sign" sourceRef="after-ready" targetRef="joiners" />
 
     <!-- 交付的成员到此成功结束：不批准、不合并、不跑合并后流程，都归 canon/deliver。要交新版本就在同一交付下重新发起，推到同一条远端分支、沿用同一个 PR。 -->
@@ -327,7 +326,6 @@ PR：{{pr.url}}
     <exclusiveGateway id="after-sign" name="谁来签署" default="sign-approve" />
     <sequenceFlow id="sign-auto" sourceRef="after-sign" targetRef="approval"><conditionExpression xsi:type="tFormalExpression">=sign.route = "auto"</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-page" sourceRef="after-sign" targetRef="configure"><conditionExpression xsi:type="tFormalExpression">=sign.route = "page"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="sign-approval" sourceRef="after-sign" targetRef="approval-base"><conditionExpression xsi:type="tFormalExpression">=sign.route = "approval"</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-approve" sourceRef="after-sign" targetRef="approve" />
     <userTask id="configure" name="选择合并后流程" coda:assignee="user">
       <documentation>{{sign.body}}</documentation>
@@ -382,7 +380,6 @@ PR：{{pr.url}}
     <sequenceFlow id="merge-fix" sourceRef="after-merge" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=merge.route = "fix"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-resign" sourceRef="after-merge" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=merge.route = "sign"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-checks" sourceRef="after-merge" targetRef="github-checks"><conditionExpression xsi:type="tFormalExpression">=merge.route = "checks"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="merge-recheck" sourceRef="after-merge" targetRef="approval-base"><conditionExpression xsi:type="tFormalExpression">=merge.route = "approval"</conditionExpression></sequenceFlow>
     <sequenceFlow id="merge-sync" sourceRef="after-merge" targetRef="sync-local" />
 
     <!-- 宿主快进本机托管克隆：跳过或出错都不影响已完成的合并，结果写进结束输出。 -->

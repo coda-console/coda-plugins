@@ -28,15 +28,12 @@ const clean = () => isClean(state);
 const noted = answer => String(answer?.note ?? '').trim();
 // 交回修改时写的说明，留给核验者对照。这一步被重跑时不重复记。
 const notesWith = answer => { const text = noted(answer); return text && text !== state.notes.at(-1) ? [...state.notes, text] : state.notes; };
-// 自动签署只认对着目标分支此刻的提交跑过的保护检查。
-const baseHeld = pr => Boolean(state.approvalBase) && pr.baseTip === state.approvalBase && state.approvalNeeds?.base === state.approvalBase;
-const movedText = () => `目标分支 ${state.base} 在保护检查之后又前进了`;
-// 目标分支前进了：回去对着最新的提交重跑保护检查。同一个提交至多 3 次，一直追不上就交机主决定。
-const RECHECKS = 3;
-function recheck() {
-  const count = state.rechecked?.head === state.head ? state.rechecked.count : 0;
-  if (count < RECHECKS) save({ rechecked: { head: state.head, count: count + 1 } });
-  return count < RECHECKS;
+// 目标分支自检查后已前进：项目检查、合并前检查与保护检查都没看过新的目标分支，这一轮不再自动签署，由机主决定。
+// 记在这一轮推送上：之后因别的原因重跑保护检查、读到新的提交，也不算没前进过；交了新提交、全部检查重跑才重新算。
+function moved(tip) {
+  const { approvalBase, approvalNeeds, pushedSeq } = state;
+  if (approvalBase && !(tip === approvalBase && approvalNeeds.base === approvalBase)) save({ movedSeq: pushedSeq });
+  return state.movedSeq === pushedSeq ? `目标分支 ${state.base} 自检查后已前进` : '';
 }
 // 每次交回改动是一轮推送：pushSeq 是现在这一轮，pushedSeq 是已推上去并落盘的那一轮。从已推的往下数，记这一步被重跑也还是同一轮。
 const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
@@ -188,16 +185,20 @@ switch (action) {
     break;
   }
   // 保护规则取自目标分支此刻的提交：PR 在自己的提交里删改它们，这次执行的仍是目标分支上的那一版。
-  case 'approval-base':
+  case 'approval-base': {
     git('fetch', '--quiet', 'origin', `refs/heads/${state.base}`);
-    save({ approvalBase: git('rev-parse', 'FETCH_HEAD'), approvalFailure: '' });
-    output('sha', state.approvalBase);
+    const sha = git('rev-parse', 'FETCH_HEAD'), { approvalBase: last, approvalSeq, pushedSeq } = state;
+    save({ approvalBase: sha, approvalSeq: pushedSeq, approvalFailure: '', approvalCalled: [], ...approvalSeq === pushedSeq && last && last !== sha && { movedSeq: pushedSeq } });
+    output('sha', sha);
     break;
-  // 这一轮的保护检查没有成功。没读到目标分支的，连上一轮的提交也不留。
-  case 'approval-failed':
-    save({ ...env.STEP === 'approval-base' && { approvalBase: '' }, approvalFailure: lastFailure(env.STEP).error || '读不到失败的原因' });
+  }
+  // 这一轮的保护检查没有成功：记下原因与这一批已经发起的子运行，成功的那几条给出的理由不能丢。没读到目标分支的，连上一轮的提交也不留。
+  case 'approval-failed': {
+    const { error, called } = lastFailure(env.STEP), read = env.STEP === 'approval-base';
+    save({ ...read && { approvalBase: '' }, approvalFailure: error || '读不到失败的原因', approvalCalled: read ? [] : called.map(({ run, workflow, state }) => ({ workflow, runId: run, state })) });
     break;
-  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支又前进了就回去重跑保护检查，冲突才交回。交付的成员在这里交出合格凭据，运行随即成功结束，批准与合并归交付。
+  }
+  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，但不再自动签署；冲突才交回。交付的成员在这里交出合格凭据，运行随即成功结束，批准与合并归交付。
   case 'gate': {
     const { project } = self('run', { run: runId }), taken = followers(project, state.pr);
     if (taken) fail(`PR ${state.pr} 已被进行中的 pull-request 运行接管：${taken}。先处理它（流程不会替你取消），再从这一步恢复。`);
@@ -209,14 +210,13 @@ switch (action) {
       output('route', 'fix');
       break;
     }
-    // 这一轮失败过就不看 APPROVAL_RUNS：那是上一轮留下的。原因写上卡，不能当作没有理由。
-    const approvalError = state.approvalFailure, moved = !approvalError && pr.baseTip !== state.approvalBase;
-    if (moved && recheck()) { output('route', 'approval'); break; }
-    const approval = approvalError ? null : json('APPROVAL_RUNS'), check = json('CHECK_RUNS'), premerge = json('PREMERGE_RUNS');
-    const needs = ownerDecisions({ base: state.base, baseSha: state.approvalBase, head: state.head, approval, check, premerge, approvalError },
+    // 这一轮失败过就不看 APPROVAL_RUNS：那是上一轮留下的，改看这一轮已经发起的子运行。原因写上卡，不能当作没有理由。
+    const approvalError = state.approvalFailure, approval = approvalError ? state.approvalCalled : json('APPROVAL_RUNS'), check = json('CHECK_RUNS'), premerge = json('PREMERGE_RUNS');
+    const needs = ownerDecisions({ base: state.base, baseSha: state.approvalBase, head: state.head, approval, check, premerge, approvalFailed: Boolean(approvalError), approvalError },
       run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, plugin: found.plugin, commit: found.spec.commit, inputs: found.spec.inputs, outputs: found.status.outputs }; });
-    if (moved) needs.unknown.push(movedText());
     save({ approvalNeeds: needs });
+    const late = moved(pr.baseTip);
+    if (late) { needs.unknown.push(late); save(); }
     if (!delivery) { output('route', 'sign'); break; }
     const { repo, number, url } = parsePrUrl(state.pr), { mainPath, wordDeviations, counterexamples, waived } = state.verify;
     const ran = runs => (runs ?? []).map(({ workflow, runId, state }) => ({ workflow, runId, state }));
@@ -232,10 +232,10 @@ switch (action) {
     const options = json('JOINERS', []), policy = currentPolicy(), pages = pagesOf(options);
     const blocked = [!clean() && '核验后还有没解的原话偏离或反例', ...decisionBlocks(state.approvalNeeds),
       ticked(options, defaults(options)).missing.length && `默认勾选的合并后流程要你填字（${missingText(ticked(options, defaults(options)).missing)}）`].filter(Boolean);
-    if (policy?.until && !blocked.length) {
-      if (baseHeld(viewPr(state.pr))) { output('route', 'auto'); break; }
-      if (recheck()) { output('route', 'approval'); break; }
-      blocked.push(movedText());
+    if (policy?.until) {
+      const late = moved(viewPr(state.pr).baseTip);
+      if (late) blocked.push(late);
+      if (!blocked.length) { output('route', 'auto'); break; }
     }
     if (state.sign?.head !== state.head || state.sign.digest !== env.DIGEST) save({ sign: { head: state.head, digest: env.DIGEST, pages: [] } });
     const next = pages.length > 1 ? state.sign.pages.length : pages.length;
@@ -283,8 +283,9 @@ switch (action) {
     if (drift.length) fail(`PR ${state.pr} 与批准的不符，没有合并：${drift.join('；')}`);
     if (queued(before)) fail(state.mergingHead === state.head ? `PR ${state.pr} 已在合并队列里或开了自动合并：等 GitHub 合并后恢复运行，会从这一步核实。` : `PR ${state.pr} 在流程之外开了自动合并或进了合并队列，没有合并：先在 GitHub 取消，再恢复运行。`);
     // 签署不在（作废后中断、重跑这一步）或不是这个提交的：重新签署，绝不直接合并。
-    // 自动签署后可能隔了很久：策略到期或清掉就重新签署（这时会出批准卡）；GitHub 检查变红或又在跑，就回到检查门禁再等一次，没过照常交回修改；目标分支又前进了，就重跑保护检查。机主本人批准的不受后两样影响。
-    const lapse = state.approval?.head !== state.head ? 'sign' : state.approval.by !== 'merge-policy' ? '' : !currentPolicy()?.until ? 'sign' : checksProblem(state.pr) ? 'checks' : baseHeld(before) ? '' : recheck() ? 'approval' : 'sign';
+    // 自动签署后可能隔了很久：策略到期或清掉就重新签署（这时会出批准卡）；GitHub 检查变红或又在跑，就回到检查门禁再等一次，没过照常交回修改；目标分支自检查后已前进，就作废签署、出批准卡。机主本人批准的不受后两样影响。
+    const late = state.approval?.by === 'merge-policy' && moved(before.baseTip);
+    const lapse = state.approval?.head !== state.head ? 'sign' : state.approval.by !== 'merge-policy' ? '' : !currentPolicy()?.until ? 'sign' : checksProblem(state.pr) ? 'checks' : late ? 'sign' : '';
     if (lapse) { save({ approval: null }); output('route', lapse); break; }
     save({ mergingHead: state.head });
     const done = spawnSync('gh', ['pr', 'merge', state.pr, '--repo', parsePrUrl(state.pr).repo, `--${mergeMethod()}`, '--match-head-commit', state.head, '--delete-branch'], { encoding: 'utf8', env: ownEnv() });
