@@ -11,16 +11,18 @@ const PAGE = 100, READ = 200;
 /** `invalid_input`（太大等）重试也没用，跳过；其余失败抛出，由调用方稍后再来。 */
 export function createCarry(coda) {
   // carried：目录里已有的搬运记录 ID；cursors：群 → 日志里已处理到哪。
-  const carried = new Set(), cursors = new Map();
+  // reset 换一份新的；读写各自固定开始时那份，reset 之前发起、之后才结束的不碰新的。
+  const fresh = () => ({ carried: new Set(), cursors: new Map() });
+  let state = fresh();
   return {
-    reset() { carried.clear(); cursors.clear(); },
+    reset() { state = fresh(); },
 
     /**
      * 读本人 `root` 的搬运记录，没见过的按群交给 `take(group, 原件[])`；它答各条的 status，待决的下次再交。记录新的在前，平时读到整页都见过就停；
      * 别的机器离线后补上来的可能排在后面，`full` 时读完全部。
      */
     async read(root, take, { full }) {
-      const fresh = new Map(), seen = new Set();
+      const { carried } = state, fresh = new Map(), seen = new Set();
       let cursor;
       do {
         const page = await coda.query(ACCORD, 'records', { kind: CARRY_KIND, author: root, limit: READ, ...(cursor ? { cursor } : {}) });
@@ -35,14 +37,19 @@ export function createCarry(coda) {
         if (seen.has(cursor) || (met && !full)) break;
         seen.add(cursor);
       } while (cursor);
+      // 一个群收不下（如坏日志没能移走、读盘出错）不耽误别的群；这个群的都不记为已处理，抛出第一个错，由调用方稍后重读。
+      let failure = null;
       for (const [group, records] of fresh) {
-        const statuses = await take(group, records);
+        let statuses;
+        try { statuses = await take(group, records); } catch (e) { failure ??= e; continue; }
         records.forEach((record, index) => { if (statuses[index] !== 'pending') carried.add(record.id); });
       }
+      if (failure) throw failure;
     },
 
     /** 把群 `group` 日志里目录还没有的事件写成搬运记录；`exportEvents` 见 group-store.mjs。 */
     async write(root, group, exportEvents, going) {
+      const { carried, cursors } = state;
       for (;;) {
         const page = await exportEvents(group, { after: cursors.get(group), limit: PAGE });
         for (const record of page.events) {

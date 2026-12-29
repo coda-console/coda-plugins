@@ -125,15 +125,30 @@ test('申请结案后重启：清掉中断写入的私钥副本，旧申请不�
   assert.ok(!(await readFile(path, 'utf8')).includes(request.recipientPrivateKey));
 });
 
-test('重放遇到完整的损坏行必须报错，保留后面的历史供恢复', async () => {
-  const stateDir = await fresh(), { records } = chain();
-  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
-  const path = join(groupDir(stateDir), 'events.ndjson'), lines = (await readFile(path, 'utf8')).split('\n');
-  for (const broken of ['{oops', JSON.stringify(records[0]), JSON.stringify({ receivedAt: T0 }), JSON.stringify({ receivedAt: -1, record: records[0] }), JSON.stringify({ receivedAt: T0, record: { ...records[0], body: { ...records[0].body, title: '篡改' } } })]) {
-    const damaged = lines.toSpliced(1, 0, broken).join('\n');
-    await fsp.writeFile(path, damaged);
-    await assert.rejects(createGroupStore(stateDir, SELF).info(GROUP), /第 2 行损坏/);
-    assert.equal(await readFile(path, 'utf8'), damaged);
+test('重放边界：非法 JSON（没有 state.json、首行认不出群）、缺 receivedAt、缺 create 的 text、签名者公钥不合法，都把整个目录原样移进旁路目录、不列出，原群从空状态起', async t => {
+  const { records } = chain(), line = record => `${JSON.stringify({ receivedAt: T0, record })}\n`, good = records.map(line).join('');
+  const text = records.find(record => record.body.type === 'text');
+  const cases = [
+    ['非法 JSON', `{oops\n${good}`],
+    ['缺 receivedAt', `${good}${JSON.stringify({ record: text })}\n`],
+    ['缺 create 的 text', line(text)],
+    ['签名者公钥不合法', `${line({ ...records[0], cert: { key: 'bad' } })}${good}`],
+  ];
+  const errors = t.mock.method(console, 'error', () => {});
+  for (const [name, bytes] of cases) {
+    const stateDir = await fresh(), base = join(stateDir, 'roots', digest(SELF), 'groups-v2'), aside = join(stateDir, 'roots', digest(SELF), 'groups-v2.discarded');
+    await mkdir(groupDir(stateDir), { recursive: true });
+    await fsp.writeFile(join(groupDir(stateDir), 'events.ndjson'), bytes);
+    errors.mock.resetCalls();
+    const store = createGroupStore(stateDir, SELF);
+    assert.deepEqual(await store.groups(), [], name);
+    const moved = await fsp.readdir(aside);
+    assert.equal(moved.length, 1, name);
+    assert.ok(moved[0].startsWith(`${digest(GROUP)}.`), name);
+    assert.equal(await readFile(join(aside, moved[0], 'events.ndjson'), 'utf8'), bytes, `${name}：原样在旁路目录`);
+    assert.deepEqual(await fsp.readdir(base), [], `${name}：原目录已移走`);
+    assert.equal(errors.mock.callCount(), 1, `${name}：记一行`);
+    assert.equal((await store.info(GROUP)).size, 0, `${name}：原群从空状态起`);
   }
 });
 

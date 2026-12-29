@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import fsp, { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { ACCORD, groupNetwork, invite, until, signGroupEvent } from './group-network-host.mjs';
+import { over } from './interaction-fixtures.mjs';
 
 const names = async (node, group) => (await node.engine.getGroup(group)).members.map(one => one.author).sort();
 const keyOf = (node, group) => `${node.root}:${group}`;
 const publishes = async (node, group) => Object.hasOwn(await node.sessions(), keyOf(node, group));
 const ledger = node => createGroupStore(node.dir, node.root);
+const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
 
 const carryEvent = (node, record) => node.coda.call({ kind: ACCORD, id: 'local' }, 'publish',
   { kind: CARRY_KIND, id: record.id, body: { v: 1, record }, audience: [], expectAuthor: node.root });
@@ -116,4 +121,96 @@ test('在没有好友通道的那台上退群：另一台随之停下，并替�
   await air.engine.leaveGroup(group);
   await until(async () => (await names(bob, group)).join() === bob.root, 'bob 看到退群');
   await until(() => net.pipes(mini, bob) === 0, 'mini 与 bob 的长读断开');
+});
+
+test('Air 建的群经搬运落盘到 mini；Air 离线、搬运记录清空后只重启 mini，群与同一条签名 create 从 mini 磁盘恢复，Air 回来后两台互通', async t => {
+  const { net, air, mini } = await people(t), { group } = await air.engine.createGroup({ title: '验收' });
+  await air.engine.sendText(group, '重启前');
+  await until(async () => (await mini.texts(group)).includes('重启前'), 'mini 经搬运收到');
+  await mini.settled();
+  const carried = air.publishes.find(one => one.kind === CARRY_KIND && one.body.record.body.type === 'create' && one.body.record.body.group === group).body.record;
+  const path = join(mini.dir, 'roots', digest(mini.root), 'groups-v2', digest(group), 'events.ndjson');
+  const onDisk = async () => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const creates = async () => (await onDisk()).filter(line => line.record.body.type === 'create');
+  const before = await creates();
+  assert.equal(before.length, 1);
+  assert.ok(Number.isSafeInteger(before[0].receivedAt));
+  assert.deepEqual([before[0].record.id, before[0].record.sig], [carried.id, carried.sig], 'mini 落盘的是 Air 签的那条 create');
+
+  // 断掉搬运来源：Air 停机离线，目录里的搬运记录也清空，mini 重启后只剩本机磁盘。
+  await air.stop();
+  net.offline(air);
+  net.carries.clear();
+  await mini.stop();
+  await mini.start();
+  await mini.settled();
+  assert.deepEqual((await mini.engine.listGroups()).map(one => [one.group, one.title, one.active]), [[group, '验收', true]]);
+  assert.equal(await ledger(mini).has(group, eventHash(carried)), true);
+  assert.deepEqual(await creates(), before);
+  assert.deepEqual(await mini.texts(group), ['重启前']);
+  assert.ok([...net.carries.values()].every(({ from }) => from === mini), '重启后的搬运记录只来自 mini 自己');
+
+  net.online(air);
+  await air.start();
+  await mini.engine.sendText(group, 'mini 重启后说');
+  await until(async () => (await air.texts(group)).includes('mini 重启后说'), 'Air 收到 mini 的');
+  await air.engine.sendText(group, 'Air 回来说');
+  await until(async () => (await mini.texts(group)).includes('Air 回来说'), 'mini 收到 Air 的');
+});
+const groupDir = (node, group) => join(node.dir, 'roots', digest(node.root), 'groups-v2', digest(group));
+
+test('启动时有一个坏群目录：插件照常激活，健康群与单聊照常，坏群不投影，原目录整个移进旁路目录、文件原样', async t => {
+  const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
+  const { group: healthy } = await air.engine.createGroup({ title: '健康' });
+  await air.engine.sendText(healthy, '健康群的话');
+  await until(async () => (await mini.texts(healthy)).includes('健康群的话'), 'mini 经搬运收到');
+  // 坏群只有 text、缺 create，连同 state.json 放进 mini 的群目录。
+  const nonce = randomBytes(16).toString('hex'), broken = deriveGroupId(air.root, air.machine, nonce);
+  const create = await signGroupEvent(air, { group: broken, type: 'create', nonce, title: '坏' }, net.clock.now());
+  const text = await signGroupEvent(air, { group: broken, type: 'text', termHash: eventHash(create), text: '坏群的话' }, net.clock.now() + 1);
+  await mini.stop();
+  const dir = groupDir(mini, broken), files = { 'events.ndjson': `${JSON.stringify({ receivedAt: net.clock.now(), record: text })}\n`, 'state.json': `${JSON.stringify({ v: 2, group: broken })}\n` };
+  await mkdir(dir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) await fsp.writeFile(join(dir, name), content);
+  const errors = t.mock.method(console, 'error', () => {});
+
+  await mini.start();
+  await mini.settled();
+  await mini.service.settled();
+  const aside = join(mini.dir, 'roots', digest(mini.root), 'groups-v2.discarded'), moved = await fsp.readdir(aside);
+  assert.equal(moved.length, 1);
+  assert.ok(moved[0].startsWith(`${digest(broken)}.`));
+  for (const [name, content] of Object.entries(files)) assert.equal(await readFile(join(aside, moved[0], name), 'utf8'), content, `${name} 原样在旁路目录`);
+  await assert.rejects(fsp.stat(dir), { code: 'ENOENT' });
+  const logged = errors.mock.calls.map(call => call.arguments.join(' ')).filter(line => line.includes(broken));
+  assert.equal(logged.length, 1);
+  assert.ok(logged[0].includes(dir) && logged[0].includes(join(aside, moved[0])) && logged[0].includes('第 1 行损坏'), logged[0]);
+
+  assert.deepEqual((await mini.engine.listGroups()).map(one => one.group), [healthy]);
+  const published = async group => await publishes(air, group) || await publishes(mini, group);
+  await until(() => published(healthy), '健康群照常投影');
+  assert.equal(await published(broken), false, '坏群不投影');
+  await mini.engine.sendText(healthy, 'mini 照常发');
+  await until(async () => (await air.texts(healthy)).includes('mini 照常发'), 'Air 收到');
+  await chat.say(bob, 'bob 单聊', mini);
+  await chat.say(mini, 'mini 单聊', bob);
+});
+
+test('坏群目录移走后，经本人另一台的搬运记录在原路径补回，照常投影', async t => {
+  const { net, air, mini } = await people(t, { sessions: true }), { group } = await air.engine.createGroup({ title: '要补回的' });
+  await air.engine.sendText(group, '补回的话');
+  await until(async () => (await mini.texts(group)).includes('补回的话'), 'mini 经搬运收到');
+  await mini.stop();
+  const path = join(groupDir(mini, group), 'events.ndjson'), bad = `{坏\n${await readFile(path, 'utf8')}`;
+  await fsp.writeFile(path, bad);
+  t.mock.method(console, 'error', () => {});
+
+  await mini.start();
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group), 'mini 补回群');
+  assert.deepEqual(await mini.texts(group), ['补回的话']);
+  const types = (await readFile(path, 'utf8')).trim().split('\n').map(one => JSON.parse(one).record.body.type);
+  assert.ok(types.includes('create') && types.includes('text'), '原路径重新落盘');
+  const aside = join(mini.dir, 'roots', digest(mini.root), 'groups-v2.discarded'), [moved] = await fsp.readdir(aside);
+  assert.equal(await readFile(join(aside, moved, 'events.ndjson'), 'utf8'), bad, '坏原件留在旁路目录');
+  await until(async () => await publishes(air, group) || await publishes(mini, group), '照常投影');
 });
