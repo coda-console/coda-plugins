@@ -13,11 +13,11 @@ const doc = { createElement: tag => {
 const ui = { busy: false, prepared: null, settingsOpen: false };
 const buttons = nodes => nodes.filter(node => node.tag === 'button');
 
-test('菜单：会话、控制面、收起、设置都渲染出带 act 的按钮，设置展开一行提示', () => {
+test('菜单：会话、收起、设置都渲染出带 act 的按钮，设置展开一行提示', () => {
   const world = { pendingCount: 2, threads: [{ id: 't1', title: '一个会话', running: true, needsAction: false }], project: { status: 'ready', id: 'p', missingControl: true, notEmpty: false } };
   const nodes = listNodes(doc, 'menu', world, ui);
-  assert.deepEqual(buttons(nodes).map(node => [node.dataset.act, node.dataset.id]), [['thread', 't1'], ['control', undefined], ['tuck', undefined], ['settings', undefined]]);
-  assert.equal(nodes.filter(node => node.tag === 'div').length, 1, '没开控制面的提示行');
+  assert.deepEqual(buttons(nodes).map(node => [node.dataset.act, node.dataset.id]), [['thread', 't1'], ['tuck', undefined], ['settings', undefined]]);
+  assert.deepEqual(nodes.filter(node => node.tag === 'div').map(node => node.textContent), ['2 项操作等你批准：在发起它的会话里，或在信箱里', '这个目录没有开启「控制面」插件，去它的环境页打开']);
   const open = listNodes(doc, 'menu', world, { ...ui, settingsOpen: true });
   assert.ok(open.some(node => node.textContent === '前往 Coda → 设置 → 插件 → 空间管家'));
 });
@@ -49,16 +49,16 @@ test('准备面板：未决前一个按钮，忙碌时只剩禁用的「正在�
   assert.deepEqual(shown(null), [['prepare', '准备管家目录']]);
   const busy = listNodes(doc, 'prepare', {}, { ...ui, busy: true, prepared: { kind: 'unknown', text: '旧的' } });
   assert.deepEqual(busy.map(node => [node.tag, node.disabled, node.textContent]), [['button', true, '正在准备…']], '在途只有一个禁用按钮，没有别的出口');
-  assert.deepEqual(shown({ kind: 'open' }), [['note', 'note', '已排进控制面待签：要你本人签署后才会创建管家目录。'], ['control', '去控制面签署']], '送达不是批准');
-  assert.deepEqual(shown({ kind: 'reused', force: true }).map(row => row[0]), ['note', 'control', 'prepare']);
+  assert.deepEqual(shown({ kind: 'open' }), [['note', 'note', '已提交：你在 Coda 的信箱里批准后才会创建管家目录。'], ['close', '知道了']], '送达不是批准');
+  assert.deepEqual(shown({ kind: 'reused', force: true }).map(row => row[0]), ['note', 'close', 'prepare']);
   assert.equal(shown({ kind: 'reused', force: true })[2][1], '重新发起', '复用了旧提议：可以重新发起');
   const unknown = shown({ kind: 'unknown', text: '等了很久没有回音', force: false });
-  assert.deepEqual(unknown.map(row => row[0]), ['note', 'control', 'prepare'], '先核对、后重试');
-  assert.deepEqual(unknown.slice(1), [['control', '去控制面核对'], ['prepare', '核对并重试准备']], '重试的按钮写明是重试准备');
-  assert.equal(unknown[0][2], '结果不明（等了很久没有回音）：可能已经排进控制面待签，请先去控制面核对。「核对并重试准备」会先查待签：有可复用的就沿用那一条；'
-    + '读不到待签就不提议；目录仍缺且没有可复用的，会向控制面提交一条新的待签提议。只有你本人在控制面签署后才会创建管家目录。');
-  assert.match(unknown[0][2], /目录仍缺且没有可复用的，会向控制面提交一条新的待签提议/, '点之前就知道可能新提一条');
-  assert.match(unknown[0][2], /只有你本人在控制面签署后才会创建管家目录/, '提议不是批准');
+  assert.deepEqual(unknown.map(row => row[0]), ['note', 'close', 'prepare'], '先核对、后重试');
+  assert.deepEqual(unknown.slice(1), [['close', '知道了'], ['prepare', '核对并重试准备']], '重试的按钮写明是重试准备');
+  assert.equal(unknown[0][2], '结果不明（等了很久没有回音）：可能已经提交，请先看 Coda 的信箱。「核对并重试准备」会先查待签：有可复用的就沿用那一条；'
+    + '读不到待签就不提议；目录仍缺且没有可复用的，会提交一条新的待签提议。只有你本人在信箱里批准后才会创建管家目录。');
+  assert.match(unknown[0][2], /目录仍缺且没有可复用的，会提交一条新的待签提议/, '点之前就知道可能新提一条');
+  assert.match(unknown[0][2], /只有你本人在信箱里批准后才会创建管家目录/, '提议不是批准');
   assert.doesNotMatch(unknown[0][2], /没有待签/, '读不到待签不说成没有待签');
   assert.deepEqual(shown({ kind: 'rejected', text: '没有权限', force: false }), [['note', 'note err', '控制面拒绝了：没有权限。可以重试。'], ['prepare', '准备管家目录']]);
   assert.deepEqual(shown({ kind: 'error', text: '没发出去', force: false }), [['note', 'note err', '没发出去'], ['prepare', '准备管家目录']]);

@@ -12,14 +12,14 @@ export const el = (doc, tag, props = {}, ...children) => {
 const row = (doc, label, tag, act, dataset = {}) => el(doc, 'button', { dataset: { act, ...dataset } }, el(doc, 'span', { textContent: label }),
   tag ? el(doc, 'span', { className: `tag${tag.alert ? ' alert' : ''}`, textContent: tag.text }) : null);
 
-// 准备面板按上一次的结果（rules.js 的 preparedOutcome）显示：提议只是排进控制面待签，签署前不会创建目录。
+// 准备面板按上一次的结果（rules.js 的 preparedOutcome）显示：提议只是进了待签，在 Coda 的信箱里批准前不会创建目录。
 const PREPARED = {
-  open: () => ({ note: '已排进控制面待签：要你本人签署后才会创建管家目录。', control: '去控制面签署' }),
-  reused: () => ({ note: '控制面里已有一条待签的提议，签署后才会创建管家目录；它若已被拒，可以重新发起。', control: '去控制面签署', again: '重新发起' }),
-  unconfirmed: () => ({ note: '上次提议的状态尚未确认，请先去控制面核对。若已被拒，可以重新发起。', control: '去控制面核对', again: '重新发起' }),
-  // 重试走的是同一个准备：可能向控制面提交新的待签提议，点之前要写明。
-  unknown: out => ({ note: `结果不明（${out.text}）：可能已经排进控制面待签，请先去控制面核对。「核对并重试准备」会先查待签：有可复用的就沿用那一条；`
-    + '读不到待签就不提议；目录仍缺且没有可复用的，会向控制面提交一条新的待签提议。只有你本人在控制面签署后才会创建管家目录。', err: true, control: '去控制面核对', again: '核对并重试准备' }),
+  open: () => ({ note: '已提交：你在 Coda 的信箱里批准后才会创建管家目录。', seen: true }),
+  reused: () => ({ note: '信箱里已有一条同样的待签，你批准后才会创建管家目录；它若已被拒，可以重新发起。', seen: true, again: '重新发起' }),
+  unconfirmed: () => ({ note: '上次提议的状态尚未确认，请先看 Coda 的信箱。若已被拒，可以重新发起。', seen: true, again: '重新发起' }),
+  // 重试走的是同一个准备：可能提交新的待签提议，点之前要写明。
+  unknown: out => ({ note: `结果不明（${out.text}）：可能已经提交，请先看 Coda 的信箱。「核对并重试准备」会先查待签：有可复用的就沿用那一条；`
+    + '读不到待签就不提议；目录仍缺且没有可复用的，会提交一条新的待签提议。只有你本人在信箱里批准后才会创建管家目录。', err: true, seen: true, again: '核对并重试准备' }),
   rejected: out => ({ note: `控制面拒绝了：${out.text}。可以重试。`, err: true, again: '准备管家目录', primary: true }),
   error: out => ({ note: out.text, err: true, again: '准备管家目录', primary: true }),
 };
@@ -29,12 +29,10 @@ export function listNodes(doc, panel, world, ui) {
   if (panel === 'prepare') {
     if (ui.busy) return [el(doc, 'button', { className: 'primary', disabled: true, textContent: '正在准备…', dataset: { act: 'prepare' } })];
     const shown = ui.prepared ? PREPARED[ui.prepared.kind](ui.prepared) : { again: '准备管家目录', primary: true };
-    const disabled = Boolean(ui.prepared?.opening);
     return [
       shown.note ? el(doc, 'div', { className: shown.err ? 'note err' : 'note', textContent: shown.note }) : null,
-      ui.prepared?.openError ? el(doc, 'div', { className: 'note err', textContent: `打开控制面失败：${ui.prepared.openError}` }) : null,
-      shown.control ? el(doc, 'button', { className: 'primary', disabled, textContent: shown.control, dataset: { act: 'control' } }) : null,
-      shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', disabled, textContent: shown.again, dataset: { act: 'prepare' } }) : null,
+      shown.seen ? el(doc, 'button', { className: 'primary', textContent: '知道了', dataset: { act: 'close' } }) : null,
+      shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', textContent: shown.again, dataset: { act: 'prepare' } }) : null,
     ].filter(Boolean);
   }
   if (panel === 'unknown') return [
@@ -55,7 +53,7 @@ export function listNodes(doc, panel, world, ui) {
   return [
     ...model.threads.map(each => row(doc, each.title, each.needsAction ? { text: '等你', alert: true } : each.running ? { text: '在跑' } : null, 'thread', { id: each.id })),
     model.threads.length ? el(doc, 'hr') : null,
-    row(doc, '控制面', model.control ? { text: model.control, alert: model.control !== '?' } : null, 'control'),
+    model.waiting ? el(doc, 'div', { className: 'note', textContent: model.waiting }) : null,
     row(doc, '收起到边缘', null, 'tuck'),
     row(doc, '设置', null, 'settings'),
     ui.settingsOpen ? el(doc, 'div', { className: 'note', textContent: model.settingsHint }) : null,

@@ -21,8 +21,8 @@ description: 空间管家会话的行为准则：在管家目录里现场核查�
 
 1. 先 `control_console_protocols` 确认该写操作存在、标为写、输入格式，再读出现值。
 2. 用 `control_console_invoke` 提议，一律传 `mode: "propose"`，写一行 `reason` 给用户看；不复用限时授权直接执行，也不要为单次小事去申请授权。
-3. 返回 `pending` 是预期结果，不是失败，也不要轮询或换方式重做：告诉用户去「控制面」页批准，结束本轮。客户端本机协议（`executor` 为 `client`）在对应端的控制面页原地点「在本机执行」。
-4. 用户批准后再读回核对；被拒、`forbidden`、`timeout` 都如实转述，结果不确定就先现查。
+3. 返回 `pending` 是预期结果，不是失败，也不要轮询或换方式重做：答复带 `runId` 时，本会话里已经有一张给用户的卡片，请用户在卡片上批准；没带的（如 `executor` 为 `client` 的本机操作）请用户在 Coda 的信箱里处理。说完结束本轮。
+4. 卡片批准或拒绝后，结果自动送回本会话；完成的再读回核对；被拒、`forbidden`、`timeout` 都如实转述，结果不确定就先现查。
 5. 批准、拒绝、授权卡、密文都只由用户本人处理，不代答，不用 shell 或别的工具绕开权限与安全边界。
 
 ## 3. 重活移交目标项目的独立根会话
@@ -31,8 +31,8 @@ description: 空间管家会话的行为准则：在管家目录里现场核查�
 
 1. 先确认明确的目标机器与项目（现查，别猜）。
 2. 用 `control_console_invoke` 发起 `coda/project@1` 的 `create-thread`，同样传 `mode: "propose"`，拉起独立根会话。
-3. 返回 `pending`：明确告诉用户去「控制面」页批准，结束本轮。
-4. 用户批准后经 `actions` 读回 `completed`，`result.reference` 是裸 `coda://threads/<id>` 地址：用 `result.title` 与 `result.reference` 拼成可点击的 Markdown 链接 `[result.title](result.reference)`（即 `[<标题>](coda://threads/<id>)`）交给用户，让用户点进去。
+3. 返回 `pending`：明确告诉用户在本会话的卡片上批准，结束本轮。
+4. 批准后结果送回本会话，`output` 是新会话的 JSON（也可经 `actions` 读回的 `result`）；其中的 `reference` 是裸 `coda://threads/<id>` 地址：用 `title` 与 `reference` 拼成可点击的 Markdown 链接 `[title](reference)`（即 `[<标题>](coda://threads/<id>)`）交给用户，让用户点进去。
 5. 说明：独立根会话上下文与本会话隔离，不会自动回报；需要结果请用户在那边看。
 
 ## 4. 短会话收口

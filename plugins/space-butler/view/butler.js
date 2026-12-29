@@ -213,7 +213,7 @@ $('send').addEventListener('click', submit);
 $('restore').addEventListener('click', restore);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
 
-// 准备管家目录：每个结果都解锁。排进待签（新排或复用）就打开控制面、面板留着说明要本人签署；拒绝、没发起与结果不明各自说明，可以重试。
+// 准备管家目录：每个结果都解锁。排进待签（新排或复用）就说明要本人在信箱里批准；拒绝、没发起与结果不明各自说明，可以重试。
 // 只认这块面板上在途的那一次：面板已关（目录已就绪）、或之后重开过的，迟到的回复与超时一律不碰。
 const preparing = prepareFlow({
   send: async message => { if (await coda.postMessage(message) === false) throw new Error('页面与插件的连接已断开'); },
@@ -223,32 +223,13 @@ const preparing = prepareFlow({
     ui.busy = false; ui.force = outcome.force === true;
     if (outcome.kind === 'done') { close(); return; }
     ui.prepared = outcome;
-    if (outcome.kind === 'open' || outcome.kind === 'reused') openControl({ manual: false });
-    else renderPanel();
+    renderPanel();
   },
 });
 function prepare() {
-  if (ui.busy || ui.prepared?.opening) return;
+  if (ui.busy) return;
   ui.busy = true; renderPanel();
   preparing.start(ui.force);
-}
-
-// 打开控制面只禁用本轮的按钮，不锁面板。退出或换面板后，旧回执不再生效。
-async function openControl({ manual }) {
-  const result = ui.prepared;
-  if (result.opening) return;
-  result.opening = true;
-  result.openError = null;
-  renderPanel();
-  try {
-    await coda.open({ plugin: 'control', view: 'page' });
-  } catch (error) {
-    result.openError = error?.message || (typeof error === 'string' && error) || '请稍后重试';
-  }
-  if (ui.panel !== 'prepare' || ui.prepared !== result) return;
-  result.opening = false;
-  if (manual && !result.openError) close();
-  else renderPanel();
 }
 
 $('list').addEventListener('click', event => {
@@ -259,8 +240,7 @@ $('list').addEventListener('click', event => {
   else if (act === 'retry') { close(); locate(); }
   else if (act === 'select') { bridge.send({ type: 'selectProject', id }); close(); }
   else if (act === 'thread') { coda.open(`coda://threads/${id}`).catch(warn); close(); }
-  else if (act === 'control' && ui.panel === 'prepare') openControl({ manual: true });
-  else if (act === 'control') { coda.open({ plugin: 'control', view: 'page' }).catch(warn); close(); }
+  else if (act === 'close') close();
   else if (act === 'tuck') { close(); tuck(boot.butler, desk()); }
   else if (act === 'settings') { ui.settingsOpen = !ui.settingsOpen; renderPanel(); }
 });
