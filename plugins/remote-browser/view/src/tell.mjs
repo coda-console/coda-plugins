@@ -3,20 +3,20 @@ export const SETTLED = 2000;
 const TITLE = 80;
 const ADDRESS = 300;
 const TAIL = 100;
+const LONG = 16;
 
 const flat = text => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 // 能解的百分号编码解开，解不了的原样留着。
 const decoded = text => text.replace(/(%[\da-f]{2})+/gi, run => { try { return decodeURIComponent(run); } catch { return run; } });
-// 像令牌的参数值：连写 16 个字以上、没有空白，不看是数字、字母还是汉字。长的中文搜索词因此也丢标题：宁可少说。
-const token = value => /^\S{16,}$/u.test(value);
 
-// 标题里有没有地址上要去掉的那部分（网页常把参数写进标题）：查询串或片段整段，或者其中某个像令牌的参数值。
-// 三个字以内的不比：#1、#/ 这样的到处都有，比了会丢掉正常的标题。
+// 标题里有没有地址上要去掉的那部分（网页常把参数写进标题）：查询串或片段整段（超过三个字；#1、#/ 到处都有），
+// 或者标题里连写的 LONG 个字在那部分里也有，不管是哪个参数、露出多少。令牌、票据有这么长；搜索词、页码、视频号一般短得多，标题照常保留。
 function echoes(title, at) {
+  const runs = title.split(' ').flatMap(word => [...word].map((_, i, all) => all.slice(i, i + LONG)).filter(run => run.length === LONG).map(run => run.join('')));
   return [at.search.slice(1), at.hash.slice(1)].some(part => {
-    const values = part.split('&').map(pair => pair.slice(pair.indexOf('=') + 1)).filter(value => token(decoded(value)));
-    // 表单里的 + 是空格：整段照着换了再比一次；单个值不换：+ 连起来的长搜索词，不会对上带空格的标题。
-    return [part, decoded(part.replaceAll('+', ' ')), ...values].some(piece => [piece, decoded(piece)].map(flat).some(form => form.length > 3 && title.includes(form)));
+    // 网页读到的样子：原样、百分号解开（+ 留着，或当空格）、URLSearchParams 的（坏字节是 U+FFFD）。
+    const read = [part, decoded(part), decoded(part.replaceAll('+', ' ')), [...new URLSearchParams(part)].flat().join(' ')].map(flat);
+    return read.some(each => each.length > 3 && title.includes(each) || runs.some(run => each.includes(run)));
   });
 }
 
@@ -72,11 +72,12 @@ export class Teller {
   }
   #say() {
     const session = this.#beside(), text = this.#line, place = this.#place;
-    if (!session || !this.#acted || this.#said.get(session) === place) return;
-    // 发出去就记下：还没答时回到上一页也要说。
-    this.#said.set(session, place);
+    if (!session || !this.#acted || this.#said.get(session)?.place === place) return;
+    // 发出去就记下：还没答时回到上一页也要说。每次一个新对象，迟到的拒绝清不掉后来的记录。
+    const mine = { place };
+    this.#said.set(session, mine);
     // 旧版 Coda 没有这个操作、好友打开的页面不给调：说不成就算了，不重试；那一页不算说过，下次停稳照说。
     Promise.resolve(this.#coda.call({ kind: 'coda/thread@1', id: session }, 'tell', { text, key: 'page' }))
-      .catch(() => { if (this.#said.get(session) === place) this.#said.delete(session); });
+      .catch(() => { if (this.#said.get(session) === mine) this.#said.delete(session); });
   }
 }

@@ -955,14 +955,14 @@ test('被拒的那一页不算说过：再打开照说，不自动重试；还�
   const stay = async page => { tell.see(page); t.mock.timers.tick(SETTLED); await settle(); };
   tell.act();
   await stay(A);
-  replies[0].resolve({ told: true });
   await stay(B);
   // B 还没答：回到 A 要再说一次。
   await stay(A);
   assert.deepEqual(asked, [SAID_A, SAID_B, SAID_A]);
-  // 迟到的拒绝不影响后来说过的那一页。
-  replies[1].reject(new Error('超时'));
+  // 迟到的拒绝不影响后来说过的那一页，同一页的上一次也一样。
   replies[2].resolve({ told: true });
+  replies[1].reject(new Error('超时'));
+  replies[0].reject(new Error('超时'));
   await settle();
   tell.see(B); tell.see(A); t.mock.timers.tick(SETTLED); await settle();
   assert.equal(asked.length, 3);
@@ -991,6 +991,12 @@ test('标题里回显了地址上去掉的参数：整个不用标题，只说�
   assert.equal(line('验证码 a1b2c3d4e5f6g7h8 已发送', 'https://a.example/v?lang=zh&token=a1b2c3d4e5f6g7h8'), bare('/v'));
   assert.equal(line('登录 syntheticAlphabetOnlySecretValue', 'https://a.example/echo?code=syntheticAlphabetOnlySecretValue'), bare('/echo'));
   assert.equal(line('登录 synthetic秘密Key123456789', 'https://a.example/mixed?code=synthetic%E7%A7%98%E5%AF%86Key123456789'), bare('/mixed'));
+  const ticket = `%FF${[...'ABCDEFGHIJKLMNOP'].map(c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).join('')}`;
+  assert.equal(line('\uFFFDABCDEFGHIJKLMNOP', `https://a.example/t?ticket=${ticket}`), bare('/t'));
+  assert.equal(line('密钥 k9 Qm2/Zr7pLx4Tn8w==', 'https://a.example/k?key=k9+Qm2/Zr7pLx4Tn8w=='), bare('/k'));
+  // 跳转网址里嵌着的，和只露出一截的。
+  assert.equal(line('跳转 abcdefghijklmnopqrst', 'https://a.example/go?next=https%3A%2F%2Fb.example%2Fx%3Ftoken%3Dabcdefghijklmnopqrst'), bare('/go'));
+  assert.equal(line('授权码 4Ab9XkQ2mN7pLs8T…', 'https://a.example/cb?code=4Ab9XkQ2mN7pLs8TvW3yZ6'), bare('/cb'));
   // 16 个字以上、没有空格的中文搜索词也算：宁可少说。
   assert.equal(line('如何在苹果电脑上安装最新的开发工具包 - 搜索', 'https://a.example/search?q=如何在苹果电脑上安装最新的开发工具包'), bare('/search'));
   assert.equal(line('欢迎 eyJhbGciOi.J9x8y7z6', 'https://a.example/cb#access_token=eyJhbGciOi.J9x8y7z6&state=1'), bare('/cb'));
