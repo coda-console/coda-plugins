@@ -1136,15 +1136,15 @@ const TAIL = 100;
 const flat = text => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 // 能解的百分号编码解开，解不了的原样留着。
 const decoded = text => text.replace(/(%[\da-f]{2})+/gi, run => { try { return decodeURIComponent(run); } catch { return run; } });
-// 像令牌的参数值：连写 16 个以上可见 ASCII 字符。中文的长搜索词没有空格，但不算。
-const token = value => /^[!-~]{16,}$/.test(value);
+// 像令牌的参数值：连写 16 个字以上、没有空白，不看是数字、字母还是汉字。长的中文搜索词因此也丢标题：宁可少说。
+const token = value => /^\S{16,}$/u.test(value);
 
 // 标题里有没有地址上要去掉的那部分（网页常把参数写进标题）：查询串或片段整段，或者其中某个像令牌的参数值。
 // 三个字以内的不比：#1、#/ 这样的到处都有，比了会丢掉正常的标题。
 function echoes(title, at) {
   return [at.search.slice(1), at.hash.slice(1)].some(part => {
     const values = part.split('&').map(pair => pair.slice(pair.indexOf('=') + 1)).filter(value => token(decoded(value)));
-    // 表单里的 + 是空格：整段照着换了再比一次；单个值不换，+ 连起来的长搜索词才不会当成令牌。
+    // 表单里的 + 是空格：整段照着换了再比一次；单个值不换：+ 连起来的长搜索词，不会对上带空格的标题。
     return [part, decoded(part.replaceAll('+', ' ')), ...values].some(piece => [piece, decoded(piece)].map(flat).some(form => form.length > 3 && title.includes(form)));
   });
 }

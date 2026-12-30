@@ -990,16 +990,19 @@ test('标题里回显了地址上去掉的参数：整个不用标题，只说�
   // 单个像令牌的参数值：查询串里的、片段里的，原样的和解码后的。
   assert.equal(line('验证码 a1b2c3d4e5f6g7h8 已发送', 'https://a.example/v?lang=zh&token=a1b2c3d4e5f6g7h8'), bare('/v'));
   assert.equal(line('登录 syntheticAlphabetOnlySecretValue', 'https://a.example/echo?code=syntheticAlphabetOnlySecretValue'), bare('/echo'));
+  assert.equal(line('登录 synthetic秘密Key123456789', 'https://a.example/mixed?code=synthetic%E7%A7%98%E5%AF%86Key123456789'), bare('/mixed'));
+  // 16 个字以上、没有空格的中文搜索词也算：宁可少说。
+  assert.equal(line('如何在苹果电脑上安装最新的开发工具包 - 搜索', 'https://a.example/search?q=如何在苹果电脑上安装最新的开发工具包'), bare('/search'));
   assert.equal(line('欢迎 eyJhbGciOi.J9x8y7z6', 'https://a.example/cb#access_token=eyJhbGciOi.J9x8y7z6&state=1'), bare('/cb'));
   assert.equal(line('密钥 k9+Qm2/Zr7pLx4Tn8w==', 'https://a.example/k?key=k9%2BQm2%2FZr7pLx4Tn8w%3D%3D'), bare('/k'));
   assert.equal(line('密钥 k9%2BQm2%2FZr7pLx4Tn8w', 'https://a.example/k?a=1&key=k9%2BQm2%2FZr7pLx4Tn8w'), bare('/k'));
 });
 
-test('正常的标题照常保留：搜索词，带空白、非 ASCII 或短的参数值出现在标题里不算', () => {
+test('正常的标题照常保留：搜索词，带空白或短于 16 个字的参数值出现在标题里不算', () => {
   const kept = (title, url, address) => assert.equal(line(title, url), `用户在远程浏览器里打开着「${title}」：${address}`);
   kept('天气 - 搜索', 'https://s.example/search?q=%E5%A4%A9%E6%B0%94&form=QBLH', 'https://s.example/search');
   kept('how to bake sourdough in 2026 - Search', 'https://s.example/search?q=how+to+bake+sourdough+in+2026&hl=en', 'https://s.example/search');
-  kept('如何在苹果电脑上安装最新的开发工具包 - 搜索', 'https://s.example/search?q=如何在苹果电脑上安装最新的开发工具包', 'https://s.example/search');
+  kept('如何在苹果电脑上安装开发工具包 - 搜索', 'https://s.example/search?q=如何在苹果电脑上安装开发工具包', 'https://s.example/search');
   kept('localization - 百科', 'https://w.example/s?term=localization&n=2', 'https://w.example/s');
   kept('订单 20261230', 'https://shop.example/o?id=20261230&from=list#detail', 'https://shop.example/o');
   kept('坏的编码也不出错', 'https://a.example/x?q=%E4%zz#%', 'https://a.example/x');
