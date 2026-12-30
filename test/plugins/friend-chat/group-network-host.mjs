@@ -38,7 +38,8 @@ import { GROUP_EVENT_KIND, canonicalJson, eventId } from '../../../plugins/frien
 import { sealFriendInviteEnvelope } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { GROUP_SYNC } from '../../../plugins/friend-chat/lib/group-constants.mjs';
-import { ENDPOINT_KIND, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
+import { ENDPOINT_KIND } from '../../../plugins/friend-chat/lib/group-endpoint.mjs';
+import { startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { manualClock, SESSION, START } from './host.mjs';
 import { MAX_ROUTE_EDGES } from '../../../plugins/friend-chat/lib/group-routing.mjs';
@@ -405,10 +406,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
-   * `lib` 是这一端装的插件（`{ startGroupEngine, startService }`，缺省本版；旧版的见 old-modules.mjs），停下后改 `node.lib` 再起就是升级或退回；
    * 给了 `sameRoot`（另一端）就是同一空间里同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；给了 `seed`，两把钥匙由 `<seed>/root`、`<seed>/machine` 定死。
    */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed, lib = { startGroupEngine, startService } } = {}) => {
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed } = {}) => {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(seed && `${seed}/root`), machine: keypair(seed && `${seed}/machine`) };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
@@ -418,7 +418,6 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     node.machineId = randomUUID();
     // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
-    node.lib = lib;
     node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: [...manifest.contributes.protocols, ...(sessions ? [SESSION_PROTOCOL] : [])] }, settings,
       records: [{ kind: 'coda/machine@1', id: node.machineId, owner: TEST_OWNER, spec: { name } }, ...(typeof elsewhere === 'function' ? elsewhere(node) : elsewhere)] });
     node.handlers = new Map();
@@ -509,8 +508,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     };
     node.start = async () => {
       const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-      node.engine = await node.lib.startGroupEngine(coda, timing);
-      if (sessions) node.service = await node.lib.startService(coda, { ...timing, groups: node.engine });
+      node.engine = await startGroupEngine(coda, timing);
+      if (sessions) node.service = await startService(coda, { ...timing, groups: node.engine });
       return node;
     };
     node.stop = async () => {
@@ -552,7 +551,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         scope: SCOPE, expires: clock.now() + 24 * HOUR, recipientPublicKey: request.body.recipientPublicKey });
       return { envelope, plaintext };
     };
-    node.texts = async group => (await node.engine.readMessages(group, { limit: 100 })).messages.map(message => message.text);
+    node.texts = async group => (await node.engine.messages.readMessages(group, { limit: 100 })).messages.map(message => message.text);
     nodes.set(name, node);
     t.after(async () => { await node.stop(); node.host.close(); await rm(node.dir, { recursive: true, force: true }); });
     return node.start();
@@ -587,10 +586,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
 /** `from` 邀请好友 `to` 入群，`to` 收到邀请后同意，直到 `from` 看到它入群。 */
 export async function invite(from, to, group) {
-  await from.engine.inviteFriend(group, from.friend(to));
-  await until(async () => (await to.engine.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
-  await to.engine.acceptInvite(group);
-  await until(async () => (await from.engine.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
+  await from.engine.membership.inviteFriend(group, from.friend(to));
+  await until(async () => (await to.engine.membership.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
+  await to.engine.membership.acceptInvite(group);
+  await until(async () => (await from.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
 }
 
 /** 绕过引擎取时，用指定时间签一条真实的群事件。 */

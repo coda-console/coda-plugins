@@ -92,7 +92,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
   let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null, needIngest = true;
 
-  const storeOf = groups?.directStore ?? (root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); });
+  const storeOf = groups?.attachments.directStore ?? (root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); });
   // 同步与 post 的写库、写记录一个接一个。
   const exclusive = run => { const result = queue.then(run); queue = result.catch(() => {}); return result; };
   const avatarOf = author => coda.pointer(AVATAR, `ed25519/${hexOf(author)}.png`, { mime: 'image/png' });
@@ -143,7 +143,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     for (const [conv, peer] of byConv) {
       if (!provide) return;
       if (batches.has(peer)) await store.ingestAll(batches.get(peer), peer);
-      groups?.directRead(conv, selfRoot, batches.has(peer));
+      groups?.attachments.directRead(conv, selfRoot, batches.has(peer));
     }
   }
 
@@ -162,11 +162,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     // 展示名按本机身份、当前好友与历史会话的全部对端一起算：同昵称且尾号相撞时向左加位。
     // 本机的群：在籍的，或已退出但本地有过文本消息的（不因历史发言此刻都被拉黑隐藏而撤下）。
     const groupRoot = groups?.selfRoot() ?? null, listed = [];
-    if (groupRoot) for (const info of await groups.listGroups()) {
-      if (info.active || info.history) listed.push({ ...info, head: await groups.head(info.group) });
+    if (groupRoot) for (const info of await groups.membership.listGroups()) {
+      if (info.active || info.history) listed.push({ ...info, head: await groups.messages.head(info.group) });
     }
     // 本人几台机器都有这些群，只由其中一台发布会话。
-    const claimed = groups?.claimSessions ? await groups.claimSessions(listed.map(one => one.group), provide) : null;
+    const claimed = groups ? await groups.membership.claimSessions(listed.map(one => one.group), provide) : null;
     const titles = identityTitles([...roots, ...state.peers.friends.map(friend => friend.author), ...[...headsOf.values()].flatMap(heads => [...heads.keys()]),
       ...listed.flatMap(one => one.members.map(member => member.author))]);
     for (const [root, heads] of headsOf) {
@@ -225,7 +225,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   // 关了会话投影：撤下本插件在本机发布的会话记录（状态目录里的历史文件不动），也不再排到期重算。
   async function withdraw() {
-    await groups?.claimSessions?.([], false);
+    await groups?.membership.claimSessions([], false);
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (published?.size === 0) return;
@@ -305,7 +305,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 群里同上：在籍成员从签发那条消息的机器取；自己发的（含本人另一台发的）、自己或对方已退群的取不到了。
   async function groupFiles(root, group) {
     if (groups.selfRoot() !== root) return [];
-    const messages = await groups.attachedMessages(group), { active, members } = await groups.getGroup(group);
+    const messages = await groups.attachments.attachedMessages(group), { active, members } = await groups.membership.getGroup(group);
     return messages.map(message => ({ ...message, from: message.author !== root && active && members.some(member => member.author === message.author) ? message.machine : undefined }));
   }
   // 一段对话里没撤回的消息带着的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
@@ -315,8 +315,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       // 按消息各算一次取件：撤回后又发来同一份，不受上一条被回过「没有」的影响。
       const source = `${context}\n${author}\n${from}`;
       const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${id}\n${sha256}\n${size}`, sha256, size, mime, ...more,
-        fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
-          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, fromMachine: from, sha256, size, ...options }) });
+        fetch: options => direct ? groups.attachments.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
+          : groups.attachments.cacheGroupAttachment({ group: context, fromAuthor: author, fromMachine: from, sha256, size, ...options }) });
       return attachments.flatMap(({ preview, ...original }) => {
         const first = preview && file(preview);
         return first ? [first, file(original, { after: first.key })] : [file(original)];
@@ -326,8 +326,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 此刻该取的：可对话的好友与在籍的群里，拨得到、本机还没有的。每次现推，不另存。
   async function wanted() {
     if (!provide) return [];
-    const { selfRoot } = accordView(accord), held = await groups.heldAttachments(), found = new Map();
-    const contexts = [...directPeers(accord).keys(), ...(await groups.listGroups()).filter(one => one.active).map(one => one.group)];
+    const { selfRoot } = accordView(accord), held = await groups.attachments.heldAttachments(), found = new Map();
+    const contexts = [...directPeers(accord).keys(), ...(await groups.membership.listGroups()).filter(one => one.active).map(one => one.group)];
     for (const context of contexts) for (const one of await filesIn(selfRoot, context)) {
       if (one.from && !held(context, one.sha256) && !found.has(one.key)) found.set(one.key, one);
     }
@@ -344,7 +344,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
     const url = new URL(request.url), [, hex, kind, id, sha256] = (url.search ? null : ATTACHMENT_PATH.exec(url.pathname)) ?? [], context = `${kind}:${id}`;
     const found = hex ? (await filesIn(`ed25519:${hex}`, context)).filter(one => one.sha256 === sha256) : [];
-    const file = found.length ? await groups.openAttachment({ context, sha256 }) : null;
+    const file = found.length ? await groups.attachments.openAttachment({ context, sha256 }) : null;
     if (file) return fileResponse(request, file, found[0].mime);
     const states = found.map(one => one.from === undefined ? 'gone' : one.from === null ? 'away' : fetcher.state(one));
     const waiting = ['soon', 'away'].find(state => states.includes(state));
@@ -375,7 +375,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 带附件的发送：各个上传都核对过，原件与预览图都收进自己的存储（`where` 是哪段对话），才由 `send(描述)` 签名发布。
   // 明确没发出就撤回这次新加的登记；结果未知的留着，消息可能已经发出，对方要来取。`arrived()` 说这条消息入库了没有。
   async function sendAttached(files, where, signal, arrived, send) {
-    const batch = { arrived }, take = source => groups.takeInAttachment({ ...where, ...source, signal, batch });
+    const batch = { arrived }, take = source => groups.attachments.takeInAttachment({ ...where, ...source, signal, batch });
     let sending = false;
     try {
       const outgoing = [], attachments = [];
@@ -391,7 +391,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       return await send(attachments);
     } catch (e) {
       if (sending && e?.effects === 'unknown') throw e;
-      await groups.releaseAttachments(batch, where.group ?? where.conv).catch(error => console.error('[friend-chat] 没发成的附件没能撤回登记：', error?.message ?? error));
+      await groups.attachments.releaseAttachments(batch, where.group ?? where.conv).catch(error => console.error('[friend-chat] 没发成的附件没能撤回登记：', error?.message ?? error));
       if (signal.aborted) throw signal.reason;
       throw e?.effects === 'none' ? e : coda.error('unavailable', `附件没能收下：${e?.message ?? e}`, { effects: 'none' });
     }
@@ -406,7 +406,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   async function readGroup({ root, group }, input) {
-    const page = await groups.readMessages(group, input), { members } = await groups.getGroup(group);
+    const page = await groups.messages.readMessages(group, input), { members } = await groups.membership.getGroup(group);
     const titles = identityTitles([root, ...members.map(member => member.author), ...peopleIn(page.messages)]);
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
@@ -428,7 +428,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 这段对话此刻收哪些互动；此刻不能发的（退群、不再是好友、换了身份、证书失效）给空的，读的一方靠它分清「认得改动但没有入口」与旧版的不答。
   async function interactionsIn(ctx) {
     const inGroup = groupOf(ctx), state = standing(accord);
-    if (inGroup) return state.canSign && (await groups.getGroup(inGroup.group)).active ? accepted({ group: true }) : {};
+    if (inGroup) return state.canSign && (await groups.membership.getGroup(inGroup.group)).active ? accepted({ group: true }) : {};
     const { root, peer } = parseKey(ctx.record.key);
     return blocker(state, root, peer) === null ? accepted({ group: false }) : {};
   }
@@ -445,28 +445,28 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 群里发文字、附件（`media`，见 outgoingMedia）、只当提到的引用（不带 target）与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
   // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
-    const call = eventIdOf(ctx.id), before = await groups.postedMessage(group, call);
+    const call = eventIdOf(ctx.id), before = await groups.messages.postedMessage(group, call);
     if (before) return { message: before };
     const parts = media ? [] : outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
     if (parts.some(part => part.target)) throw coda.error('unsupported', '群里还不能把东西给大家用，只能提到', { effects: 'none' });
-    const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
+    const { active } = await groups.membership.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
     // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回所签消息自己的 cursor。
     return inOrder(group, async () => {
-      const { sent: already, author } = await groups.checkInteraction(group, input);
+      const { sent: already, author } = await groups.messages.checkInteraction(group, input);
       if (already) return { message: already };
       // 回复谁就算 @ 了谁；只留此刻在籍的，去掉自己。
-      const { members } = await groups.getGroup(group), here = new Set(members.map(member => member.author));
+      const { members } = await groups.membership.getGroup(group), here = new Set(members.map(member => member.author));
       const mentions = [...(input.mentions ?? []), author].filter(id => id !== root && here.has(id));
       const say = async (referenced, attached) => {
         if (ctx.signal.aborted) throw ctx.signal.reason;
-        try { return await groups.sendText(group, input.text, referenced, { ...attached, replyTo: input.replyTo, mentions, about: input.about, call }); } catch (e) {
+        try { return await groups.messages.sendText(group, input.text, referenced, { ...attached, replyTo: input.replyTo, mentions, about: input.about, call }); } catch (e) {
           if (e?.effects === 'none') throw coda.error(e.code ?? 'unavailable', e.message, { effects: 'none' });
           throw coda.error('unknown', e?.message ?? String(e), { effects: 'unknown' });
         }
       };
-      const sent = media ? await sendAttached(media.files, { group }, ctx.signal, () => groups.postedMessage(group, call), attachments => say(undefined, { attachments, caption: media.caption }))
+      const sent = media ? await sendAttached(media.files, { group }, ctx.signal, () => groups.messages.postedMessage(group, call), attachments => say(undefined, { attachments, caption: media.caption }))
         : await say(parts.some(part => part.type === 'reference') ? parts : undefined);
       await exclusive(project);
       // 与 read 里同一条消息的 id（`作者/事件哈希`）一致。
@@ -489,7 +489,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const posted = async record => {
       const { localSeq } = await exclusive(async () => {
         const result = await store.ingest(record, peer);
-        groups?.reclaimDirect(conv, root);
+        groups?.attachments.reclaimDirect(conv, root);
         await project();
         return result;
       });

@@ -1,6 +1,6 @@
 // 群同步的传输：本机那条 friend-chat/group-sync@1 记录（key `local`）上对相邻的直连好友开的三条窄流，与经好友通道拨对端同三条流的出站同步
 // （半双工：POST 发完整请求体再读回答，GET 长读 ndjson）。这里只管入站解析与回答、出站开流、按对端机器记的游标、长读的订阅与唤醒、
-// 连接的重试、中止与释放；放不放行、谁在籍、入账、邀请验收与入群证明都经 `host` 交回群引擎（group-engine.mjs）：
+// 连接的重试、中止与释放；放不放行、谁在籍、入账、邀请验收与入群证明都交给群引擎共用的账本与身份（成员见 group-engine.mjs 的 startGroupEngine）：
 // - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`，形状对了交给引擎验收，通过只记为待处理邀请；
 // - `POST sync`：`pull` 按游标分页补齐（双方都须是活跃成员），`push` 推送事件；来访者还不是成员时整批交给引擎的自证入群窄通道；
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
@@ -42,15 +42,8 @@ function abortable(promise, signal) {
   });
 }
 
-/**
- * `endpoint`：group-endpoint.mjs 的名片发现；`stopped()`：引擎已停止；`track(task)`：登记后台任务，引擎停止时等它收尾；
- * `host`：引擎交回的判断与账本——`ledger()` 当前账本（概况从这里读；出站同步建立时取定它，游标只在那份账本上读写），`lock(group, run)` 群锁，`visitor(caller)` 放行的来访者，
- * `standing(info, peer)` 本机与来访者此刻在不在籍 `{ self, peer }`，`canFollow(info, peer)` 来访者此刻能不能长读，
- * `page(group, after, limit)` 给来访者的导出页，`visibleNeighbors(info)`，`receive(group, records)` 入账，
- * `admitInvite(group, events, admitHash, peer)` 验收邀请，`enter(group, records, peer)` 非成员自证入群（这两个给 `{ refusal: [status, message] }` 或结果），
- * `introduction(group)` 本人的入群证明 `{ events, neighbors }`（没入过群为 null）。
- */
-export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEARTBEAT, endpoint, stopped, track, host }) {
+/** `endpoint`：group-endpoint.mjs 的名片发现；`ledger`、`identity`、`transport` 见 group-engine.mjs 的 startGroupEngine。出站同步建立时取定当前账本，游标只在那份账本上读写。 */
+export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEARTBEAT, endpoint, ledger, identity, transport }) {
   // links：出站同步，按群与对端机器；subscribers：入站长读；inflight：不挂在常规同步上的出站 POST；handles：登记成功的三条流。
   const links = new Map(), subscribers = new Set(), inflight = new Set(), handles = [];
   const keyOf = (group, machine) => `${group}\n${machine}`;
@@ -58,9 +51,9 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   // ---- 出站 ------------------------------------------------------------------------------------------------------------
   // 准备、查名片、开流三步都受 signal 与停止约束：停止后不再开新流。
   async function dial(peer, name, { search, body, signal }) {
-    if (stopped()) throw new Error('群引擎已停止');
+    if (transport.stopped) throw new Error('群引擎已停止');
     const id = await abortable(endpoint.of(peer), signal);
-    if (stopped() || signal.aborted) throw signal.reason ?? new Error('群引擎已停止');
+    if (transport.stopped || signal.aborted) throw signal.reason ?? new Error('群引擎已停止');
     if (!id) throw Object.assign(new Error('好友还没有公布群同步名片'), { code: NO_ENDPOINT });
     const suffix = `/${[peer.channel, peer.scope, GROUP_SYNC, id].map(encodeURIComponent).join('/')}/streams/${name}`;
     return coda.openStream(ACCORD, 'friend', { suffix, ...(search ? { search } : {}), ...(signal ? { signal } : {}),
@@ -85,17 +78,17 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   function pushOut(group, events) {
     const task = Promise.allSettled([...links.values()].filter(link => link.group === group)
       .map(link => post(link.peer, 'sync', { op: 'push', group, events }, link.ctrl.signal)));
-    track(task);
+    transport.track(task);
     return task;
   }
 
   // 一条出站同步：先 pull 补齐，再挂 events 长读；断了按 1 秒起翻倍、封顶 60 秒退避重连，`end()` 立即停下。给这条同步的键。
   function ensureLink(group, peer) {
     const key = keyOf(group, peer.machine), old = links.get(key);
-    if (stopped()) return key;
+    if (transport.stopped) return key;
     if (old && old.peer.author === peer.author && old.peer.channel === peer.channel && old.peer.scope === peer.scope) return key;
     old?.end();
-    const link = { key, group, peer, from: host.ledger(), ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
+    const link = { key, group, peer, from: ledger.store, ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
     // 退避中立即重试（名片刚到）；end 再加上中止。
     link.retry = () => {
       if (link.timer !== null) clearTimer(link.timer);
@@ -108,7 +101,7 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
       if (links.get(key) === link) links.delete(key);
     };
     links.set(key, link);
-    track(run(link));
+    transport.track(run(link));
     return key;
   }
   async function run(link) {
@@ -127,9 +120,9 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
     }
   }
   // 游标按对端机器记：各台的日志次序不同。只在发起这条同步的账本上读写；排到群锁时、读完之后这条同步已结束或账本已换绑，就不写。
-  const current = link => !link.ctrl.signal.aborted && host.ledger() === link.from;
+  const current = link => !link.ctrl.signal.aborted && ledger.store === link.from;
   const cursorOf = async link => (await link.from.meta(link.group)).peerCursors[link.peer.machine];
-  const saveCursor = (link, cursor) => host.lock(link.group, async () => {
+  const saveCursor = (link, cursor) => ledger.lock(link.group, async () => {
     if (!current(link)) return;
     const { group, peer: { machine }, from } = link, { peerCursors } = await from.meta(group);
     if (current(link) && peerCursors[machine] !== cursor) await from.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
@@ -143,13 +136,13 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
       // 对方还不认本机在籍（join 没送到）：把本人的入群证明推过去再拉一次。
       if (status === 403 && !introduced) { introduced = true; await introduce(link); continue; }
       if (status !== 200 || !Array.isArray(value?.events)) throw new Error(`pull 被拒：${status}`);
-      await host.receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
+      await ledger.receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
       if (typeof value.nextCursor === 'string') await saveCursor(link, value.nextCursor);
       if (!value.hasMore) return;
     }
   }
   async function introduce(link) {
-    const proof = await host.introduction(link.group);
+    const proof = await ledger.introduction(link.group);
     if (proof) await post(link.peer, 'sync', { op: 'push', group: link.group, ...proof }, link.ctrl.signal);
   }
   async function follow(link) {
@@ -158,46 +151,46 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
     const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}` : ''}`, signal });
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); throw new Error(`events 被拒：${response.status}`); }
     for await (const frame of coda.frames.read(response.body, { maxBytes: MAX_FRAME_BYTES })) {
-      await host.receive(group, [...(Array.isArray(frame.events) ? frame.events : []), ...Object.values(frame.neighbors ?? {})]);
+      await ledger.receive(group, [...(Array.isArray(frame.events) ? frame.events : []), ...Object.values(frame.neighbors ?? {})]);
       if (typeof frame.cursor === 'string') await saveCursor(link, frame.cursor);
     }
   }
 
   // ---- 入站 ------------------------------------------------------------------------------------------------------------
   async function onInvite(request, ctx) {
-    const peer = host.visitor(ctx.caller);
+    const peer = identity.visitor(ctx.caller);
     if (!peer) return refuse(403, '不接受这位好友的邀请');
     const { group, events, admitHash } = (await readJson(request)) ?? {};
     if (!isGroupId(group) || !Array.isArray(events) || events.length > MAX_EVENTS || typeof admitHash !== 'string') return refuse(400, '邀请不合法');
-    const { refusal } = await host.admitInvite(group, events, admitHash, peer);
+    const { refusal } = await ledger.admitInvite(group, events, admitHash, peer);
     return refusal ? refuse(...refusal) : json(200, { ok: true });
   }
 
   async function onSync(request, ctx) {
-    const peer = host.visitor(ctx.caller);
+    const peer = identity.visitor(ctx.caller);
     if (!peer) return refuse(403, '不与这位好友同步');
     const body = await readJson(request);
     if (!isGroupId(body?.group)) return refuse(400, '群 ID 不合法');
-    const { group } = body, info = await host.ledger().info(group), standing = host.standing(info, peer);
+    const { group } = body, info = await ledger.store.info(group), standing = identity.standing(info, peer);
     if (!standing.self) return refuse(403, '本机不是这个群的成员');
     if (body.op === 'pull') {
       if (!standing.peer) return refuse(403, '来访者不是这个群的成员');
       let page;
-      try { page = await host.page(group, body.after, body.limit ?? PAGE); } catch (e) { return refuse(400, e.message); }
-      return json(200, { events: page.events, nextCursor: page.nextCursor, hasMore: page.more, neighbors: host.visibleNeighbors(info) });
+      try { page = await ledger.page(group, body.after, body.limit ?? PAGE); } catch (e) { return refuse(400, e.message); }
+      return json(200, { events: page.events, nextCursor: page.nextCursor, hasMore: page.more, neighbors: identity.visibleNeighbors(info) });
     }
     if (body.op !== 'push') return refuse(400, '未知的 op');
     if (!Array.isArray(body.events) || body.events.length > MAX_EVENTS || (body.neighbors !== undefined && !Array.isArray(body.neighbors))) return refuse(400, '推送不合法');
     const records = [...body.events, ...(body.neighbors ?? [])];
-    if (standing.peer) return json(200, { results: (await host.receive(group, records)).map(result => result.status) });
-    const { refusal, results } = await host.enter(group, records, peer);
+    if (standing.peer) return json(200, { results: (await ledger.receive(group, records)).map(result => result.status) });
+    const { refusal, results } = await ledger.enter(group, records, peer);
     return refusal ? refuse(...refusal) : json(200, { results });
   }
 
   async function onEvents(request, ctx) {
-    const peer = host.visitor(ctx.caller), { group, after } = ctx.input;
+    const peer = identity.visitor(ctx.caller), { group, after } = ctx.input;
     if (!peer) return refuse(403, '不与这位好友同步');
-    if (!host.canFollow(await host.ledger().info(group), peer)) return refuse(403, '双方须都是这个群的成员');
+    if (!identity.canFollow(await ledger.store.info(group), peer)) return refuse(403, '双方须都是这个群的成员');
     const encoder = new TextEncoder(), sub = { group, peer, ended: false, wake() {}, close() {} };
     const body = new ReadableStream({
       start(controller) {
@@ -214,11 +207,11 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
           try {
             while (!sub.ended) {
               const woke = new Promise(resolve => { sub.wake = resolve; });
-              const page = await host.page(group, cursor, PAGE);
+              const page = await ledger.page(group, cursor, PAGE);
               // 导出之后、写帧之前再看一次：流没关、双方仍在籍、来访者没被拉黑且仍是直连好友。
-              const info = await host.ledger().info(group);
-              if (sub.ended || !host.canFollow(info, peer)) break;
-              const neighbors = host.visibleNeighbors(info), seen = JSON.stringify(neighbors);
+              const info = await ledger.store.info(group);
+              if (sub.ended || !identity.canFollow(info, peer)) break;
+              const neighbors = identity.visibleNeighbors(info), seen = JSON.stringify(neighbors);
               if (page.events.length || seen !== shown) write(`${JSON.stringify({ events: page.events, neighbors, cursor: page.nextCursor })}\n`);
               shown = seen;
               cursor = page.nextCursor ?? cursor;

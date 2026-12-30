@@ -1,5 +1,5 @@
 // 撤回带附件的消息：撤回方停止提供、断开正在传的、删掉自己存的；收到方不再取、停下在取的、删掉已取回的；还被用着的都留着。单聊、群聊同一套。
-// 几台真实的 startGroupEngine + startService 经 group-network-host.mjs 相连，附件都经 `post` 发出；对方是 0.8.0、0.9.0 的用真实旧模块。
+// 几台真实的 startGroupEngine + startService 经 group-network-host.mjs 相连，附件都经 `post` 发出。
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { appendFile, cp, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
@@ -8,7 +8,6 @@ import { test } from 'node:test';
 import { answer, arrived, bytesOf, convOf, get, sha } from './attachment-fixtures.mjs';
 import { invite, until } from './group-network-host.mjs';
 import { byId, KINDS, over, recall, talk } from './interaction-fixtures.mjs';
-import { OLD_VERSIONS, oldModules } from './old-modules.mjs';
 
 const ENDPOINT = { plugin: 'friend-chat', name: 'attachment' }, NONE = { blobs: [], partial: [], uses: [] };
 const base = node => join(node.dir, 'group-attachments');
@@ -44,8 +43,8 @@ function files(net, chat, context) {
     },
   };
 }
-async function setup(t, kind, options) {
-  const chat = await talk(t, kind, options), context = chat.group ?? convOf(chat.a, chat.b);
+async function setup(t, kind) {
+  const chat = await talk(t, kind), context = chat.group ?? convOf(chat.a, chat.b);
   return { ...chat, context, ...files(chat.net, chat, context) };
 }
 /** 正文给到 `limit` 字节后停住不动，直到隧道断开。 */
@@ -261,7 +260,7 @@ for (const kind of KINDS) {
 
 test('同一份内容在别的对话里也用着：只收回撤回的那段对话，别的照常能看能取，正在取的也不耽误', async t => {
   const chat = await setup(t, '单聊'), { net, a, b, context, send, say } = chat, bytes = randomBytes(1_000_000), sha256 = sha(bytes);
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   const crowd = over(group, [a, b]), shared = files(net, crowd, group);
   net.wire = stuckAt(400_000);
@@ -287,14 +286,14 @@ test('同一份内容在别的对话里也用着：只收回撤回的那段对�
 });
 
 test('没有消息引用的附件不动：群聊页面分享过的照常能取', async t => {
-  const chat = await setup(t, '群聊'), { a, b, group, send, blobs, say } = chat, shared = randomBytes(500), { sha256 } = await a.engine.registerGroupAttachment({ group, bytes: shared });
-  await b.engine.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
+  const chat = await setup(t, '群聊'), { a, b, group, send, blobs, say } = chat, shared = randomBytes(500), { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes: shared });
+  await b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
   const sent = await send(a, randomBytes(1000));
   await arrived(b, (await blobs(b, sent))[0]);
   await say(a, recall(sent));
   for (const node of [a, b]) await until(async () => (await stored(node)).blobs.length === 1, '只删了撤回的');
   assert.equal((await chat.ask(b, a, sha256)).size, shared.length);
-  assert.deepEqual((await b.engine.readGroupAttachmentChunk({ group, sha256, offset: 0, length: 500 })).bytes, shared);
+  assert.deepEqual((await b.engine.attachments.readGroupAttachmentChunk({ group, sha256, offset: 0, length: 500 })).bytes, shared);
 });
 
 test('单聊：发出去了但结果未知的那条，附件留着，入库后又撤回照样收回', async t => {
@@ -377,7 +376,7 @@ test('单聊：账本没读完并入库就不删：关着显示、不能签名�
       a.renew(48);
       await kept();
       // 群里的变化只重算投影，不算读过账本。
-      await a.engine.createGroup({ title: '群' });
+      await a.engine.membership.createGroup({ title: '群' });
       await kept();
       for (const bytes of [again, gone]) assert.equal((await ask(b, a, sha(bytes))).head, null);
       a.queryFault = null;
@@ -423,37 +422,6 @@ test('单聊：在自己另一台电脑上撤回，发出它的那台也停止�
   for (const node of [a, b]) await emptied(node);
 });
 
-for (const version of Object.keys(OLD_VERSIONS)) {
-  const old = await oldModules(version);
-  {
-    const kind = '单聊';
-    test(`对方是 ${version}（${kind}）：撤回方照样停止提供、断开正在传的、删掉自己存的；对方已取回的留在对方那里`, async t => {
-      const chat = await setup(t, kind, { B: { lib: old } }), { net, a, b, group, context, send, ask, seen, post, say } = chat, [had, half] = [randomBytes(1000), randomBytes(1_000_000)];
-      const first = await send(a, had);
-      await seen(b, first);
-      // 0.8.0 只会取群里的、由页面来要；0.9.0 自动取。
-      const cached = version === '0.9.0' || group;
-      if (version === '0.8.0' && group) await b.engine.cacheGroupAttachment({ group, fromAuthor: a.root, sha256: sha(had) });
-      else if (cached) await until(async () => (await stored(b)).blobs.length === 1, 'B 自动取回');
-      net.wire = stuckAt(400_000);
-      const second = await send(a, half), direct = ask(b, a, sha(half));
-      await until(() => net.active.size === (version === '0.9.0' ? 2 : 1), '在传');
-      await until(() => [...net.active].every(tunnel => tunnel.trace.some(([from, type]) => from === 'target' && type === 'data')), '开始给了');
-      const gone = await post(a, recall(second)), result = await direct;
-      assert.deepEqual([result.error, result.size < half.length], ['interrupted', true]);
-      await until(() => net.active.size === 0, '都断了');
-      net.wire = null;
-      await seen(b, gone);
-      await say(a, recall(first));
-      await emptied(a);
-      for (const bytes of [had, half]) await refused(chat, b, a, sha(bytes));
-      if (cached) assert.deepEqual((await b.engine.readGroupAttachmentChunk?.({ group, sha256: sha(had), offset: 0, length: 1000 }).catch(() => null))?.bytes
-        ?? Buffer.concat(await (await b.engine.openAttachment({ context, sha256: sha(had) })).createReadStream().toArray()), had);
-      await say(a, '后面照常');
-    });
-  }
-}
-
 test('群里经 B 中转：撤回后经它正在传的断得开，新开的被拒，另一头已取回的删掉', async t => {
     const { net, a, b, group } = await talk(t, '群聊'), c = await net.node('C', { sessions: true });
     net.befriend(b, c);
@@ -471,5 +439,5 @@ test('群里经 B 中转：撤回后经它正在传的断得开，新开的被�
     net.wire = null;
     await chat.say(a, recall(first), c);
     for (const node of [a, c]) await emptied(node);
-    for (const bytes of [had, half]) await assert.rejects(c.engine.fetchGroupAttachment({ group, fromAuthor: a.root, sha256: sha(bytes) }), { code: 'not_found' });
+    for (const bytes of [had, half]) await assert.rejects(c.engine.attachments.fetchGroupAttachment({ group, fromAuthor: a.root, sha256: sha(bytes) }), { code: 'not_found' });
   });

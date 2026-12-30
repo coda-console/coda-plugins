@@ -21,7 +21,7 @@ const PROVIDE = 'friend-chat.provideSessions', SOON = '正在取回', AWAY = '�
 async function attach(from, to, bytes, { type = 'image', name = 'a.jpg', mime = 'image/jpeg', preview, ...more } = {}) {
   const path = join(from.dir, `upload-${sha(bytes).slice(0, 8)}`);
   await writeFile(path, bytes);
-  const one = { type, name, mime, ...more, ...await from.engine.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path }) };
+  const one = { type, name, mime, ...more, ...await from.engine.attachments.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path }) };
   if (preview) { const { sha256, size } = await attach(from, to, preview); one.preview = { sha256, size, mime: 'image/jpeg' }; }
   return one;
 }
@@ -51,7 +51,7 @@ const talks = {
   群聊: async (net, a, b) => {
     const group = await groupOf(a, b);
     return { where: { group }, other: group, async say(attachments, { text = '[图片] a.jpg', caption } = {}) {
-      await a.engine.sendText(group, text, undefined, attachments ? { attachments, caption } : {});
+      await a.engine.messages.sendText(group, text, undefined, attachments ? { attachments, caption } : {});
       const size = (await b.texts(group)).length;
       await until(async () => (await b.texts(group)).length > size || (await b.texts(group)).at(-1) === text, 'B 收到');
       await b.service.settled();
@@ -307,14 +307,14 @@ test('关掉显示时会话投影正卡在写入：不等它写完，在取的�
 test('解除好友、退群：停取，没取到的答取不到，已有的照样能看', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), group = await groupOf(a, b), [dm, shared] = [randomBytes(100), randomBytes(101)];
   await send(net, a, b, [await attach(a, { peer: b.root }, dm)]);
-  await a.engine.sendText(group, '[图片] a.jpg', undefined, { attachments: [await attach(a, { group }, shared)] });
+  await a.engine.messages.sendText(group, '[图片] a.jpg', undefined, { attachments: [await attach(a, { group }, shared)] });
   await until(async () => (await b.texts(group)).length === 1, 'B 收到');
   const [had, hadShared] = [await blobOf(b, a), await blobOf(b, group)];
   await arrived(b, had);
   await arrived(b, hadShared);
   net.wire = ({ from, chunk }) => (from === 'target' ? new Promise(() => {}) : chunk);
   await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(200))]);
-  await a.engine.sendText(group, '[图片] b.jpg', undefined, { attachments: [await attach(a, { group }, randomBytes(201))] });
+  await a.engine.messages.sendText(group, '[图片] b.jpg', undefined, { attachments: [await attach(a, { group }, randomBytes(201))] });
   await until(async () => (await b.texts(group)).length === 2, 'B 收到第二条');
   const [never, neverShared] = [await blobOf(b, a), await blobOf(b, group)];
   assert.equal((await answer(b, neverShared))[0], 409);
@@ -323,7 +323,7 @@ test('解除好友、退群：停取，没取到的答取不到，已有的照�
   await until(() => open().length === 2, '两条都开着');
   assert.deepEqual(open(), [convOf(a, b), group]);
 
-  await b.engine.leaveGroup(group);
+  await b.engine.membership.leaveGroup(group);
   await b.service.settled();
   assert.deepEqual(await answer(b, neverShared), [404, 'not_found']);
   await until(() => !open().includes(group), '群里的停了');
@@ -488,7 +488,7 @@ test('读一页的预算算进媒体片段：缩略图塞满的消息一页放�
   let last;
   for (let i = 0; i < total; i++) {
     await send(net, a, b, list, { id: `big${i}`, text: `第 ${i} 条`, tell: false });
-    last = await a.engine.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
+    last = await a.engine.messages.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
   }
   await deliver(net, b);
   await until(async () => { try { return (await b.sessions())[keyOf(b, group)].status.head === last.cursor; } catch { return false; } }, '群里都收到');

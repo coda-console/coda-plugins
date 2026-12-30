@@ -15,7 +15,7 @@ export async function network(t, names, options = {}) {
   return [net, ...nodes];
 }
 export async function groupOf(a, ...others) {
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   for (const other of others) await invite(a, other, group);
   return group;
 }

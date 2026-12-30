@@ -1,6 +1,6 @@
 // 附件存储（attachments.mjs，单聊与群聊共用）的维护：撤回了的附件（reclaim）每次入账后、启动时、取件结束时和对外给之前，都从投影现推该收回哪些
 // 再落到附件存储上，一个接一个；没有另记的清单，断在哪一步都能重来，没收回成的记下、下次对齐再来。另管退群后收回刚结束那几期任期的群附件供应、
-// 没发成的一批撤回它新加的登记。登记、读取、隧道与摘要校验仍走群引擎（group-engine.mjs）原来的入口。
+// 没发成的一批撤回它新加的登记。登记、读取、隧道与摘要校验走 group-attachments.mjs。
 import { ACCORD, accordView } from './group-accord.mjs';
 import { isGroupId } from './group-events.mjs';
 

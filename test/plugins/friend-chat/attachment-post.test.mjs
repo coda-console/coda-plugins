@@ -29,11 +29,11 @@ const EMPTY = { blobs: [], sent: [], incoming: [] };
 const talks = {
   单聊: async (net, a, b) => ({ context: convOf(a, b), other: a, mine: b, signed: () => a.publishes.filter(one => one.kind === 'friend-chat/event').length,
     fail: (error, options) => a.faults.publish.push({ error, ...options }), body: () => net.events.at(-1).body,
-    fetch: sha256 => b.engine.cacheDirectAttachment({ peer: a.root, machine: a.machine, sha256 }) }),
+    fetch: sha256 => b.engine.attachments.cacheDirectAttachment({ peer: a.root, machine: a.machine, sha256 }) }),
   群聊: async (net, a, b) => {
     const group = await groupOf(a, b), texts = () => a.signs.filter(one => one.body.type === 'text');
     return { context: group, other: group, mine: group, signed: () => texts().length, fail: error => a.faults.sign.push(error), body: () => texts().at(-1).body,
-      fetch: sha256 => b.engine.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 }) };
+      fetch: sha256 => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 }) };
   },
 };
 async function setup(t, prepare, options) {
@@ -204,7 +204,7 @@ for (const [name, prepare] of Object.entries(talks)) {
     fail(lost('invalid_state', 'none'));
     await assert.rejects(say([file(upload)]), { code: 'invalid_state' });
     assert.deepEqual(await stored(a), { blobs: [sha256], sent: [`${context} ${sha256}`], incoming: [] });
-    const { group } = await a.engine.createGroup({ title: '别的群' });
+    const { group } = await a.engine.membership.createGroup({ title: '别的群' });
     a.faults.sign.push(lost('invalid_state', 'none'));
     await assert.rejects(a.post(`${a.root}:${group}`, { text: 'x', parts: [file(upload)] }), { code: 'invalid_state' });
     assert.deepEqual(await stored(a), { blobs: [sha256], sent: [`${context} ${sha256}`], incoming: [] });
@@ -250,7 +250,7 @@ for (const [name, prepare] of Object.entries(talks)) {
     for (const input of [{ accept: ['reference'] }, { limit: 100 }]) assert.equal(JSON.stringify(await a.read(key, input)), JSON.stringify(plain));
     const status = async () => (await a.sessions())[key].status;
     assert.deepEqual((await status()).accepts, { audio: { maxDuration: 60 } });
-    if (name === '单聊') net.unfriend(a, b); else await a.engine.leaveGroup(mine);
+    if (name === '单聊') net.unfriend(a, b); else await a.engine.membership.leaveGroup(mine);
     await a.settled();
     await until(async () => (await status()).state === 'unreachable', '不能发了');
     assert.equal('accepts' in await status(), false);
@@ -273,7 +273,7 @@ test('群的正文有自己的上限：带附件也绕不过；缩略图放不�
 test('发到一半退群：这条发不出，新加的登记与正文都撤掉', async t => {
   const talk = await setup(t, talks.群聊), { a, context, signed } = talk;
   // leaveGroup 返回时退群已入账，第一个附件的登记也已改写成不供应。
-  await assert.rejects(duringSecond(talk, () => a.engine.leaveGroup(context)), { code: 'invalid_state', effects: 'none' });
+  await assert.rejects(duringSecond(talk, () => a.engine.membership.leaveGroup(context)), { code: 'invalid_state', effects: 'none' });
   assert.equal(signed(), 0);
   assert.deepEqual(await stored(a), EMPTY);
 });
@@ -282,7 +282,7 @@ test('群页面在发送途中分享了同一个文件：这条没发成，页�
   const { a, context, say, fetch } = await setup(t, talks.群聊), bytes = randomBytes(100), upload = await a.upload({ name: 'a.bin', bytes }), { call } = a.coda;
   a.coda.call = async (...args) => {
     a.coda.call = call;
-    await a.engine.registerGroupAttachment({ group: context, bytes });
+    await a.engine.attachments.registerGroupAttachment({ group: context, bytes });
     throw lost('invalid_state', 'none');
   };
   await assert.rejects(say([file(upload)]), { code: 'invalid_state' });

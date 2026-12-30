@@ -24,9 +24,9 @@ async function network(t, names) {
 async function takeIn(from, to, bytes) {
   const path = join(from.dir, `upload-${sha(bytes).slice(0, 8)}`);
   await writeFile(path, bytes);
-  return from.engine.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path });
+  return from.engine.attachments.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path });
 }
-const fetchFrom = (by, from, sha256, options) => by.engine.cacheDirectAttachment({ peer: from.root, machine: from.machine, sha256, ...options });
+const fetchFrom = (by, from, sha256, options) => by.engine.attachments.cacheDirectAttachment({ peer: from.root, machine: from.machine, sha256, ...options });
 const heldBy = async (node, sha256) => (await stat(join(node.dir, 'group-attachments', 'partial', sha256)).catch(() => null))?.size ?? 0;
 // 正文给到约 40 万字节、`node` 把前面的都写进没取完的下载之后，断开隧道。
 const cutHalfway = (node, sha256) => async ({ from, offset, chunk }) => {
@@ -36,7 +36,7 @@ const cutHalfway = (node, sha256) => async ({ from, offset, chunk }) => {
 };
 const sentIn = tunnel => tunnel.trace.filter(([from, kind]) => from === 'target' && kind === 'data').reduce((sum, [, , n]) => sum + n, 0);
 const local = async (node, context, sha256) => {
-  const found = await node.engine.openAttachment({ context, sha256 });
+  const found = await node.engine.attachments.openAttachment({ context, sha256 });
   return found && Buffer.concat(await found.createReadStream().toArray());
 };
 /** 直接按 `peer` 问 `node` 的端点（宿主已认证过的对端），给响应头与正文。 */
@@ -56,7 +56,7 @@ test('单聊取件：从消息里写的机器直连取到，摘要一致；一�
   const { sha256, size } = await takeIn(a, { peer: b.root }, bytes);
   const { recordId, body } = buildMessageEvent({ conv, id: 'm1', sentAt: 1, text: '[图片] a.jpg', attachments: [{ type: 'image', name: 'a.jpg', size, sha256 }], machine: a.machine });
   const { attachments: [one], machine, author } = parseEventRecord({ kind: EVENT_KIND, author: a.root, id: recordId, body }, { selfRoot: b.root, peerAuthor: a.root });
-  assert.deepEqual(await b.engine.cacheDirectAttachment({ peer: author, machine, sha256: one.sha256 }), { sha256, size });
+  assert.deepEqual(await b.engine.attachments.cacheDirectAttachment({ peer: author, machine, sha256: one.sha256 }), { sha256, size });
   assert.deepEqual(await local(b, conv, sha256), bytes);
   assert.deepEqual(net.tunnels.map(({ route, result }) => [route, result]), [[['A'], 'ok']]);
   const [peer] = a.tunnelSeen.handle;
@@ -69,15 +69,15 @@ test('放行缺一不可：别的好友、没发过的摘要、只收到的、�
   await assert.rejects(fetchFrom(c, a, sha256), { code: 'not_found' });
   await assert.rejects(fetchFrom(b, a, 'a'.repeat(64)), { code: 'not_found' });
   await fetchFrom(b, a, sha256);
-  await assert.rejects(a.engine.cacheDirectAttachment({ peer: b.root, machine: b.machine, sha256: sha('B 没有的') }), { code: 'not_found' });
+  await assert.rejects(a.engine.attachments.cacheDirectAttachment({ peer: b.root, machine: b.machine, sha256: sha('B 没有的') }), { code: 'not_found' });
   assert.deepEqual((await ask(b, { from: a, context: conv, sha256 })).head, NOT_FOUND, 'B 只是收到的，不供应');
 
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   const shared = await takeIn(a, { group }, randomBytes(500));
   await assert.rejects(fetchFrom(b, a, shared.sha256), { code: 'not_found' });
-  assert.equal((await b.engine.fetchGroupAttachment({ group, fromAuthor: a.root, sha256: shared.sha256 })).size, 500);
-  await assert.rejects(b.engine.fetchGroupAttachment({ group, fromAuthor: a.root, sha256 }), { code: 'not_found' });
+  assert.equal((await b.engine.attachments.fetchGroupAttachment({ group, fromAuthor: a.root, sha256: shared.sha256 })).size, 500);
+  await assert.rejects(b.engine.attachments.fetchGroupAttachment({ group, fromAuthor: a.root, sha256 }), { code: 'not_found' });
 
   // C 拿着 A 与 B 的会话 ID 来问。
   assert.deepEqual((await ask(a, { from: c, context: conv, sha256 })).head, NOT_FOUND);
@@ -91,8 +91,8 @@ test('放行缺一不可：别的好友、没发过的摘要、只收到的、�
 
 test('只拨这位好友此刻绑定着的机器：别的机器、已解除的好友都不拨，算还没取到', async t => {
   const [net, a, b, c] = await network(t, ['A', 'B', 'C']), { sha256 } = await takeIn(a, { peer: b.root }, randomBytes(100));
-  await assert.rejects(b.engine.cacheDirectAttachment({ peer: a.root, machine: c.machine, sha256 }), { code: 'invalid_state' });
-  await assert.rejects(b.engine.cacheDirectAttachment({ peer: a.root, machine: undefined, sha256 }), { code: 'invalid_state' });
+  await assert.rejects(b.engine.attachments.cacheDirectAttachment({ peer: a.root, machine: c.machine, sha256 }), { code: 'invalid_state' });
+  await assert.rejects(b.engine.attachments.cacheDirectAttachment({ peer: a.root, machine: undefined, sha256 }), { code: 'invalid_state' });
   net.unfriend(a, b);
   await b.settled();
   await assert.rejects(fetchFrom(b, a, sha256), { code: 'invalid_state' });
@@ -121,18 +121,18 @@ test('续传：断在半路留下已收的，下次从那里接着取；offset �
 
 test('群附件同样续传：断在半路后接着取；退群后本机照样读回', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), bytes = randomBytes(1_000_000);
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   const { sha256, size } = await takeIn(a, { group }, bytes);
-  const get = () => b.engine.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
+  const get = () => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
   net.wire = cutHalfway(b, sha256);
   await assert.rejects(get(), { code: 'interrupted' });
   net.wire = null;
   assert.deepEqual(await get(), { sha256, size });
   assert.deepEqual(await local(b, group, sha256), bytes);
   assert.ok(sentIn(net.tunnels.at(-1)) < 650_000);
-  await b.engine.leaveGroup(group);
-  assert.deepEqual((await b.engine.readGroupAttachmentChunk({ group, sha256, offset: 10, length: 20 })).bytes, bytes.subarray(10, 30));
+  await b.engine.membership.leaveGroup(group);
+  assert.deepEqual((await b.engine.attachments.readGroupAttachmentChunk({ group, sha256, offset: 10, length: 20 })).bytes, bytes.subarray(10, 30));
 });
 
 test('不再可对话：正在供应的、正在取的单聊流都由本插件立即断开，别的好友不受影响', async t => {
@@ -163,7 +163,7 @@ test('不再可对话：正在供应的、正在取的单聊流都由本插件�
 
 test('旧版对端：不认单聊回 denied，算还没取到；群里不认 offset 从 0 给，照样从头收全', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), bytes = randomBytes(600_000), { sha256, size } = await takeIn(a, { peer: b.root }, bytes);
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   await takeIn(a, { group }, bytes);
   const { authorize, handle } = a.tunnel.endpoints.attachment;
@@ -182,7 +182,7 @@ test('旧版对端：不认单聊回 denied，算还没取到；群里不认 off
   };
   await assert.rejects(fetchFrom(b, a, sha256), { code: 'denied' });
   net.wire = cutHalfway(b, sha256);
-  const get = () => b.engine.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
+  const get = () => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
   await assert.rejects(get(), { code: 'interrupted' });
   net.wire = null;
   assert.ok(await heldBy(b, sha256) > 0);
@@ -192,10 +192,10 @@ test('旧版对端：不认单聊回 denied，算还没取到；群里不认 off
 
 test('群里发带附件的消息：正文带代写文字、附言与描述，群友照样读到文字', async t => {
   const [, a, b] = await network(t, ['A', 'B']);
-  const { group } = await a.engine.createGroup({ title: '群' });
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   const { sha256, size } = await takeIn(a, { group }, randomBytes(100));
-  await a.engine.sendText(group, '[图片] a.jpg\n看这个', undefined, { attachments: [{ type: 'image', name: 'a.jpg', size, sha256 }], caption: '看这个' });
+  await a.engine.messages.sendText(group, '[图片] a.jpg\n看这个', undefined, { attachments: [{ type: 'image', name: 'a.jpg', size, sha256 }], caption: '看这个' });
   await until(async () => (await b.texts(group)).includes('[图片] a.jpg\n看这个'), 'B 读到');
-  await assert.rejects(a.engine.sendText(group, 'x', [{ type: 'text', text: 'x' }], { attachments: [{ type: 'image', name: 'a.jpg', size, sha256 }] }), { code: 'invalid_input' });
+  await assert.rejects(a.engine.messages.sendText(group, 'x', [{ type: 'text', text: 'x' }], { attachments: [{ type: 'image', name: 'a.jpg', size, sha256 }] }), { code: 'invalid_input' });
 });

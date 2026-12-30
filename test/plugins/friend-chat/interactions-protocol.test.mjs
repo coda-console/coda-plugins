@@ -27,7 +27,7 @@ for (const kind of KINDS) {
       assert.equal('interactions' in result, Boolean(accept?.includes('interactions')));
     }
     // 现在不能用的，空的也合协议。
-    if (group) await a.engine.leaveGroup(group); else net.unfriend(a, b);
+    if (group) await a.engine.membership.leaveGroup(group); else net.unfriend(a, b);
     await a.settled();
     await a.service.settled();
     const closed = await a.read(over(group, [a, b]).key(a), { accept: ALL });

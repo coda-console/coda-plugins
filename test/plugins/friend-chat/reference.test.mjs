@@ -140,7 +140,7 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   const net = groupNetwork(t);
   const [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true })));
   net.befriend(a, b);
-  const { group } = await a.engine.createGroup({ title: '小组' });
+  const { group } = await a.engine.membership.createGroup({ title: '小组' });
   await invite(a, b, group);
   const key = node => `${node.root}:${group}`;
   for (const node of [a, b]) await until(async () => (await node.sessions())[key(node)]?.status.participants.length === 2, `${node.name} 投影出群会话`);
@@ -149,7 +149,7 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   await assert.rejects(a.post(key(a), { text: WRITTEN, parts: [text('给你用 '), GIVEN] }), { code: 'unsupported', effects: 'none' });
   await assert.rejects(a.post(key(a), { text: WRITTEN, parts: [text('给你用 '), { ...BROWSER, grant: 'g1' }] }), { code: 'invalid_input', effects: 'none' });
   await assert.rejects(a.post(key(a), { text: WRITTEN, parts }), { code: 'invalid_input', effects: 'none' });
-  assert.deepEqual(await a.engine.readMessages(group), { messages: [], cursor: null, more: false });
+  assert.deepEqual(await a.engine.messages.readMessages(group), { messages: [], cursor: null, more: false });
 
   await a.post(key(a), { text: written, parts });
   await until(async () => (await b.texts(group)).length === 1, 'B 收到');
@@ -167,7 +167,7 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
     ['乱写', [text('给你用 '), BROWSER]],
     ['不是数组', { type: 'reference' }],
   ];
-  for (const [body, pieces] of forged) await a.engine.sendText(group, body, pieces);
+  for (const [body, pieces] of forged) await a.engine.messages.sendText(group, body, pieces);
   await until(async () => (await b.texts(group)).length === 6, 'B 收到');
   assert.deepEqual(shown(await b.read(key(b), { after: plain.cursor, ...ACCEPT })), [
     [WRITTEN, [text('给你用 '), BROWSER]],

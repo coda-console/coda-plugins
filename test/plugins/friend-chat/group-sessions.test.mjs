@@ -16,7 +16,7 @@ async function trio(t, options = {}) {
   const [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name, { sessions: true, ...options[name] })));
   net.befriend(a, b);
   net.befriend(a, c);
-  const { group } = await a.engine.createGroup({ title: '小组' });
+  const { group } = await a.engine.membership.createGroup({ title: '小组' });
   await invite(a, b, group);
   await invite(a, c, group);
   for (const node of [a, b, c]) await until(async () => (await sessionOf(node, group))?.status.participants.length === 3, `${node.name} 投影出群会话`);
@@ -38,7 +38,7 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
   const reply = await c.post(keyOf(c, group), { text: '收到' });
   await until(has(a, group, '收到'), 'A 收到回复');
   assert.equal((await a.read(keyOf(a, group))).cursor, reply.message.cursor);
-  await c.engine.leaveGroup(group);
+  await c.engine.membership.leaveGroup(group);
   await until(async () => (await sessionOf(a, group)).status.participants.length === 2, 'A 看到 C 退群');
   const after = (await a.read(keyOf(a, group))).messages.at(-1);
   assert.deepEqual([after.sender, after.senderName, after.text], [c.root, titleOf(c.root), '收到']);
@@ -48,12 +48,12 @@ test('退群后：有历史的群会话转 unreachable 仍可读、不能发；�
   const { a, c, group } = await trio(t);
   const sent = await c.post(keyOf(c, group), { text: '我先说一句' });
   await until(has(a, group, '我先说一句'), 'A 收到');
-  const { group: empty } = await a.engine.createGroup({ title: '空群' });
+  const { group: empty } = await a.engine.membership.createGroup({ title: '空群' });
   await invite(a, c, empty);
   await until(async () => (await sessionOf(c, empty))?.status.state === 'active', 'C 投影出空群');
 
-  await c.engine.leaveGroup(group);
-  await c.engine.leaveGroup(empty);
+  await c.engine.membership.leaveGroup(group);
+  await c.engine.membership.leaveGroup(empty);
   await until(async () => (await sessionOf(c, empty)) === undefined, '没有历史的群撤下');
   await until(async () => (await sessionOf(c, group)).status.state === 'unreachable', '有历史的群转 unreachable');
   const left = await sessionOf(c, group);
@@ -97,7 +97,7 @@ test('拉黑成员：head 跟随最后可见消息，被拉黑者的新消息不
   const hidden = (await b.post(keyOf(b, group), { text: 'b2' })).message.cursor;
   await until(async () => (await headOf()) === hidden, 'A 收到 b2');
 
-  await a.engine.blockAuthor(b.root);
+  await a.engine.membership.blockAuthor(b.root);
   await a.service.settled();
   assert.equal(await headOf(), first, '拉黑后露出 c1');
   assert.deepEqual(await texts(a, key), ['c1']);
@@ -118,7 +118,7 @@ test('拉黑成员：head 跟随最后可见消息，被拉黑者的新消息不
   assert.deepEqual([page.messages.map(message => message.text), page.cursor, page.more], [['c2'], last, false], '跨过被隐藏的 b1、b2、b3');
   assert.deepEqual(await texts(a, key), ['c1', 'c2']);
 
-  await a.engine.unblockAuthor(b.root);
+  await a.engine.membership.unblockAuthor(b.root);
   await until(async () => (await texts(a, key)).length === 5, '取消拉黑后历史恢复');
   assert.equal(await headOf(), last);
 });

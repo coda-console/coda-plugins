@@ -23,7 +23,7 @@ for (const version of ['0.7.0', '0.8.0']) {
     for (const text of Object.values(files)) {
       const path = join(a.dir, 'upload');
       await writeFile(path, text);
-      await a.engine.takeInAttachment({ conv: convOf(a, b), path });
+      await a.engine.attachments.takeInAttachment({ conv: convOf(a, b), path });
     }
     for (const [name, content] of Object.entries(before.files)) {
       const path = join(b.dir, 'roots', name);

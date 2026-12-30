@@ -5,12 +5,12 @@ import { groupNetwork, invite, until } from './group-network-host.mjs';
 
 export const KINDS = ['单聊', '群聊'], ALL = ['interactions'];
 
-/** `{ net, a, b, group }` 加 `over` 给的读写；别的端按需自己起。`options` 按端名给 `net.node`。 */
-export async function talk(t, kind, options = {}) {
-  const net = groupNetwork(t), [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true, ...options[name] })));
+/** `{ net, a, b, group }` 加 `over` 给的读写；别的端按需自己起。 */
+export async function talk(t, kind) {
+  const net = groupNetwork(t), [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true })));
   net.befriend(a, b);
   let group = null;
-  if (kind === '群聊') { ({ group } = await a.engine.createGroup({ title: '群' })); await invite(a, b, group); }
+  if (kind === '群聊') { ({ group } = await a.engine.membership.createGroup({ title: '群' })); await invite(a, b, group); }
   await Promise.all([a, b].map(async node => { await node.settled(); await node.service.settled(); }));
   return { net, a, b, group, ...over(group, [a, b], net.clock) };
 }

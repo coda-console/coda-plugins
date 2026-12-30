@@ -1,6 +1,7 @@
-// 引用回复、@、撤回、表情回应：单聊与群聊走同一套断言（两种签名装法见各条的 signed）。混用旧版在 interactions-old-versions.test.mjs，
-// 乱序、冒名这些不经网络的在 interactions-order.test.mjs。
+// 引用回复、@、撤回、表情回应：单聊与群聊走同一套断言（两种签名装法见各条的 signed）。乱序、冒名这些不经网络的在 interactions-order.test.mjs。
 import assert from 'node:assert/strict';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
@@ -151,7 +152,7 @@ for (const kind of KINDS) {
     a.renew(48);
     await a.settled();
     assert.deepEqual(await answer(), yes);
-    if (grouped) await a.engine.leaveGroup(group); else net.unfriend(a, b);
+    if (grouped) await a.engine.membership.leaveGroup(group); else net.unfriend(a, b);
     await a.settled();
     assert.deepEqual([await answer(), await answer(['attachments']), await answer(null)], [{}, undefined, undefined]);
     assert.equal((await page(a, { accept: ALL })).messages.length, 1, '历史照读');
@@ -189,8 +190,8 @@ test('群聊 @：只留发送时在籍的，去重、去掉自己；回复谁就
   assert.deepEqual(await mentioned({ text: '@B', mentions: [b.root], replyTo: hers.id }), [b.root, c.root]);
   assert.deepEqual(await mentioned({ text: '@C', mentions: [c.root], replyTo: hers.id }), [c.root]);
   assert.equal(await mentioned({ text: '补一句', replyTo: own.id }), undefined);
-  await c.engine.leaveGroup(group);
-  await until(async () => (await a.engine.getGroup(group)).members.length === 2, 'A 看到 C 退群');
+  await c.engine.membership.leaveGroup(group);
+  await until(async () => (await a.engine.membership.getGroup(group)).members.length === 2, 'A 看到 C 退群');
   const late = await over(group, [a, b]).say(a, { text: '她走了 @C', mentions: [c.root], replyTo: hers.id }), message = byId(await read(b), late);
   assert.deepEqual([message.mentions, message.quote], [undefined, { sender: c.root, senderName: titleOf(c.root), text: '我说的' }]);
   // 退了的人发不出改动。
@@ -199,8 +200,8 @@ test('群聊 @：只留发送时在籍的，去重、去掉自己；回复谁就
 
 test('群聊：重新入群后撤得了以前的；退群期间别人照样能回应它', async t => {
   const { a, b, group, say, read, seen } = await talk(t, '群聊'), old = await say(b, '上一任期说的');
-  await b.engine.leaveGroup(group);
-  await until(async () => (await a.engine.getGroup(group)).members.length === 1, 'A 看到 B 退群');
+  await b.engine.membership.leaveGroup(group);
+  await until(async () => (await a.engine.membership.getGroup(group)).members.length === 1, 'A 看到 B 退群');
   await over(group, [a, b]).post(a, react(old, '😢'));
   await invite(a, b, group);
   await until(async () => faces(byId(await read(b), old))?.length === 1, 'B 补齐离开期间的回应');
@@ -219,12 +220,37 @@ test('单聊：发布结果未知但已进账本，重跑认得出那一条，�
 });
 
 test('群聊：签完入了账、没来得及回结果就断了，重跑给那一条', async t => {
-  const { a, b, group, say, read, post } = await talk(t, '群聊'), target = await say(b, '目标'), id = newCall(), { sendText } = a.engine;
-  a.engine.sendText = async (...input) => { await sendText(...input); throw new Error('断了'); };
+  const { a, b, group, say, read, post } = await talk(t, '群聊'), target = await say(b, '目标'), id = newCall(), { sendText } = a.engine.messages;
+  a.engine.messages.sendText = async (...input) => { await sendText(...input); throw new Error('断了'); };
   await assert.rejects(post(a, react(target, '👍'), { id }), error => error.effects === 'unknown');
   await a.stop();
   await a.start();
   const signed = bodies(a).length, sent = await post(a, react(target, '👍'), { id }), messages = await read(a);
   assert.deepEqual([bodies(a).length, messages.at(-1).id, messages.length], [signed, sent.id, 2]);
-  assert.equal((await a.engine.getGroup(group)).active, true);
+  assert.equal((await a.engine.membership.getGroup(group)).active, true);
+});
+
+// 四样各来一次：引用、@（群里）、撤回、回应与取消。
+async function everything({ a, b, group, say }) {
+  const theirs = await say(b, '旧版说的'), secret = await say(a, '发错了'), kept = await say(a, '留着');
+  return { theirs, secret, kept, reply: await say(a, { text: '引用回复', replyTo: theirs.id }), mention: await say(a, { text: '@旧版 看这里', ...(group ? { mentions: [b.root] } : {}) }),
+    gone: await say(a, recall(secret)), up: await say(a, react(theirs, '👍')), heart: await say(a, react(theirs, '❤️')), undone: await say(a, react(theirs, '❤️', true)), last: await say(a, '后面的消息') };
+}
+
+test('群里经 B 中转：改动转到 C 那里并生效；状态目录里没有另存索引', async t => {
+  const chat = await talk(t, '群聊'), { net, a, b, group } = chat, c = await net.node('C', { sessions: true });
+  net.befriend(b, c);
+  await invite(b, c, group);
+  const { say, read } = over(group, [a, b, c]), sent = await everything({ a, b, group, say });
+  const answer = await say(c, { text: '隔着也看得到', replyTo: sent.kept.id }), hers = await say(c, react(sent.kept, '👍'));
+  assert.equal(a.friends.has('C'), false, 'A 与 C 只能经 B');
+  const [mine, far] = [await read(a), await read(c)], sorted = messages => messages.map(({ cursor, ...message }) => message).toSorted((x, y) => (x.id < y.id ? -1 : 1));
+  assert.deepEqual(sorted(far), sorted(mine));
+  assert.deepEqual([byId(far, sent.secret).recalled, faces(byId(far, sent.theirs)), byId(far, answer).quote.text, faces(byId(mine, sent.kept))], [true, [['👍', [a.root]]], '留着', [['👍', [c.root]]]]);
+  assert.ok(byId(await read(b), hers));
+  // 状态目录里没有另存索引：事件日志一行一条原件，别的只有易变状态。
+  const [root] = await readdir(join(c.dir, 'roots')), dir = join(c.dir, 'roots', root, 'groups-v2'), [one] = await readdir(dir);
+  assert.deepEqual((await readdir(join(dir, one))).toSorted(), ['events.ndjson', 'state.json']);
+  assert.ok((await readFile(join(dir, one, 'events.ndjson'), 'utf8')).trim().split('\n').every(line => JSON.parse(line).record.sig));
+  await until(async () => (await b.engine.membership.getGroup(group)).members.length === 3, 'B 看到三人');
 });

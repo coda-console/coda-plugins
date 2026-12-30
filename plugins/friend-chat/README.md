@@ -105,6 +105,8 @@
 
 ## 无群主群组（`lib/group-*.mjs`）
 
+群引擎（`lib/group-engine.mjs`）只管装配、身份切换、对齐与启停，对外分四个领域：群籍（`lib/group-membership.mjs`）、消息（`lib/group-messages.mjs`）、附件（`lib/group-attachments.mjs`）、加好友（`lib/group-friend-add.mjs`）。
+
 群里的成员是**人**（个人身份），机器只是替他签字的笔：一个人有几台机器都算同一个成员，在哪台上都能看、能发，产品界面不出现机器。一条事件就是一份签名的不可变记录，没有编号，也不写设备；经谁转来都不影响真假，按内容哈希去重。
 
 **与 0.11.0 及更早不互通。** 事件与快照是第 2 版（`v: 2`），不读第 1 版，也没有迁移：升级前的群作废，升级后重新建；旧文件（`groups/`）不读也不删。每台机器公开的群同步名片 `friend-chat/group-endpoint` 带 `groups: 2`；对方的名片没有它或更低时不与它同步，邀请直接回「请让对方把插件升级」，不签发。
@@ -144,7 +146,7 @@
 
 ### 同步与存储
 
-- **传输与名片**（`lib/group-sync.mjs`、`lib/group-endpoint.mjs`）：相邻的直连好友经各自本机那条 `friend-chat/group-sync@1` 记录的三条流交换群事件：`invite` 投首跳邀请，`sync` 按游标 `pull` 补齐、`push` 推送，`events` 长读新事件。拨号前读对方机器钥匙签的名片 `friend-chat/group-endpoint` 拿到那条记录的 ID，断了退避重连；放不放行、在不在籍、验收邀请都由群引擎（`lib/group-engine.mjs`）判断。
+- **传输与名片**（`lib/group-sync.mjs`、`lib/group-endpoint.mjs`）：相邻的直连好友经各自本机那条 `friend-chat/group-sync@1` 记录的三条流交换群事件：`invite` 投首跳邀请，`sync` 按游标 `pull` 补齐、`push` 推送，`events` 长读新事件。拨号前读对方机器钥匙签的名片 `friend-chat/group-endpoint` 拿到那条记录的 ID，断了退避重连；放不放行、在不在籍由 `lib/group-identity.mjs` 判断，入账与验收邀请在 `lib/group-ledger.mjs`。
 - **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors/<机器公钥>`，`{ v: 2, group, type: 'neighbors', termHash, peers: [{ author, machine }], inboxPublicKey?, machineId? }`（`inboxPublicKey` 是这台后端的 X25519 收件公钥，无填充规范 base64url 的 32 字节；`machineId` 是它在 `coda/machine@1` 里的机器 ID，即好友邀请 header 的 `issuerMachine`）。每台机器各签一条，签名时间最新者胜，每人至多留 16 台；只收在籍者的，不进永久日志，退群即清。
 - **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、`friend-request`、`friend-invite`，资格事件完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页。
 - **落盘**：`roots/<个人身份的哈希>/groups-v2/<群的哈希>/events.ndjson` 只追加，每行 `{ receivedAt, record }`。本机接收时间 `receivedAt` 只留在本机日志，验签、哈希、排序、同步与搬运都只用原件 `record`。末尾没有换行的半截行按原始字节起点截掉；与前面已入账的是同一原件的行跳过，日志不改写（换版本时新旧两个进程同时活着，会把同一条各写一遍）；其余完整行必须直接入账，做不到的见下一条。`state.json`（邻居快照、同步元数据与邀请待办；同步游标按对端机器记）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
