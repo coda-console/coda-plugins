@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 意图确认（README「多棒接力」）：一次开工确认管同一根会话里的几棒。带 confirm 发起，message 写整单需求与分棒计划；确认后立即结束，交出 intentId。
+<!-- 意图确认（README「多棒接力」）：一次开工确认管同一根会话里的几棒。带 confirm 发起，message 写整单的意图三段，分几棒、先后顺序在对话里说；确认后立即结束，交出 intentId。
      startedBy 照抄宿主给的开工来历：只有 user（机主本人点的「开工」）才算数，由 owner-context 核实。
-     它只免去后续各棒的开工确认，不放宽合并的签署。 -->
+     后续各棒都对着它核验。它免去各棒的开工确认，不放宽合并的签署。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   id="intent-definitions" targetNamespace="https://coda.pub/plugins/canon">
   <process id="intent" name="意图确认" isExecutable="true" coda:title='{{if inputs.title = "" then "意图确认" else "意图：" + inputs.title}}'>

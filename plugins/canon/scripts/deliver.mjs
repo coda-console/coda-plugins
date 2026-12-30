@@ -1,4 +1,5 @@
 // 环境交付（deliver.bpmn）的各步：读冻结环境的改动、登记成员（过了门禁、成功结束的 canon/develop）、签署、逐仓合并、合并后流程与结果。只合一批，不等发包。
+// 意图（intent.mjs）在「准备交付」定下来，记在台账里；每次改动都由做改动的那一步写进输出 intent，各仓的 develop 经 owner-context 读它。
 // 台账是产物 deliver.json，每次整份原子写。接下来做什么都从台账推出来（hook-next），中断后重跑任何一步都从真实状态接着走。
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -9,13 +10,14 @@ import { deliveryMembers, scanBaseline } from './delivery-baseline.mjs';
 import { closeFences } from './details.mjs';
 import { checksProblem } from './github-checks.mjs';
 import { defaults, missingText, pagesOf, ticked } from './hooks.mjs';
+import { adoptChanges, changesText, checklistText, combine, groupedText, intentText, isFine, readChanges, readItems, reword } from './intent.mjs';
 import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
 import { byOwner, fail, followers, json, lastFailure, mergedDrift, now, output, outputs, ownEnv, ownerContext, prDrift, queued, saveAtomic, self, short, viewPr } from './shared.mjs';
-import { openText } from './verify-lib.mjs';
+import { counterexamplesText } from './verify-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, answer = json('RESPONSE', {}), note = String(answer.note ?? '').trim();
 const path = join(env.CODA_ARTIFACTS, 'deliver.json');
-const ledger = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { v: 2, mode: 'failed', error: '还没有读取环境', plan: { expected: [], scope: [], manual: false }, revision: 0, members: [], feedback: '' };
+const ledger = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { v: 3, mode: 'failed', error: '还没有读取环境', plan: { expected: [], scope: [], manual: false }, revision: 0, members: [], feedback: '' };
 // 每个步骤都是新进程，协议的校验器加载慢：只在校验环境清单与勾选项时加载。
 const validators = () => import('@coda-console/protocol/workflow');
 const save = (changes = {}) => saveAtomic(path, Object.assign(ledger, changes));
@@ -38,8 +40,13 @@ const mapped = m => ['entry', 'unique'].includes(m.mapping);
 // 非环境会话里宿主只许发起项目的跨项目挂点与本机同步：别的项目只合并。
 const foreign = ({ ready }) => ledger.mode !== 'environment' && ready.projectId !== ledger.entryProjectId;
 
+// 一张清单：每一条在各成员那里的结论合成一个。
+const checklist = () => combine(ledger.intent, ledger.members.map(({ name, ready }) => ({ name, results: ready.results })), ledger.intent.shared);
+const publish = () => output('intent', JSON.stringify(ledger.intent));
+
 // 交回「登记成员」：原因写在卡上，签署作废。
-const collect = (text, changes = {}) => { save({ feedback: text, approval: null, sign: null, ...changes }); output('route', 'collect'); };
+const back = (text, changes = {}) => save({ feedback: text, approval: null, sign: null, ...changes });
+const collect = (text, changes) => { back(text, changes); output('route', 'collect'); };
 // 这个成员的凭据作废：须由同一个项目新的一条 develop 换掉。已合并的保留，别的成员不受影响。gone 是它的 PR 已经不开着，提交不变、另开 PR 也行。
 const stale = (member, reason, gone = false) => { Object.assign(member, { stale: { reason, gone } }); delete member.mergingHead; };
 const AGAIN = '在它的目录里改好并提交，重新扫描后照「交接」重新发起 develop（inputs 带 report，沿用原来的 PR），过了门禁再登记剩余的成员：换过的写新的运行 ID，没作废的仍写原来的';
@@ -63,9 +70,9 @@ function recordMerged(member, pr) {
 const baseMoved = ({ base, checkedBase }, pr) => pr.baseTip === checkedBase ? '' : `目标分支 ${base} 在保护检查之后又前进了`;
 // 不能按合并策略自动签署的原因：设了策略却不能时写在批准卡最上面。
 function autoBlocks(members, missing) {
-  const { deferred, handed } = ledger;
-  const blocks = [deferred && '你选过「暂不合并」，之后都由你批准', handed,
-    ...members.flatMap(({ name, ready }) => [!ready.cleanVerify && '核验后还有没解的原话偏离或反例', ...decisionBlocks(needsOf(ready))].filter(Boolean).map(why => `${name} ${why}`)),
+  const { deferred, handed, intent } = ledger, rest = checklist().filter(row => !isFine(row));
+  const blocks = [deferred && '你选过「暂不合并」，之后都由你批准', handed, !intent.confirmed && '意图还没经你确认', rest.length && groupedText(rest),
+    ...members.flatMap(({ name, ready }) => [ready.openCounterexamples.length && '核验后还有没解的反例', ...decisionBlocks(needsOf(ready))].filter(Boolean).map(why => `${name} ${why}`)),
     missing.length && `默认勾选的合并后流程要你填字（${missingText(missing)}）`].filter(Boolean);
   // 都满足才逐个读此刻的 GitHub 检查与目标分支，有一个不过就不再读。
   for (const { name, ready } of blocks.length ? [] : members) {
@@ -80,7 +87,8 @@ function autoBlocks(members, missing) {
 // —— 写给人看的 ——
 const scopeText = () => `开工预计：${ledger.plan.expected.join('、') || '没有指定'}。`;
 function contextText() {
-  const lines = [], { mode, plan, snapshot } = ledger, members = board();
+  const { mode, plan, snapshot, intent } = ledger, members = board();
+  const lines = [intent.confirmed ? '### 意图' : '### 意图（Agent 写的，机主还没确认过）', intentText(intent), ''];
   if (mode === 'environment') {
     lines.push(`${scopeText()}环境 checkout ${snapshot.checkoutId}。`);
     const blocked = members.filter(m => m.disposition === 'blocked'), landed = landedProjects(), left = members.filter(m => m.disposition === 'ready'), ready = left.filter(m => !landed.has(m.projectId)), late = left.filter(m => landed.has(m.projectId)), done = members.filter(m => m.disposition === 'already-merged');
@@ -112,16 +120,16 @@ function contextText() {
   return lines.join('\n');
 }
 const hookNames = (member, hooks) => hooks.map(({ workflow }) => member.offered.find(o => o.id === workflow)?.name ?? workflow).join('、');
-// 批准卡：最上面是要用户先看的（没解的条目、须他批准的改动），然后逐仓的 PR、提交与取证，都在一张卡上。
-function cardText(members, picked) {
-  const open = members.filter(({ ready }) => !ready.cleanVerify), decided = members.map(member => [member, decisionsText(needsOf(member.ready))]).filter(([, text]) => text);
+// 批准卡：最上面是意图的清单，然后是没解的反例、须他批准的改动，最后逐仓的 PR 与提交，都在一张卡上。why 是合并策略没有自动签署的原因。
+function cardText(members, picked, why) {
+  const open = members.filter(({ ready }) => ready.openCounterexamples.length), decided = members.map(member => [member, decisionsText(needsOf(member.ready))]).filter(([, text]) => text);
   return [
-    ...open.map(({ name, ready }) => `### ⚠ ${name}：核验后仍有没解的条目\n${openText({ wordDeviations: ready.openDeviations, counterexamples: ready.openCounterexamples }).replace(/^### /gm, '#### ')}${ready.declinedReason ? `\n\n**主 Agent 不改的理由**\n${closeFences(ready.declinedReason)}` : ''}`),
+    checklistText(ledger.intent, checklist()), why,
+    ...open.map(({ name, ready }) => `### ⚠ ${name}：核验后仍没解的反例\n${counterexamplesText(ready.openCounterexamples)}${ready.declinedReason ? `\n\n**主 Agent 不改的理由**\n${closeFences(ready.declinedReason)}` : ''}`),
     ...decided.map(([{ name }, text]) => text.replace('### ', `### ${name}：`)),
     `### 按顺序合并\n${members.map((member, i) => { const { name, ready } = member; return [`${i + 1}. **${name}** ${ready.pr.url}`,
-      `   - 合进 ${ready.base}，提交 ${short(ready.head)}，方式 ${ready.method}`, `   - 真实入口：${ready.mainPath.status === 'verified' ? '已实测' : '没验到'}。${ready.mainPath.summary.replace(/\s*\n\s*/g, ' ')}`,
+      `   - 合进 ${ready.base}，提交 ${short(ready.head)}，方式 ${ready.method}`,
       foreign(member) && '   - 只合并，不跑合并后流程（非环境会话）', picked && `   - 合并后运行：${hookNames(member, picked[i]) || '不运行'}`].filter(Boolean).join('\n'); }).join('\n')}`,
-    ...members.flatMap(({ name, ready }) => (ready.mainPath.screenshots ?? []).map((path, i) => `![${name} 运行态截图 ${i + 1}](${path})`)),
     scopeText(),
   ].filter(Boolean).join('\n\n');
 }
@@ -175,22 +183,50 @@ function register() {
   if (twice) no(`同一个 PR 登记了两次：${twice}`);
   const projects = placed.map(m => m.ready.projectId);
   if (new Set(projects).size !== projects.length) no('同一个项目登记了两个 PR：一次交付里一个项目只合一个，另一个留到下一次交付');
-  save({ revision: ledger.revision + 1, members: placed, feedback: '', handed: '', approval: null, sign: null });
+  // 成员里机主同意改过的条目带进交付；说法对不上的不登记。
+  const { items, problem } = adoptChanges(ledger.intent.items, [...fresh.values()].map(({ name, ready }) => ({ name, reworded: ready.reworded })));
+  if (problem) no(problem);
+  save({ intent: { ...ledger.intent, items }, revision: ledger.revision + 1, members: placed, feedback: '', handed: '', approval: null, sign: null });
+}
+
+// 「登记成员」的答复去哪里。
+function answered() {
+  const { choice } = answer;
+  if (choice === 'stop') { outputs({ route: 'stop', result: JSON.stringify({ v: 3, title: env.TITLE ?? '', members: ledger.members.map(member => ({ ...resultOf(member), state: stateOf(member) })) }) }); return; }
+  if (choice === 'rescan') { save({ feedback: '' }); output('route', 'discover'); return; }
+  if (choice === 'reword') {
+    const { problem, ...proposal } = readChanges(note, ledger.intent.items);
+    if (problem) { collect(`请机主改意图的备注没有读通：${problem}。`); return; }
+    save({ proposal });
+    outputs({ route: 'reword', proposal: changesText(proposal, ledger.intent) });
+    return;
+  }
+  if (ledger.mode === 'failed') { collect('冻结环境还没读到，不能登记，也不能结束。请排查后选「重新扫描」。'); return; }
+  if (choice === 'none') {
+    const left = board().filter(m => ['ready', 'blocked'].includes(m.disposition));
+    if (ledger.members.length || left.length) collect(`还有${left.length ? `没交付的改动（${left.map(m => m.mount).join('、')}）` : '已登记还没合并的成员'}，不能按没有成员结束。`);
+    else output('route', 'none');
+    return;
+  }
+  if (choice === 'scope') { collect(ledger.mode !== 'environment' ? '这不是多仓环境，没有目录要核对，直接登记成员。' : selectScope(ledger.plan, board(), note) || '范围已核对，请照清单交接。'); return; }
+  try { register(); output('route', 'next'); } catch (e) { if (!e.refused) throw e; collect(`登记没有通过：${e.message}`); }
 }
 
 switch (action) {
-  // 发起时没同时给需求名与需求原文，由主 Agent 写：第一行需求名，其后是目标。
+  // 发起时没同时给需求名与意图，由主 Agent 写：第一行需求名，其后是意图；发起时已经带了意图的只补需求名，机主确认过的文字不重写。
   case 'brief': {
-    const [title, ...rest] = note.split(/\r?\n/), goal = rest.join('\n').trim(), whole = Boolean(title.trim() && goal);
-    outputs({ route: whole ? 'init' : 'brief', title: title.trim(), goal, feedback: whole ? '' : '备注第一行写需求名，空一行后写目标与完成标准，两样都要有。' });
+    const [title, ...rest] = note.split(/\r?\n/), goal = rest.join('\n').trim(), whole = Boolean(title.trim() && (goal || env.MESSAGE));
+    outputs({ route: whole ? 'init' : 'brief', title: title.trim(), goal, feedback: whole ? '' : env.MESSAGE ? '备注第一行写需求名。' : '备注第一行写需求名，空一行后写意图，两样都要有。' });
     break;
   }
-  // 带了多棒意图的：先核实它，不能用就不开工。
-  case 'init':
-    if (env.INTENT) ownerContext({ intent: env.INTENT });
-    save({ plan: { ...ledger.plan, expected: names(env.EXPECTED), reviewer: json('REVIEWER') } });
-    outputs({ title: env.TITLE, goal: env.GOAL, v: '2' });
+  // 定下意图：带了多棒意图的用那次确认的，不能用就不开工；其余用发起这次交付的文字，没有才用「写需求」卡上写的，那时机主还没确认过。
+  case 'init': {
+    const { intent: { text, confirmed, shared } } = ownerContext({ intent: env.INTENT }), given = text || env.GOAL;
+    save({ intent: { text: given, confirmed: Boolean(text) && confirmed, shared, items: readItems(given, env.TITLE) }, plan: { ...ledger.plan, expected: names(env.EXPECTED), reviewer: json('REVIEWER') } });
+    outputs({ title: env.TITLE, v: '3' });
+    publish();
     break;
+  }
   // 冻结环境的改动清单：不合规范直接失败，不当作没有改动。
   case 'environment': {
     const snapshot = json('SNAPSHOT'), problem = (await validators()).environmentChangesProblem(snapshot);
@@ -210,21 +246,21 @@ switch (action) {
     break;
   }
   case 'context':
+    // 「核对登记」重跑时它以前的输出就没了，所以每次回到登记卡都再写一份意图。
     outputs({ text: contextText(), hasEnvironment: ledger.mode === 'environment' });
+    publish();
     break;
-  case 'register': {
-    const { choice } = answer;
-    if (choice === 'stop') { outputs({ route: 'stop', result: JSON.stringify({ v: 2, title: env.TITLE ?? '', members: ledger.members.map(member => ({ ...resultOf(member), state: stateOf(member) })) }) }); break; }
-    if (choice === 'rescan') { save({ feedback: '' }); output('route', 'discover'); break; }
-    if (ledger.mode === 'failed') { collect('冻结环境还没读到，不能登记，也不能结束。请排查后选「重新扫描」。'); break; }
-    if (choice === 'none') {
-      const left = board().filter(m => ['ready', 'blocked'].includes(m.disposition));
-      if (ledger.members.length || left.length) collect(`还有${left.length ? `没交付的改动（${left.map(m => m.mount).join('、')}）` : '已登记还没合并的成员'}，不能按没有成员结束。`);
-      else output('route', 'none');
-      break;
-    }
-    if (choice === 'scope') { collect(ledger.mode !== 'environment' ? '这不是多仓环境，没有目录要核对，直接登记成员。' : selectScope(ledger.plan, board(), note) || '范围已核对，请照清单交接。'); break; }
-    try { register(); output('route', 'next'); } catch (e) { if (!e.refused) throw e; collect(`登记没有通过：${e.message}`); }
+  case 'register':
+    answered();
+    publish();
+    break;
+  // 机主本人决定改不改意图。同意就换成新说法，核验过旧说法的成员要重新核验那一条；都回登记卡。
+  case 'reworded': {
+    const said = note ? `：${note}` : '。';
+    if (!byOwner(answer)) fail('改意图只认机主本人的答复');
+    if (answer.choice === 'agree') back(`机主同意改意图${said}\n改过的条目以上面写的为准。已经核验过旧说法的成员要重新发起 develop；进行中的下一次核验会用新说法。${ledger.intent.shared ? '后面几棒要跟着改的，重新发起 intent。' : ''}`, { intent: { ...ledger.intent, items: reword(ledger.intent.items, ledger.proposal.changes) } });
+    else back(`机主没有同意改意图，按原来的做${said}`);
+    publish();
     break;
   }
   // 按台账决定接下来做什么：签署、当前成员的合并或收尾，或全部完成。
@@ -266,8 +302,8 @@ switch (action) {
       outputs({ route: 'page', page: done, options: await checked(pages[done]), body: `合并后要跑哪些流程（第 ${done + 1}/${pages.length} 页，共 ${options.length} 项，[编号] 是成员的合并顺序）。都选好后在一张卡上统一批准。${ledger.sign.feedback ? `\n\n**${ledger.sign.feedback}**` : ''}` });
       break;
     }
-    outputs({ route: 'card', options: pages.length > 1 ? '[]' : await checked(options), body: [ledger.sign.feedback && `**${ledger.sign.feedback}**`, policy && `合并策略这次没有自动签署：${policy.problem ?? blocks.join('；')}。`,
-      cardText(members, pages.length > 1 ? byMember(members, ledger.sign.pages.flat()) : null)].filter(Boolean).join('\n\n') });
+    outputs({ route: 'card', options: pages.length > 1 ? '[]' : await checked(options), body: [ledger.sign.feedback && `**${ledger.sign.feedback}**`,
+      cardText(members, pages.length > 1 ? byMember(members, ledger.sign.pages.flat()) : null, policy && `合并策略这次没有自动签署：${policy.problem ?? blocks.join('；')}。`)].filter(Boolean).join('\n\n') });
     break;
   }
   case 'configured': {
@@ -389,7 +425,7 @@ switch (action) {
   case 'summary': {
     const text = merged().map(({ id, name, ready, merge, sync, selected, approvedBy }) => [`- **${name}** ${ready.pr.url} → ${merge.oid}（${approvedBy === 'merge-policy' ? '按合并策略自动签署' : '你批准'}）`,
       `  - 本机托管克隆：${sync}`, ...(selected ?? []).map(hook => `  - ${hook.workflow}：${STATE[hook.state]}${hook.reason ? `（${hook.reason}）` : ''}`), `  - 成员运行：coda://workflow-runs/${id}`].join('\n')).join('\n');
-    output('result', JSON.stringify({ v: 2, title: env.TITLE ?? '', members: merged().map(resultOf), summary: text }));
+    output('result', JSON.stringify({ v: 3, title: env.TITLE ?? '', members: merged().map(resultOf), summary: text }));
     break;
   }
   default: fail(`未知的交付步骤：${action}`);

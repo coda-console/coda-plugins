@@ -7,8 +7,10 @@ import { agent, digest, later, RUN, sha, walk, world } from './engine.mjs';
 const mount = (name, over = {}) => ({ mount: name, repo: `github.com/acme/${name}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique', projectId: `p-${name}`, candidates: [{ id: `p-${name}`, name }],
   worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, disposition: 'ready', reasons: [], ...over });
 const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [mount('self', { projectId: 'p-env', candidates: [{ id: 'p-env', name: 'env' }], mapping: 'entry', head: sha('9'), treeChanged: false, disposition: 'no-net-change' }), ...members] });
-const ready = (name, over = {}) => ({ v: 2, delivery: RUN, source: 'canon', runId: `run-${name}`, attempt: 1, projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', checkedBase: sha('b'), head: sha('a'), method: 'squash',
-  checks: { approvalRuns: [{ workflow: 'guard', runId: 'guard', state: 'succeeded' }], checkRuns: [], premergeRuns: [], githubHead: sha('a') }, approvalNeeds: { base: sha('b'), head: over.head ?? sha('a'), items: [], unknown: [] }, cleanVerify: true, mainPath: { status: 'verified', summary: '跑通了', screenshots: [] }, openDeviations: [], openCounterexamples: [], declinedReason: '', ...over });
+// 意图默认只有一条，各仓都做到了。
+const GOAL = '两个仓一起改', item = (id, text, over = {}) => ({ id, text, ...over }), answer = (id, text, over = {}) => ({ id, text, result: 'done', ran: '起了服务', saw: '看到了', at: sha('a'), screenshots: [], ...over });
+const ready = (name, over = {}) => ({ v: 3, delivery: RUN, source: 'canon', runId: `run-${name}`, attempt: 1, projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', checkedBase: sha('b'), head: sha('a'), method: 'squash',
+  checks: { approvalRuns: [{ workflow: 'guard', runId: 'guard', state: 'succeeded' }], checkRuns: [], premergeRuns: [], githubHead: sha('a') }, approvalNeeds: { base: sha('b'), head: over.head ?? sha('a'), items: [], unknown: [] }, clean: true, items: [item(1, GOAL)], results: [answer(1, GOAL)], reworded: [], openCounterexamples: [], numbered: { C: 0 }, triaged: false, reworks: 0, declinedReason: '', ...over });
 // 成员运行只给结束输出：交付不看它的内部步骤。
 const record = (value, over = {}) => ({ found: true, id: value.runId, local: true, project: value.projectId, plugin: 'canon', workflow: 'develop', state: 'succeeded', spec: { inputs: { delivery: RUN } },
   status: { state: 'succeeded', outputs: { outcome: 'ready', commit: '', result: JSON.stringify(value) } }, ...over });
@@ -19,7 +21,7 @@ const register = note => ({ choice: 'register', note });
 function setup(t, { members = [ready('api'), ready('app')], mounts = members.map(m => mount(m.repo.split('/').at(-1), { head: m.head })), policy = false, joiners = {}, ...over } = {}) {
   const w = world(t, over), board = { value: snapshot(...mounts) }, ran = [], told = [];
   const put = (value, over) => w.change(now => { now.runs[value.runId] = record(value, over); now.prs[value.pr.url] = prOf(value); });
-  w.change(now => { now.runs[RUN] = { found: true, id: RUN, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: {}, status: {}, ...now.runs[RUN] }; });
+  w.change(now => { now.runs[RUN] = { found: true, id: RUN, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { origin: { by: 'user', session: 'thread-1' } }, status: {}, ...now.runs[RUN] }; });
   members.forEach(value => put(value));
   if (policy) w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
   const actions = {
@@ -29,7 +31,7 @@ function setup(t, { members = [ready('api'), ready('app')], mounts = members.map
     'fast-forward-repo': () => ({ result: 'updated', reason: '' }),
     'tell-session': params => { told.push(params); },
   };
-  const go = (answers, options = {}) => walk(w, 'deliver', { inputs: { title: '跨仓需求', expected: 'api app' }, message: '两个仓一起改', ...options, actions: { ...actions, ...options.actions },
+  const go = (answers, options = {}) => walk(w, 'deliver', { inputs: { title: '跨仓需求', expected: 'api app' }, message: GOAL, ...options, actions: { ...actions, ...options.actions },
     answers });
   return { w, board, put, go, ran, told, merges: () => w.calls().filter(call => call.args[1] === 'merge').map(call => call.args[call.args.indexOf('--repo') + 1].split('/').at(-1)) };
 }
@@ -45,7 +47,7 @@ test('两个仓：给出交接命令，一张卡批准，串行合并并逐项�
   assert.equal(result.end, 'done');
   const [collect] = result.cards('collect'), ref = `refs/heads/delivery/${RUN}/${sha('a')}`;
   for (const part of [`push --force-with-lease=${ref}: origin ${sha('a')}:${ref}`, 'workflow="develop"', 'message="<本仓分工：', `"handoffRef":"${ref}"`, `"handoffHead":"${sha('a')}"`, `"delivery":"${RUN}"`, '"base":"main"', '"title":"跨仓需求"']) assert.ok(collect.text.includes(part), part);
-  assert.deepEqual([Object.keys(collect.choices), collect.choices.register], [['register', 'scope', 'rescan', 'none', 'stop'], []]);
+  assert.deepEqual([Object.keys(collect.choices), collect.choices.register], [['register', 'scope', 'reword', 'rescan', 'none', 'stop'], []]);
   assert.match(result.cards('approve')[1].text, /还缺文字（\[1\] api: 部署 的「更新说明」）/);
   assert.deepEqual(result.cards('approve')[0].choices.approve.map(o => [o.id, o.name]), [['o_0_0', '[1] api: 部署'], ['o_1_0', '[2] app: 预览']]);
   assert.deepEqual(f.merges(), ['api', 'app']);
@@ -53,15 +55,19 @@ test('两个仓：给出交接命令，一张卡批准，串行合并并逐项�
   assert.ok(result.path.indexOf('run-hook') < result.path.lastIndexOf('merge'), '前一个仓的挂点做完才合并下一个');
   const { end, outcome, result: json, asked, path, context, cards, times, ...rest } = result, { summary, ...done } = JSON.parse(json), oid = '1e'.repeat(20);
   assert.deepEqual([outcome, rest], ['merged', {}]);
-  assert.deepEqual(done, { v: 2, title: '跨仓需求', members: ['api', 'app'].map((name, i) => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: oid, runId: `run-${name}`, localSync: 'updated', afterMerge: ['deploy：已运行', 'preview：已运行'][i] })) });
+  assert.deepEqual(done, { v: 3, title: '跨仓需求', members: ['api', 'app'].map((name, i) => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: oid, runId: `run-${name}`, localSync: 'updated', afterMerge: ['deploy：已运行', 'preview：已运行'][i] })) });
   assert.match(summary, /api.*pull\/1 → 1e1e[\s\S]*deploy：已运行[\s\S]*app/);
   assert.deepEqual(f.told, [{ key: `${RUN}:merged`, text: `需求「跨仓需求」已全部合并。\n各仓的合并提交见 coda://workflow-runs/${RUN}` }]);
 });
 
-test('需求没写全先由主 Agent 补写', async t => {
-  const f = setup(t, { members: [ready('api')] });
+test('意图没写全先由主 Agent 补写：批准卡写明还没经机主确认，策略有效也不自动签署；发起时写了意图、只缺需求名的不用重写', async t => {
+  const f = setup(t, { members: [ready('api')], policy: true });
   const result = await f.go({ brief: [{ choice: 'start', note: '只有名字' }, { choice: 'start', note: '跨仓需求\n\n两个仓一起改' }], collect: [register('run-api')], approve: [{ choice: 'approve' }] }, { inputs: { expected: 'api' }, message: '' });
   assert.deepEqual([result.end, result.times('brief'), JSON.parse(result.result).title], ['done', 2, '跨仓需求']);
+  assert.match(result.cards('collect')[0].text, /### 意图（Agent 写的，机主还没确认过）\n两个仓一起改/);
+  assert.match(result.cards('approve')[0].text, /^需求：跨仓需求\n\n这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*没有自动签署：意图还没经你确认/);
+  const g = setup(t, { members: [ready('api')], policy: true }), named = await g.go({ brief: [{ choice: 'start', note: '跨仓需求' }], collect: [register('run-api')] }, { inputs: { expected: 'api' } });
+  assert.deepEqual([named.end, named.times('approve'), g.w.artifact('deliver').intent], ['done', 0, { text: GOAL, confirmed: true, shared: false, items: [item(1, GOAL)] }]);
 });
 
 test('登记核对凭据、盘面与范围：不对的逐条退回，改对后才进签署', async t => {
@@ -71,17 +77,19 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
     bad(null, /有改动的目录没有登记：app/, 'run-api'),
     bad(null, /不是本机的 canon\/develop 运行/, 'run-none\nrun-app'),
     bad(() => f.put(ready('api', { delivery: 'other' })), /run-api 的合格凭据不合法：delivery/),
-    bad(() => f.put(ready('api', { openCounterexamples: [counter] })), /合格凭据不合法：cleanVerify/),
+    bad(() => f.put(ready('api', { openCounterexamples: [counter] })), /合格凭据不合法：clean$/m),
     bad(() => f.put(ready('api', { pr: { number: 2, url: api.pr.url } })), /合格凭据不合法：pr 与 repo、编号对不上/),
     bad(() => f.put(ready('api', { repo: 'github.com/acme/app' })), /合格凭据不合法：pr 与 repo、编号对不上/),
     bad(() => f.put(ready('api', { pr: { number: 1, url: `${api.pr.url}/files` } })), /合格凭据不合法：pr$/m),
     ...[undefined, 'x', [null], [{}], [{ workflow: 'guard' }], [{ workflow: 'guard', runId: ' ' }], [{ workflow: 1, runId: 'guard' }]].map(approvalRuns => bad(() => f.put(ready('api', { checks: { ...api.checks, approvalRuns } })), /合格凭据不合法：checks\.approvalRuns/)),
-    ...['a.png', [1], null].map(screenshots => bad(() => f.put(ready('api', { mainPath: { ...api.mainPath, screenshots } })), /合格凭据不合法：mainPath\.screenshots/)),
+    ...[[{ items: [] }, 'items'], [{ items: [item(2, GOAL)] }, 'items'], [{ results: undefined }, 'results'], [{ results: [] }, 'results'], [{ results: [answer(1, GOAL, { result: 'pass' })] }, 'results'], [{ results: [answer(1, GOAL, { saw: '' })] }, 'results'],
+      [{ results: [answer(1, GOAL, { screenshots: 'a.png' })] }, 'results'], [{ results: [answer(1, GOAL, { result: 'unverified' })] }, 'clean'], [{ clean: 'yes' }, 'clean'], [{ reworded: null }, 'reworded'], [{ reworded: [{ id: 1, from: '旧的', text: '对不上' }] }, 'reworded'],
+      [{ openCounterexamples: [null] }, 'openCounterexamples']].map(([over, key]) => bad(() => f.put(ready('api', over)), new RegExp(`合格凭据不合法：${key}$`, 'm'))),
     bad(() => f.put(ready('api', { checkedBase: '' })), /合格凭据不合法：checkedBase/),
     bad(() => f.put(api, { state: 'running' }), /run-api 还没有过门禁并成功结束（running）/),
-    bad(() => f.put(api, { status: { outputs: { outcome: 'stopped', result: '{"v":2}' } } }), /run-api 的结束输出 outcome 不是 ready（stopped）/),
+    bad(() => f.put(api, { status: { outputs: { outcome: 'stopped', result: '{"v":3}' } } }), /run-api 的结束输出 outcome 不是 ready（stopped）/),
     bad(() => f.put(api, { status: { jobs: [{ job: 'ready', outputs: { result: JSON.stringify(api) } }] } }), /outcome 不是 ready（没有）/),
-    bad(() => f.put({ ...api, v: 1 }), /不是第 2 版的合格凭据/),
+    bad(() => f.put({ ...api, v: 2 }), /不是第 3 版的合格凭据/),
     bad(() => f.put(api, { plugin: 'other' }), /不是本机的 canon\/develop 运行/),
     bad(() => f.put(ready('api', { head: sha('c') })), /api 的盘面是 a+，run-api 交出的是 c+/),
     bad(() => { f.put(api); f.w.change(now => { now.prs[api.pr.url].headRefOid = sha('d'); }); }, /与它交出的不符：提交 d+/),
@@ -95,7 +103,7 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
   cases.forEach(([, why], i) => assert.match(texts[i + 1], why));
   assert.match(texts.at(-1), /用户选了暂不合并。\n再等等/);
   assert.deepEqual([result.end, f.merges(), result.outcome], ['stopped', [], 'stopped']);
-  assert.deepEqual(JSON.parse(result.result), { v: 2, title: '跨仓需求', members: ['api', 'app'].map(name => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: '', runId: `run-${name}`, localSync: '', afterMerge: '', state: 'registered' })) });
+  assert.deepEqual(JSON.parse(result.result), { v: 3, title: '跨仓需求', members: ['api', 'app'].map(name => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: '', runId: `run-${name}`, localSync: '', afterMerge: '', state: 'registered' })) });
 });
 
 test('多出预计的目录须先核对范围；没有改动也没有成员才能按无成员结束；放弃不合并', async t => {
@@ -112,7 +120,7 @@ test('多出预计的目录须先核对范围；没有改动也没有成员才�
   assert.deepEqual([result.end, f.merges()], ['stopped', []]);
   const empty = setup(t, { members: [] });
   const nothing = await empty.go({ collect: [{ choice: 'none' }] });
-  assert.deepEqual([nothing.end, nothing.outcome, nothing.result], ['nothing', 'empty', '{"v":2,"members":[]}']);
+  assert.deepEqual([nothing.end, nothing.outcome, nothing.result], ['nothing', 'empty', '{"v":3,"members":[]}']);
 });
 
 test('不是环境会话时手动收集，别的项目只合并；读环境的其他失败不能登记', async t => {
@@ -137,7 +145,8 @@ test('合并策略：本人开工、各仓都干净且保护检查没有理由�
   await Promise.all(Object.entries({
     '非本人开工': [{}, /不是你本人开工的/, f => { f.w.env.CODA_RUN_START = 'agent'; }],
     '策略超过 7 天': [{}, /超过现在起 7 天/, f => { f.w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later(8) }] }); }],
-    '有没解的反例': [{ members: app({ cleanVerify: false, openCounterexamples: [counter], declinedReason: '到不了' }) }, /app 核验后还有没解的[\s\S]*⚠ app：核验后仍有没解的条目[\s\S]*旧响应覆盖新状态[\s\S]*主 Agent 不改的理由\*\*\n到不了/],
+    '有没解的反例': [{ members: app({ clean: false, openCounterexamples: [counter], declinedReason: '到不了' }) }, /app 核验后还有没解的反例[\s\S]*⚠ app：核验后仍没解的反例[\s\S]*旧响应覆盖新状态[\s\S]*主 Agent 不改的理由\*\*\n到不了/],
+    '有一条没验到': [{ members: app({ clean: false, results: [answer(1, GOAL, { result: 'unverified', saw: '差真机' })] }) }, /^需求：跨仓需求\n\n1 条里 0 条做到，第 1 条没验到。[\s\S]*   - app：差真机[\s\S]*没有自动签署：第 1 条没验到。/],
     '保护检查有理由': [{ members: app({ approvalNeeds: { base, head, items: ['施工约定变了'], unknown: [] } }) }, /app 有 1 项改动须你批准[\s\S]*### app：须你批准的改动\n- 「施工约定变了」/],
     '有说不清的': [{ members: app({ approvalNeeds: { base, head, items: [], unknown: ['目标分支 main 没有配置'] } }) }, /app 有 1 处说不清要不要你批准[\s\S]*- 说不清：目标分支 main 没有配置/],
     '汇总读不懂': [{ members: app({ approvalNeeds: undefined }) }, /- 说不清：凭据里的这项信息读不懂/],
@@ -244,15 +253,85 @@ test('没作废的成员也能换新运行；同一轮里同一个 PR、同一�
   assert.deepEqual(JSON.parse(result.result).members.map(m => [m.runId, m.state, m.commit]), [['run-api', 'merged', '1e'.repeat(20)], ['run-app-2', 'stale', '']]);
 });
 
+// 三段的意图：两条分给两个仓，第 3 条两个仓都做。
+const THREE = '为什么：两边对不上。\n\n做成什么样\n1. 接口返回新字段\n2. 列表显示新字段\n3. 旧客户端不受影响\n\n不做、不动：不改数据库', texts = ['接口返回新字段', '列表显示新字段', '旧客户端不受影响'], three = { message: THREE };
+const items = texts.map((text, i) => item(i + 1, text)), elsewhere = (id, saw) => answer(id, texts[id - 1], { result: 'elsewhere', ran: '', saw }), did = (id, over) => answer(id, texts[id - 1], over);
+const pair = (over = {}, more = {}) => [ready('api', { items, results: [did(1), elsewhere(2, '归 app'), did(3)], ...over }), ready('app', { items, results: [elsewhere(1, '归 api'), did(2), did(3)], ...more })];
+
+test('多仓只有一张清单：同一条取最差的结论，写明是哪个仓；没人做的算没做到；三条都做到才自动签署', async t => {
+  const auto = setup(t, { policy: true, members: pair() }), signed = await auto.go({ collect: [register('run-api\nrun-app')] }, three);
+  assert.deepEqual([signed.end, signed.times('approve')], ['done', 0]);
+  const shown = async members => { const f = setup(t, { policy: true, members }), result = await f.go({ collect: [register('run-api\nrun-app'), { choice: 'stop' }], approve: [{ choice: 'stop' }] }, three); assert.equal(result.times('approve'), 1); return result.cards('approve')[0].text; };
+  const [worst, nobody] = await Promise.all([
+    shown(pair({}, { clean: false, results: [elsewhere(1, '归 api'), did(2), did(3, { result: 'missing', saw: '旧客户端白屏', screenshots: ['/tmp/a.png'] })] })),
+    shown(pair({}, { results: [elsewhere(1, '归 api'), elsewhere(2, '归 web 仓'), did(3)] })),
+  ]);
+  assert.match(worst, /^需求：跨仓需求\n\n3 条里 2 条做到，第 3 条没做到。\n\n### 做成什么样\n1\. \*\*做到\*\*：接口返回新字段\n2\. \*\*做到\*\*：列表显示新字段\n3\. \*\*没做到\*\*：旧客户端不受影响\n   - app：旧客户端白屏\n\n!\[app 第 3 条 运行态截图 1\]\(\/tmp\/a\.png\)/);
+  assert.match(worst, /没有自动签署：第 3 条没做到。[\s\S]*### 按顺序合并/);
+  assert.doesNotMatch(worst, /真实入口|原话|elsewhere|missing/);
+  assert.match(nobody, /2\. \*\*没做到\*\*：列表显示新字段\n   - 登记的仓里没有一个做这条/);
+});
+
+test('登记卡上请机主改意图：备注读不通退回；同意后回登记卡，核验过旧说法的成员按没验到算；不同意写明并附上他的话；只认本人', async t => {
+  const f = setup(t, { policy: true, members: pair() }), said = { choice: 'reword', note: '第 2 条改成：详情页显示新字段\n列表放不下' };
+  const result = await f.go({ collect: [{ choice: 'reword', note: '列表放不下' }, said, said, register('run-api\nrun-app'), () => { f.put(ready('app', { runId: 'run-app-2', items: [items[0], item(2, '详情页显示新字段', { was: texts[1] }), items[2]], results: [elsewhere(1, '归 api'), answer(2, '详情页显示新字段'), did(3)] })); return register('run-api\nrun-app-2'); }],
+    reword: [{ choice: 'keep', note: '先照原来的' }, { choice: 'agree' }], approve: [{ choice: 'stop' }, { choice: 'approve' }] }, { ...three, replay: ['register', 'reworded'] });
+  assert.deepEqual([result.end, result.times('reword'), result.times('approve')], ['done', 2, 2]);
+  const cards = result.cards('collect').map(card => card.text);
+  assert.match(cards[1], /请机主改意图的备注没有读通：备注里没有「第 N 条改成：…」/);
+  assert.match(result.cards('reword')[0].text, /\*\*第 2 条\*\*\n- 原来：列表显示新字段\n- 改成：详情页显示新字段\n\n理由：列表放不下/);
+  assert.match(cards[2], /机主没有同意改意图，按原来的做：先照原来的/);
+  assert.doesNotMatch(cards[2], /机主后来改过/);
+  assert.match(cards[3], /机主后来改过的条目，以这里为准：\n- 第 2 条：详情页显示新字段（原来是「列表显示新字段」）[\s\S]*机主同意改意图/);
+  // 每次改动都由做改动的那一步写出，成员经只读桥读到最后一份。
+  assert.deepEqual([result.context.reworded.intent, result.context.context.intent, result.context.register.intent].map(value => (typeof value === 'string' ? JSON.parse(value) : value).items[1].text), Array(3).fill('详情页显示新字段'));
+  const [old, fresh] = result.cards('approve').map(card => card.text);
+  assert.match(old, /2\. \*\*没验到\*\*（你改过，原来是「列表显示新字段」）：详情页显示新字段\n   - api：核验的是改之前的说法\n   - app：核验的是改之前的说法/, '还没有哪个仓对新说法给过结论：不知道改过之后归谁，都算没验到');
+  assert.doesNotMatch(fresh, /改之前的说法/, 'app 按新说法做到了，api 以前说的「不在这次范围」不再列');
+  assert.match(fresh, /^需求：跨仓需求\n\n3 条都做到了。/);
+  await assert.rejects(setup(t, { members: pair() }).go({ collect: [said], reword: [{ choice: 'agree', ...agent }] }, three), /改意图只认机主本人的答复/);
+});
+
+test('成员里机主同意改过的条目，登记时带进交付的意图；两个成员改得不一样就不登记', async t => {
+  const changed = (name, text, others) => ready(name, { items: [items[0], items[1], item(3, text, { was: texts[2] })], reworded: [{ id: 3, from: texts[2], text }], results: [...others, answer(3, text)] });
+  const api = changed('api', '近两版客户端不受影响', [did(1), elsewhere(2, '归 app')]), app = text => changed('app', text, [elsewhere(1, '归 api'), did(2)]);
+  const f = setup(t, { policy: true, members: [api, app('只管最新一版')] });
+  const result = await f.go({ collect: [register('run-api\nrun-app'), () => { f.put(app('近两版客户端不受影响')); return register('run-api\nrun-app'); }] }, three);
+  assert.match(result.cards('collect')[1].text, /登记没有通过：第 3 条在两个成员里改得不一样：api 是「近两版客户端不受影响」，app 是「只管最新一版」/);
+  assert.deepEqual([result.end, result.times('approve'), f.w.artifact('deliver').intent.items[2]], ['done', 0, item(3, '近两版客户端不受影响', { was: texts[2] })]);
+});
+
 test('多棒意图：开工前就核实；后续棒次不是本人开工，策略有效、各仓都干净也绝不自动签署', async t => {
   const intent = (spec = {}, outputs = {}) => ({ id: 'intent-1', spec: { plugin: 'canon', workflow: 'intent', message: '整单', origin: { session: 'root' }, ...spec }, status: { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user', ...outputs } } });
-  const start = found => setup(t, { policy: true, threads: { 'thread-1': { spec: { parent: { id: 'root' } } }, root: { spec: {} }, elsewhere: { spec: {} } }, requirements: {}, runs: { 'intent-1': found } }), inputs = { title: '第二棒', expected: 'api app', intent: 'intent-1' };
+  const start = found => setup(t, { policy: true, threads: { 'thread-1': { spec: { parent: { id: 'root' } } }, root: { spec: {} }, elsewhere: { spec: {} } }, requirements: { [RUN]: '这一棒改两个仓' }, runs: { 'intent-1': found } }), inputs = { title: '第二棒', expected: 'api app', intent: 'intent-1' };
   const f = start(intent());
+  // 各仓核验的是整单意图那一条。
+  for (const name of ['api', 'app']) f.put(ready(name, { items: [item(1, '整单')], results: [answer(1, '整单')] }));
   f.w.env.CODA_RUN_START = 'other';
   const result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { inputs });
   assert.deepEqual([result.end, result.times('approve'), f.w.artifact('deliver').approval.by], ['done', 1, 'user']);
-  assert.match(result.cards('approve')[0].text, /不是你本人开工的/);
+  assert.match(result.cards('approve')[0].text, /^需求：第二棒\n\n1 条都做到了。[\s\S]*整单[\s\S]*不是你本人开工的/);
+  assert.deepEqual([f.w.artifact('deliver').intent.confirmed, f.w.artifact('deliver').intent.shared], [true, true]);
   for (const [found, why] of [[intent({ origin: { session: 'elsewhere' } }), /不在同一根会话/], [intent({}, { startedBy: 'other' }), /Agent 代答的不算/], [undefined, /读不到这次运行/]]) await assert.rejects(start(found).go({}, { inputs }), why);
+});
+
+// 多棒共用的意图：机主本人带着 intent 开工，合并策略可以签署。
+const chained = (t, over = {}) => setup(t, { policy: true, requirements: { [RUN]: '这一棒改两个仓', 'intent-1': THREE }, ...over, runs: { 'intent-1': { id: 'intent-1', spec: { plugin: 'canon', workflow: 'intent', origin: { session: 'root' } }, status: { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user' } } } } });
+const baton = { inputs: { title: '第二棒', expected: 'api app', intent: 'intent-1' } }, said = { choice: 'reword', note: '第 2 条改成：详情页显示新字段\n列表放不下' };
+
+test('多棒里各仓都按旧说法答了「不在这次范围」：改过的那条算没验到，不自动签署', async t => {
+  const f = chained(t, { members: pair({}, { results: [elsewhere(1, '归 api'), elsewhere(2, '归后面的棒次'), did(3)] }) });
+  const result = await f.go({ collect: [said, register('run-api\nrun-app'), { choice: 'stop' }], reword: [{ choice: 'agree' }], approve: [{ choice: 'stop' }] }, baton);
+  assert.deepEqual([result.context.sign.route, result.times('approve'), f.merges()], ['card', 1, []]);
+  assert.match(result.cards('approve')[0].text, /第 2 条没验到。[\s\S]*2\. \*\*没验到\*\*（你改过，原来是「列表显示新字段」）：详情页显示新字段\n   - api：核验的是改之前的说法\n   - app：核验的是改之前的说法[\s\S]*没有自动签署：第 2 条没验到/);
+});
+
+test('改意图卡：多棒共用的意图写明只改这一棒，同意后登记卡提醒后面几棒怎么改；单棒的都没有', async t => {
+  const answers = { collect: [said, { choice: 'stop' }], reword: [{ choice: 'agree' }] }, [many, one] = await Promise.all([chained(t).go(answers, baton), setup(t).go(answers, three)]);
+  const [card, single] = [many, one].map(result => result.cards('reword')[0].text), [back, plain] = [many, one].map(result => result.cards('collect')[1].text);
+  assert.ok(card.includes('理由：列表放不下\n\n这份意图分几棒做，同意只改这一棒，后面几棒仍按原来的。要整单都改，选「按原来的做」，让 Agent 重新出一张整单的意图卡。'), card);
+  assert.match(back, /机主同意改意图[\s\S]*后面几棒要跟着改的，重新发起 intent/);
+  assert.doesNotMatch(`${single}${plain}`, /几棒/);
 });
 
 test('进了合并队列停在对账卡，不重复发起；合并后与批准的不符不往下走', async t => {
