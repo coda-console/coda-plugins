@@ -19,7 +19,7 @@ function Page({ data: { storage }, machine }: PageProps<typeof read>) {
       <Where storage={storage} host={host} busy={busy} />
       <Usage storage={storage.value} />
       <Sources storage={storage} host={host} purge={purge} busy={busy} />
-      <RetentionForm storage={storage} apply={apply} busy={busy} />
+      <RetentionForm storage={storage} host={host} apply={apply} busy={busy} />
     </>
   );
 }

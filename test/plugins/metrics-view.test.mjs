@@ -1216,3 +1216,65 @@ test('目标已被清理：读完目录后页顶写「没找到」；来源整�
   assert.equal(described(await missing({ handlers: { describe } })).length, 3);
   await missing({ storages: [storageOf({ sources: [] })] });
 });
+
+// 告诉旁边会话的 Agent：只走已有的 coda.call（coda/thread@1 的 tell），页面库里不需要别的成员。
+const told = log => log.calls.filter(c => c.operation === 'tell').map(c => [c.target, c.input]);
+const beside = id => ({ kind: 'coda/thread@1', id });
+const purged = effectiveBeforeAt => ({ sourceId: 's-a', beforeAt: effectiveBeforeAt, effectiveBeforeAt, deletedPoints: 1, deleted: { rawPoints: 1, m1Buckets: 0, m15Buckets: 0, baselines: 0, previews: 0, series: 0 },
+  reclaimableBytes: 0, before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null });
+
+test('告诉 Agent：保留期应用成功后说一句改成了什么，发给点确认时旁边的会话；预览和没应用成都不说', async t => {
+  const retention = { rawRetentionHours: 1, m1RetentionHours: 72, m15RetentionDays: 30 };
+  const preview = { retention, ...token('tok'), cutoffs: { raw: NOW, m1: NOW, m15: NOW }, earliestKeptAt: NOW, affected: counts(0), sources: [] };
+  let applies = 0, coda;
+  const apply = () => {
+    if (++applies === 1) throw Object.assign(new Error('超时'), { effects: 'unknown' });
+    coda.context.session = 's-2';
+    return { retention, deleted: counts(0), before: bytesOf(5, 1), after: bytesOf(4, 1), previewSynced: true, previewError: null };
+  };
+  const host = await open(t, { handlers: { 'preview-retention': () => preview, 'apply-retention': apply, tell: () => ({ told: true }) } });
+  const { page, log } = host;
+  coda = host.coda;
+  coda.context.session = 's-1';
+  await page.type('原始点（小时）', '1');
+  await page.click('预览影响');
+  await page.click('确认应用');
+  assert.equal(applies, 1);
+  assert.deepEqual(told(log), [], 'a preview and a failed apply say nothing');
+  await page.click('预览影响');
+  await page.click('确认应用');
+  assert.deepEqual(told(log), [[beside('s-1'), { text: '用户把「Studio」观测存储的保留期改成：原始点 1 小时、1 分钟桶 3 天、15 分钟桶 30 天。', key: 'retention' }]]);
+});
+
+test('告诉 Agent：清理来源成功后说机器、来源显示名和截止时刻；没清成不说，两次清理各说一句', async t => {
+  let attempts = 0;
+  const { page, log, coda } = await open(t, { handlers: { 'purge-source': input => { if (!attempts++) throw new Error('超时'); return purged(input.beforeAt); }, tell: () => ({ told: true }) } });
+  coda.context.session = 's-1';
+  await page.click('清理 7 天前');
+  await page.click('确认清理');
+  assert.deepEqual(told(log), [], 'an unknown outcome says nothing');
+  await page.click('确认清理');
+  await page.click('清空全部历史');
+  await page.click('确认清理');
+  assert.deepEqual(told(log), [
+    [beside('s-1'), { text: '用户清除了「Studio」上观测存储来源「Mac mini」在 2026-06-03 12:00:00 UTC+00:00 之前的历史。' }],
+    [beside('s-1'), { text: '用户清空了「Studio」上观测存储来源「Mac mini」在 2026-06-10 12:00:00 UTC+00:00 之前的全部历史。' }],
+  ]);
+});
+
+test('告诉 Agent：旁边没有会话就不说；说不成（旧版 Coda 没有这个操作）时操作照常显示做完', async t => {
+  const alone = await open(t, { handlers: { 'purge-source': input => purged(input.beforeAt) } });
+  await alone.page.click('清空全部历史');
+  await alone.page.click('确认清理');
+  assert.match(alone.page.text(), /已清理 1 个点/);
+  assert.deepEqual(told(alone.log), []);
+
+  // 假桥对没准备的操作抛错，和旧版 Coda 拒掉 tell 一样。
+  const old = await open(t, { handlers: { 'purge-source': input => purged(input.beforeAt) } });
+  old.coda.context.session = 's-1';
+  await old.page.click('清空全部历史');
+  await old.page.click('确认清理');
+  assert.equal(told(old.log).length, 1);
+  assert.match(old.page.text(), /已清理 1 个点/);
+  assert.doesNotMatch(old.page.text(), /没有准备/);
+});

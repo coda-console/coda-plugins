@@ -1125,6 +1125,70 @@ class Receipts {
 return { RETRY, Receipts };
 })();
 
+// tell.mjs
+const __tell_mjs = (() => {
+// 告诉旁边会话的 Agent：用户在远程浏览器里打开着哪一页。只说当前标签页的标题与地址，停稳了才说；用户在这个会话旁边动手之前不说。
+const SETTLED = 2000;
+const TITLE = 80;
+
+// 说的那一句；空白页与 http(s) 以外的没有。地址只留协议、主机和路径：用户名密码、查询串和 # 之后的部分常带令牌。
+function lineOf({ url, title }) {
+  let at;
+  try { at = new URL(url); } catch { return null; }
+  if (!['http:', 'https:'].includes(at.protocol)) return null;
+  const text = [...title.replace(/[\s\p{Cc}]+/gu, ' ').trim()];
+  // 网页没写标题时 Chrome 拿网址当标题（http 的省掉协议，查询串还解了码）：那不是标题，也不能照抄。
+  const bare = text.join('').replace(/^https?:\/\//i, ''), address = bare === at.host || bare.startsWith(`${at.host}/`) || /^\S*[.:]\S*\/.*[?#]/.test(bare);
+  const name = address ? '' : text.length > TITLE ? `${text.slice(0, TITLE - 1).join('')}…` : text.join('');
+  return `用户在远程浏览器里打开着${name && `「${name}」`}：${at.protocol}//${at.host}${at.pathname}`;
+}
+
+class Teller {
+  #coda; #session = null; #acted = false; #line = null; #loading = false; #timer; #said = new Map();
+  constructor(coda) { this.#coda = coda; }
+  // 旁边的会话；换了一个，在那边动手之前不补说。
+  #beside() {
+    const now = this.#coda.context?.session ?? null;
+    if (now !== this.#session) { this.#session = now; this.#acted = false; }
+    return now;
+  }
+  // 用户动手了。
+  act() {
+    this.#beside();
+    if (this.#acted) return;
+    this.#acted = true;
+    this.#wait();
+  }
+  // 当前标签页现在的样子。
+  see(page) {
+    this.#beside();
+    const line = lineOf(page);
+    if (line === this.#line && page.loading === this.#loading) return;
+    this.#line = line;
+    this.#loading = page.loading;
+    this.#wait();
+  }
+  // 连接没了：等着说的不说了，下次连上要重新动手。
+  quit() {
+    this.#acted = false;
+    clearTimeout(this.#timer);
+  }
+  #wait() {
+    clearTimeout(this.#timer);
+    if (this.#acted && this.#line && !this.#loading) this.#timer = setTimeout(() => this.#say(), SETTLED);
+  }
+  #say() {
+    const session = this.#beside(), text = this.#line;
+    if (!session || !this.#acted || this.#said.get(session) === text) return;
+    this.#said.set(session, text);
+    // 旧版 Coda 没有这个操作、好友打开的页面不给调：说不成就算了。
+    Promise.resolve(this.#coda.call({ kind: 'coda/thread@1', id: session }, 'tell', { text, key: 'page' })).catch(() => {});
+  }
+}
+
+return { SETTLED, Teller, lineOf };
+})();
+
 // typing.mjs
 const __typing_mjs = (() => {
 // iPhone 的键盘什么时候自己弹、自己收：受控端说点到了可输入的地方才弹，网页自己抢的焦点不弹；网页的焦点离开输入框就收。
@@ -1173,11 +1237,13 @@ const { el, hostOf, icon, ICONS, Panels, speedOf } = __panels_mjs;
 const { Latest, scaleOf, toPage } = __picture_mjs;
 const { EDGE, Mouse, Touch } = __pointer_mjs;
 const { Receipts } = __receipts_mjs;
+const { Teller } = __tell_mjs;
 const { modeOf, Typing } = __typing_mjs;
 const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
 const $ = id => document.getElementById(id);
 const app = $('app'), whole = $('page'), stage = $('stage'), picture = $('picture'), ime = $('ime'), url = $('url');
 app.classList.add(mac ? 'mac' : 'ios');
+const teller = new Teller(coda);
 
 const NOWHERE = { id: null, url: '', title: '', loading: false, back: false, forward: false };
 let view = null, page = NOWHERE, tabs = { tabs: [], active: null }, quality = 'auto', addressing = false;
@@ -1210,9 +1276,17 @@ const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, trip: 
 const outbox = new Outbox({ send: batch => link.input(batch), gone, sent: (seq, times) => meter.sent(seq, times), trip(ms) { meter.add('trip', ms); receipts.measured(ms); } });
 // 断开时还按着的手指、鼠标与键，记下它们的放开，新的连接一开始就补上。
 const owed = [];
-const send = event => link.live ? outbox.push(event) : owed.push(event);
-// 做一件事；没做成就说一声。
-const act = body => link.live ? link.act(body).catch(error => { if (typeof error.code === 'string' && !['session_gone', 'dialog_gone'].includes(error.code)) toast(error.message); return null; }) : null;
+// 挪一挪鼠标不算动手。
+const send = event => {
+  if (event.type !== 'mouse' || event.phase !== 'move') teller.act();
+  return link.live ? outbox.push(event) : owed.push(event);
+};
+// 做一件事；没做成就说一声。跟着画面与焦点自己发的、关掉浏览器，不算用户动手。
+const act = body => {
+  if (!link.live) return null;
+  if (!['viewport', 'reveal', 'close', 'clear'].includes(body.action)) teller.act();
+  return link.act(body).catch(error => { if (typeof error.code === 'string' && !['session_gone', 'dialog_gone'].includes(error.code)) toast(error.message); return null; });
+};
 
 // —— 画面 ——
 // 画着的那一张的视口：画布、布局与坐标都按它。`turning`：要求改、受控端还没说改好的有几次。
@@ -1305,7 +1379,7 @@ async function answer(accept, text) {
 const heard = {
   viewport(event) { view = event; turning = Math.max(0, turning - 1); if (panels.kind === 'more') more(); },
   tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
-  page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
+  page(event) { page = event; teller.see(event); picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
   focus(event) {
     spot = event.at;
     typing.focus(event.editable);
@@ -1406,6 +1480,7 @@ function render(state) {
     resting = null;
     if (panels.kind && !(panels.kind === 'dialog' && state.name === 'reconnecting')) panels.close();
     if (state.name !== 'reconnecting') typing.close();
+    teller.quit();
   }
   bars();
 }
