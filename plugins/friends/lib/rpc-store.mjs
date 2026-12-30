@@ -16,7 +16,7 @@
 // 表文件与操作记录的月份文件都原子写入（临时文件 + rename，文件 0600、目录 0700）。读出来不是合法 JSON、或形状不对，就抛 `corrupt`，调用方据此停止准入，
 // 绝不当成空表继续；文件不存在才是空表。同一个 store 里所有读改写排成一条队。
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { lookupId, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestTable } from './request-log.mjs';
@@ -206,12 +206,45 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   };
   // grants.json 的请求号记录（无原型表）：每次读授权表时换成盘上的那份，写授权表时一并写回（读改写都在队里，不会串）。
   let requests = requestTable();
-  const load = async name => {
-    const read = await readTable(dir, TABLES[name]);
-    if (name === 'grants') requests = requestTable(read.requests);
-    return read.entries;
+  const tableCache = new Map();
+  const fileStamp = async file => {
+    try {
+      const info = await stat(join(dir, file), { bigint: true });
+      return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      throw e;
+    }
   };
-  const save = (name, entries) => writeTable(dir, TABLES[name], entries, name === 'grants' ? requests : undefined);
+  const load = async name => {
+    const table = TABLES[name];
+    const stamp = await fileStamp(table.file);
+    if (stamp === null) {
+      tableCache.delete(name);
+      if (name === 'grants') requests = requestTable();
+      return {};
+    }
+    const cached = tableCache.get(name);
+    if (cached?.stamp === stamp) {
+      if (name === 'grants') requests = requestTable(cached.requests);
+      return { ...cached.entries };
+    }
+    const read = await readTable(dir, table);
+    const nextStamp = await fileStamp(table.file);
+    const reqCopy = name === 'grants' ? requestTable(read.requests) : null;
+    if (nextStamp !== null) tableCache.set(name, { stamp: nextStamp, entries: { ...read.entries }, requests: reqCopy });
+    else tableCache.delete(name);
+    if (name === 'grants') requests = requestTable(read.requests);
+    return { ...read.entries };
+  };
+  const save = async (name, entries) => {
+    const table = TABLES[name];
+    const reqCopy = name === 'grants' ? requestTable(requests) : null;
+    await writeTable(dir, table, entries, name === 'grants' ? requests : undefined);
+    const stamp = await fileStamp(table.file);
+    if (stamp !== null) tableCache.set(name, { stamp, entries: { ...entries }, requests: reqCopy });
+    else tableCache.delete(name);
+  };
   // 带请求号的写：已有同号记录给回它（同号不同参数抛 conflict，超窗抛 request_expired）；`remember` 把这次的结果记进去，随下一次 save 落盘。
   const replay = request => replayOf(request && recordIn(requests, request.requestId), request, now());
   const remember = (request, outcome) => {
