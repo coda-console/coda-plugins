@@ -168,15 +168,18 @@ test('@：只留发送时在籍的，去重、去掉自己；回复谁就算 @ �
   const { net, a, b, group } = await talk(t), c = await net.node('C', { sessions: true });
   net.befriend(a, c);
   await invite(a, c, group);
-  const { say, read } = over(group, [a, b, c]), hers = await say(c, '我说的'), own = await say(a, '我自己的');
+  const { say, read, joined } = over(group, [a, b, c]);
+  await joined();
+  const hers = await say(c, '我说的'), own = await say(a, '我自己的');
   const mentioned = async input => { const sent = await say(a, input); return byId(await read(b), sent).mentions; };
   assert.deepEqual(await mentioned({ text: '@B @C', mentions: [b.root, c.root, b.root, a.root, 'x', `ed25519:${'0'.repeat(64)}`] }), [b.root, c.root]);
   assert.deepEqual(await mentioned({ text: '@B', mentions: [b.root], replyTo: hers.id }), [b.root, c.root]);
   assert.deepEqual(await mentioned({ text: '@C', mentions: [c.root], replyTo: hers.id }), [c.root]);
   assert.equal(await mentioned({ text: '补一句', replyTo: own.id }), undefined);
   await c.engine.membership.leaveGroup(group);
-  await until(async () => (await a.engine.membership.getGroup(group)).members.length === 2, 'A 看到 C 退群');
-  const late = await over(group, [a, b]).say(a, { text: '她走了 @C', mentions: [c.root], replyTo: hers.id }), message = byId(await read(b), late);
+  const rest = over(group, [a, b]);
+  await rest.joined();
+  const late = await rest.say(a, { text: '她走了 @C', mentions: [c.root], replyTo: hers.id }), message = byId(await read(b), late);
   assert.deepEqual([message.mentions, message.quote], [undefined, { sender: c.root, senderName: titleOf(c.root), text: '我说的' }]);
   // 退了的人发不出改动。
   await refused(over(group, [a, b, c]).post(c, recall(hers)), 'invalid_state');
@@ -215,7 +218,9 @@ test('群里经 B 中转：改动转到 C 那里并生效；状态目录里没�
   const chat = await talk(t), { net, a, b, group } = chat, c = await net.node('C', { sessions: true });
   net.befriend(b, c);
   await invite(b, c, group);
-  const { say, read } = over(group, [a, b, c]), sent = await everything({ a, b, say });
+  const { say, read, joined } = over(group, [a, b, c]);
+  await joined();
+  const sent = await everything({ a, b, say });
   const answer = await say(c, { text: '隔着也看得到', replyTo: sent.kept.id }), hers = await say(c, react(sent.kept, '👍'));
   assert.equal(a.friends.has('C'), false, 'A 与 C 只能经 B');
   const [mine, far] = [await read(a), await read(c)], sorted = messages => messages.map(({ cursor, ...message }) => message).toSorted((x, y) => (x.id < y.id ? -1 : 1));

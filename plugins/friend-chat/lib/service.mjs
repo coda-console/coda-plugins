@@ -114,11 +114,12 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     try {
       if (published === null) {
         await coda.replace(SESSION, [...entries].map(([key, value]) => ({ key, ...value })));
+        published = next;
       } else {
-        for (const [key, json] of next) if (published.get(key) !== json) await coda.put({ kind: SESSION, key }, entries.get(key));
-        for (const key of published.keys()) if (!next.has(key)) await coda.delete({ kind: SESSION, key });
+        // 写成一条记一条：postGroup 随时拿 published 当外面此刻的样子核对。
+        for (const [key, json] of next) if (published.get(key) !== json) { await coda.put({ kind: SESSION, key }, entries.get(key)); published.set(key, json); }
+        for (const key of published.keys()) if (!next.has(key)) { await coda.delete({ kind: SESSION, key }); published.delete(key); }
       }
-      published = next;
     } catch (e) { published = null; throw e; }
     arm(state);
   }
@@ -309,6 +310,15 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return standing(accord).canSign && (await groups.membership.getGroup(group)).active ? accepted : {};
   }
 
+  // 已发布的会话记录里的参与者是不是账本此刻在籍的这些人（`here`）：代发核对收件人看的是会话记录，签发用的是账本。
+  // 上次没写成（published 为 null）说不准外面是哪份名单，算没跟上；没有这条记录就没有可被选中的，不拦。
+  function caughtUp(key, here) {
+    if (published === null) return false;
+    if (!published.has(key)) return true;
+    const { participants } = JSON.parse(published.get(key)).status;
+    return participants.length === here.size && participants.every(({ id }) => here.has(id));
+  }
+
   // 群里发文字、附件（`media`，见 outgoingMedia）、引用与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
   // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
@@ -322,8 +332,13 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return inOrder(group, async () => {
       const { sent: already, author } = await groups.messages.checkInteraction(group, input);
       if (already) return { message: already };
-      // 回复谁就算 @ 了谁；只留此刻在籍的，去掉自己。
       const { members } = await groups.membership.getGroup(group), here = new Set(members.map(member => member.author));
+      // 只拒发并催一轮同步，不等它写成再接着发：代发的一方手里还是旧名单。
+      if (input.about === undefined && !caughtUp(`${root}:${group}`, here)) {
+        request();
+        throw coda.error('invalid_state', '群成员刚有变化，会话还没更新，请稍后再发', { effects: 'none' });
+      }
+      // 回复谁就算 @ 了谁；只留此刻在籍的，去掉自己。
       const mentions = [...(input.mentions ?? []), author].filter(id => id !== root && here.has(id));
       const say = async (referenced, attached) => {
         if (ctx.signal.aborted) throw ctx.signal.reason;
