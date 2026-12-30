@@ -1,6 +1,7 @@
 // 环境交付（deliver.mjs）的纯函数：成员凭据核对、登记备注、开工范围、批准卡勾选项。不碰 git、gh、coda，测试直接引入。
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
 import { mountNamed, mountNames, obstacles, reasonsText } from './delivery-baseline.mjs';
+import { allFine, credentialProblems } from './intent.mjs';
 import { clip, isSha, parsePrUrl } from './shared.mjs';
 
 const isText = value => typeof value === 'string' && value.trim() !== '';
@@ -44,16 +45,15 @@ export function readyOf(found, { id, delivery, allowed = null }) {
   if (outputs?.outcome !== 'ready') return { error: `${id} 的结束输出 outcome 不是 ready（${outputs?.outcome || '没有'}）` };
   let ready;
   try { ready = JSON.parse(outputs.result); } catch { /* 往下按没有凭据处理 */ }
-  if (!isObject(ready) || ready.v !== 2) return { error: `${id} 的结束输出 result 不是第 2 版的合格凭据` };
-  const pr = isObject(ready.pr) ? parsePrUrl(ready.pr.url) : null, runs = ready.checks?.approvalRuns, shots = ready.mainPath?.screenshots;
-  const lists = ['openDeviations', 'openCounterexamples'].filter(key => !Array.isArray(ready[key]));
+  if (!isObject(ready) || ready.v !== 3) return { error: `${id} 的结束输出 result 不是第 3 版的合格凭据` };
+  const pr = isObject(ready.pr) ? parsePrUrl(ready.pr.url) : null, runs = ready.checks?.approvalRuns, open = ready.openCounterexamples;
+  const unread = [...credentialProblems(ready), ...Array.isArray(open) && open.every(isObject) ? [] : ['openCounterexamples']];
   const bad = [
     ready.delivery !== delivery && 'delivery', ready.source !== 'canon' && 'source', ready.runId !== id && 'runId', ready.projectId !== found.project && 'projectId', !isText(ready.repo) && 'repo',
     !(Number.isInteger(ready.attempt) && ready.attempt > 0) && 'attempt', !pr && 'pr', pr && (pr.repo !== ready.repo || pr.number !== ready.pr.number) && 'pr 与 repo、编号对不上', !isText(ready.base) && 'base',
     // 空的 checkedBase 是没读到目标分支：保护检查没跑成，汇总里必有说不清。
     !(isSha(ready.checkedBase) || ready.checkedBase === '' && ready.approvalNeeds?.unknown?.length) && 'checkedBase', !isSha(ready.head) && 'head', !['merge', 'squash', 'rebase'].includes(ready.method) && 'method', !isObject(ready.checks) && 'checks', isObject(ready.checks) && !(Array.isArray(runs) && runs.every(run => isObject(run) && isText(run.workflow) && isText(run.runId))) && 'checks.approvalRuns',
-    !(isObject(ready.mainPath) && isText(ready.mainPath.summary)) && 'mainPath', !(shots === undefined || Array.isArray(shots) && shots.every(path => typeof path === 'string')) && 'mainPath.screenshots', ...lists,
-    (typeof ready.cleanVerify !== 'boolean' || !lists.length && ready.cleanVerify !== !(ready.openDeviations.length + ready.openCounterexamples.length)) && 'cleanVerify',
+    ...unread, (typeof ready.clean !== 'boolean' || !unread.length && ready.clean !== (allFine(ready, ready.results) && !open.length)) && 'clean',
   ].filter(Boolean);
   if (bad.length) return { error: `${id} 的合格凭据不合法：${bad.join('、')}` };
   return allowed && !allowed.includes(ready.projectId) ? { error: `${id} 的项目 ${ready.projectId} 不在这个工作区的仓里` } : { ready };

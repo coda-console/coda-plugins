@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 环境交付（README「多仓交付」）：读会话工作区各仓的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
+<!-- 环境交付（README「多仓交付」）：定下意图，读会话工作区各仓的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
      在每仓真实的合并提交上运行批准过的合并后流程，通知发起会话后结束。只合一批，不等发包；外部流程只读结束输出 outcome 与 result。
+     意图在「准备交付」定下来，各仓的 develop 都对着它核验；中途要改哪一条，由机主在「改意图」卡上同意，批准卡上是同一张清单。
      台账是产物 deliver.json；接下来做什么都由「下一步」（hook-next）从台账推出来，中断后重跑任何一步都不会重复合并。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/canon">
@@ -10,17 +11,16 @@
       <coda:input name="expected" label="预计目录" default="" description="这次会改哪些目录，用空格分隔，名字里有空格的加引号。留空按实际改动核对" />
       <coda:input name="reviewer" label="核验者" type="agent" description="各成员的核验者。不选就依次用 /canon 模式的「调研／核验」角色、各项目设置里的「核验组合」、「角色模板」" />
       <coda:input name="title" label="需求名" default="" description="留空由主 Agent 在第一张任务里写" />
-      <coda:input name="intent" label="意图确认" default="" description="一个需求分几棒交付时，填 canon 的 intent 运行 ID，核验者会拿整单意图当背景。不影响谁来批准" />
+      <coda:input name="intent" label="意图确认" default="" description="一个需求分几棒交付时，填 canon 的 intent 运行 ID。各仓都对着它确认的意图核验，发起时写的是这次交付的分工。不影响谁来批准" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-brief" sourceRef="start" targetRef="brief-choice" />
     <exclusiveGateway id="brief-choice" name="需求写全了吗" default="brief-needed" />
     <sequenceFlow id="brief-given" sourceRef="brief-choice" targetRef="init"><conditionExpression xsi:type="tFormalExpression">=inputs.title != "" and run.message != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="brief-needed" sourceRef="brief-choice" targetRef="brief" />
-    <userTask id="brief" name="写需求" coda:wake="false" coda:noteLabel="第一行需求名，空一行后是目标与完成标准">
+    <userTask id="brief" name="写需求" coda:wake="false" coda:noteLabel="第一行需求名，空一行后是意图">
       <documentation>用户在这个会话里开了环境交付：一个需求跨几个仓库，各仓单独开发与核验，一起批准合并。
-把和用户聊定的需求写下来，备注第一行是需求名，空一行后写目标与完成标准，保留用户的原话。各仓的核验者会拿它当整单目标对照，但仍以用户的原话为准。
-{{if run.message = "" then "" else "发起时带的需求：\n" + run.message}}
+{{if run.message = "" then "把和用户聊定的意图写下来。备注第一行是需求名，空一行后写三段：为什么；做成什么样（逐条编号，每条写在哪、看到什么）；不做、不动。各仓的核验者会一条一条对照它。" else "发起时已经带了意图，备注第一行写需求名就行：\n\n" + run.message}}
 {{if brief-result.feedback = null then "" else brief-result.feedback}}</documentation>
       <extensionElements>
         <coda:choice id="start" name="开始" primary="true" note="required" />
@@ -30,6 +30,7 @@
     <scriptTask id="brief-result" name="读取需求" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="RESPONSE" value="=brief" />
+        <coda:env name="MESSAGE" value="=run.message" />
         <coda:output name="route" /><coda:output name="title" /><coda:output name="goal" /><coda:output name="feedback" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" brief</script>
@@ -44,8 +45,8 @@
         <coda:env name="INTENT" value="=inputs.intent" />
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="TITLE" value='=if inputs.title != "" and run.message != "" then inputs.title else brief-result.title' />
-        <coda:env name="GOAL" value='=if inputs.title != "" and run.message != "" then run.message else brief-result.goal' />
-        <coda:output name="title" /><coda:output name="goal" /><coda:output name="v" />
+        <coda:env name="GOAL" value='=if brief-result.goal = null then "" else brief-result.goal' />
+        <coda:output name="title" /><coda:output name="intent" /><coda:output name="v" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" init</script>
     </scriptTask>
@@ -70,23 +71,24 @@
     <scriptTask id="context" name="整理登记信息" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="TITLE" value="=init.title" />
-        <coda:output name="text" /><coda:output name="hasEnvironment" />
+        <coda:output name="text" /><coda:output name="hasEnvironment" /><coda:output name="intent" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" context</script>
     </scriptTask>
     <sequenceFlow id="context-collect" sourceRef="context" targetRef="collect" />
-    <userTask id="collect" name="登记成员" coda:noteLabel="成员运行 ID（每行一个，按合并顺序）；核对范围时写目录名">
+    <userTask id="collect" name="登记成员" coda:noteLabel="成员运行 ID（每行一个，按合并顺序）；核对范围写目录名；改意图写「第 N 条改成：…」">
       <documentation>需求：{{init.title}}
-{{init.goal}}
 
 {{context.text}}
 
 各仓的 develop 拿到 ready 后选「登记」交机主批准，备注每行一个成员运行 ID，被依赖的仓在前。合并冲突或机主选「暂不合并」后，再交新的运行 ID 替换未合并的条目。
 一次交付只合一批。要先发包、下游再更新依赖的，分成前后两次交付。
+意图里有哪一条该换个说法，选「请机主改意图」：备注一行一条写「第 N 条改成：…」，其余写理由，机主同意才算改。
 没有任何改动也没有成员，选「无待交付成员」。「放弃」结束这次交付，已合并的不回滚。</documentation>
       <extensionElements>
         <coda:choice id="register" name="登记" primary="true" note="required" />
         <coda:choice id="scope" name="核对本次范围" note="required" />
+        <coda:choice id="reword" name="请机主改意图" note="required" />
         <coda:choice id="rescan" name="重新扫描" />
         <coda:choice id="none" name="无待交付成员" />
         <coda:choice id="stop" name="放弃" />
@@ -113,7 +115,7 @@
       <extensionElements>
         <coda:env name="RESPONSE" value="=collect" />
         <coda:env name="TITLE" value="=init.title" />
-        <coda:output name="route" /><coda:output name="result" />
+        <coda:output name="route" /><coda:output name="proposal" /><coda:output name="intent" /><coda:output name="result" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" register</script>
     </scriptTask>
@@ -123,9 +125,30 @@
     <sequenceFlow id="register-discover" sourceRef="after-register" targetRef="discover"><conditionExpression xsi:type="tFormalExpression">=register.route = "discover"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-none" sourceRef="after-register" targetRef="nothing"><conditionExpression xsi:type="tFormalExpression">=register.route = "none"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-stop" sourceRef="after-register" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=register.route = "stop"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="register-reword" sourceRef="after-register" targetRef="reword"><conditionExpression xsi:type="tFormalExpression">=register.route = "reword"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-next" sourceRef="after-register" targetRef="hook-next" />
+    <!-- 意图只有机主本人能改。空的 coda:fields 让这张卡不会先交父会话的 Agent 代答，脚本再核对一次答复人。 -->
+    <userTask id="reword" name="改意图" coda:assignee="user" coda:noteLabel="补充说明" coda:status="等你决定改不改意图">
+      <documentation>主 Agent 想改你确认过的意图：
+
+{{register.proposal}}</documentation>
+      <extensionElements>
+        <coda:fields value='="[]"' />
+        <coda:choice id="agree" name="同意改" primary="true" />
+        <coda:choice id="keep" name="按原来的做" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="reword-record" sourceRef="reword" targetRef="reworded" />
+    <scriptTask id="reworded" name="记下改意图" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:env name="RESPONSE" value="=reword" />
+        <coda:output name="intent" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" reworded</script>
+    </scriptTask>
+    <sequenceFlow id="reworded-context" sourceRef="reworded" targetRef="context" />
     <endEvent id="nothing" name="无待交付成员">
-      <extensionElements><coda:output name="outcome" value="empty" /><coda:output name="result" value="={ v: 2, members: [] }" /></extensionElements>
+      <extensionElements><coda:output name="outcome" value="empty" /><coda:output name="result" value="={ v: 3, members: [] }" /></extensionElements>
     </endEvent>
     <endEvent id="stopped" name="已放弃">
       <extensionElements><coda:output name="outcome" value="stopped" /><coda:output name="result" value="=register.result" /></extensionElements>

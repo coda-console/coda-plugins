@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 开发（README「单仓开发」）：主 Agent 把改动提交到本运行自己的本地分支 canon/<运行 ID>，流程推送（交付的成员推到远端 canon/<交付>，同一交付共用一个 PR）、跑项目检查、开 PR，由核验者取证一次。
+<!-- 开发（README「单仓开发」）：主 Agent 把改动提交到本运行自己的本地分支 canon/<运行 ID>，流程推送（交付的成员推到远端 canon/<交付>，同一交付共用一个 PR）、跑项目检查、开 PR，由核验者对着机主确认过的意图逐条给结论。
      发起时分支已有新提交、又带了合规的汇报（report），就不出「交上改动」，直接推送。
-     核验者只取证，不判合不合并。有原话偏离或反例时开一次处理卡，至多返工一轮；改完做一次窄复核，仍没解的交机主在批准卡上决定，不再返工。
+     意图在「准备分支」定下来，从开工到批准用同一张清单；中途要改哪一条，由机主在卡上同意。
+     核验者只给结论，不判合不合并。有没做到的条目或反例时开一次处理卡，至多返工一轮；改完做一次窄复核，仍没解的与没验到的交机主在批准卡上决定，不再返工。
      只留档的观察只写进 PR 正文的折叠块与运行产物，不进主 Agent 的任务。
      合并前检查、GitHub 检查之后，在目标分支当前提交上跑保护检查（挂点 approval），看这次改动要不要机主批准。
      单仓：按合并策略自动签署或由机主批准，合并、快进本机托管克隆、跑所选的合并后流程就结束，不管发包、部署与验收。
@@ -14,7 +15,7 @@
       <coda:join hook="develop" />
       <coda:input name="title" label="需求名" default="" description="也是 PR 标题，留空用第一个提交的标题" />
       <coda:input name="delivery" label="所属环境交付" default="" description="本机进行中的 canon/deliver 运行 ID。给了就只交出合格凭据，由它批准与合并" />
-      <coda:input name="intent" label="所属意图" default="" description="可选：同一根会话里已由本人确认的 canon/intent 运行 ID。只用来免去后续各棒的开工确认、给核验者整单背景，不影响合并要不要批准" />
+      <coda:input name="intent" label="所属意图" default="" description="可选：同一根会话里已由本人确认的 canon/intent 运行 ID。各棒都对着它确认的意图核验，发起时写的是这一棒的分工。它免去后续各棒的开工确认，不影响合并要不要批准" />
       <coda:input name="handoffRef" label="交接引用" default="" description="已有提交时给，与交接提交成对。先把提交推到这个引用：多仓交付的成员是 refs/heads/delivery/&lt;交付&gt;/&lt;提交&gt;，单仓是 refs/heads/canon/handoff/&lt;提交&gt;" />
       <coda:input name="handoffHead" label="交接提交" default="" description="40 位小写提交号，须是交接引用指向的提交。多仓与单仓都从它开流程的分支，再带 report 就跳过「交上改动」" />
       <coda:input name="base" label="目标分支" default="" description="留空用设置里的合并目标分支，再没有就用仓库默认分支" />
@@ -42,7 +43,7 @@
     <sequenceFlow id="lane-report" sourceRef="after-lane" targetRef="report" />
     <userTask id="report" name="交上改动" coda:wake="false" coda:noteLabel="改动汇报（三节）">
       <documentation>你自己把这次的改动做完并提交到分支 {{lane.branch}}（不推送、不开 PR），再答复。分支只归这次运行，在仓库 {{lane.repo}} 里，是从 {{lane.origin}}开的：用 git worktree add 开你自己的工作树来改；提交已经齐了就直接写汇报。
-之后流程推送、跑项目检查、开 PR，由核验者取证核验。它会对照机主的原话逐项数清楚，最多让你集中改一轮。
+之后流程推送、跑项目检查、开 PR，由核验者对着机主确认过的意图一条一条给结论，最多让你集中改一轮。
 
 备注必填，会放在 PR 正文和批准卡上。用这三节（`###` 标题）：
 ### 做了什么
@@ -50,7 +51,7 @@
 ### 需要你知道
 …（风险、顺带改的；没有写「无」）
 ### 自报未做与未验
-…（必填。如实列出机主原话里还没做到的子项、你在本地验不了的路径；确实全做完且全验过才写「无」。这一节原样交给核验者，瞒报会被查出来）
+…（必填。如实列出意图里还没做到的条目、你在本地验不了的；确实全做完且全验过才写「无」。这一节原样交给核验者，瞒报会被查出来）
 {{if push.feedback != null then "\n" + push.feedback else if lane.feedback != null then "\n" + lane.feedback else ""}}</documentation>
       <extensionElements>
         <coda:choice id="done" name="已提交" primary="true" note="required" />
@@ -97,7 +98,7 @@
     <sequenceFlow id="pr-verify" sourceRef="after-pr" targetRef="verify"><conditionExpression xsi:type="tFormalExpression">=pr.route = "verify"</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-gates" sourceRef="after-pr" targetRef="premerge" />
 
-    <!-- 取证核验：每个提交至多核验一次，首次全量，之后只做窄复核。结果写进产物 verify.json，这一步的详情只给用户看。 -->
+    <!-- 取证核验：首次全量，之后每个新提交只做窄复核；机主改过意图的，对现在的提交只核验改过的条目。结果写进产物 verify.json，这一步的详情只给用户看。 -->
     <scriptTask id="verify" name="取证核验" scriptFormat="bash" coda:timeout="120" coda:audience="user" coda:status="取证核验中">
       <extensionElements>
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
@@ -107,7 +108,6 @@
         <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
         <coda:env name="DELIVERY" value="=inputs.delivery" />
         <coda:env name="INTENT" value="=inputs.intent" />
-        <coda:env name="MESSAGE" value="=run.message" />
         <coda:output name="head" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/verify.mjs"</script>
@@ -123,23 +123,23 @@
     <exclusiveGateway id="verdict" name="要集中处理吗" default="verdict-pr" />
     <sequenceFlow id="verdict-triage" sourceRef="verdict" targetRef="triage"><conditionExpression xsi:type="tFormalExpression">=verified.route = "triage"</conditionExpression></sequenceFlow>
 
-    <!-- 干净，或已经处理过一次：更新 PR 正文后往下走，不再回到处理卡。 -->
+    <!-- 没有要处理的，或已经处理过一次：更新 PR 正文后往下走，不再回到处理卡。 -->
     <sequenceFlow id="verdict-pr" sourceRef="verdict" targetRef="pr" />
-    <userTask id="triage" name="单轮聚焦处理" coda:noteLabel="逐条怎么改的，或理由、分歧点">
-      <documentation>核验者对照机主原话和实际运行，找到下面这些还没解的条目：
+    <userTask id="triage" name="单轮聚焦处理" coda:noteLabel="逐条怎么改的，或理由；改意图写「第 N 条改成：…」">
+      <documentation>核验者对着机主确认过的意图去跑了一遍，下面这些要处理：
 
-{{if ruled.route = "triage" then ruled.text else verified.text}}
+{{verified.text}}
 
-先自己核实，再选一个。这张卡只开一次，之后没解的条目直接交机主决定，所以请一次处理完：
-- 「已聚焦修改」：只改上面的条目，提交到 {{lane.branch}}，备注写每条怎么改的。流程重跑检查后只做一次窄复核。
-- 「不改反例」：没有原话偏离时才能选。备注写理由，会放在批准卡最上面。
-- 「请机主裁决原话分歧」：你认为原话该放宽或有歧义时选，备注写清分歧点。你不能自己放宽机主的话。
+先自己核实，再选一个。因核验返工只有这一轮，之后没解的直接交机主决定，所以请一次处理完：
+- 「已聚焦修改」：只改上面这些，提交到 {{lane.branch}}，备注写每条怎么改的。流程重跑检查后只做一次窄复核。
+- 「不改反例」：没有没做到的条目时才能选。备注写理由，会放在批准卡上。
+- 「请机主改意图」：你认为某一条该换个说法时选。备注一行一条写「第 N 条改成：…」，其余写理由；机主同意才算改，之后对现在的提交再核验一次。
 - 「暂不合并」：到此结束，PR 留着。
 {{if triaged.route = "triage" then "\n" + triaged.feedback else ""}}</documentation>
       <extensionElements>
         <coda:choice id="fixed" name="已聚焦修改" primary="true" note="required" />
         <coda:choice id="declined" name="不改反例，附理由交批准卡" note="required" />
-        <coda:choice id="ask-owner" name="请机主裁决原话分歧" note="required" />
+        <coda:choice id="reword" name="请机主改意图" note="required" />
         <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
@@ -150,7 +150,7 @@
     <scriptTask id="triaged" name="记下处理" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="ANSWER" value="=triage" />
-        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="ruling" /><coda:output name="state" />
+        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="proposal" /><coda:output name="state" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" triaged</script>
     </scriptTask>
@@ -158,41 +158,41 @@
     <exclusiveGateway id="after-triage" name="怎样处理" default="triaged-pr" />
     <sequenceFlow id="triaged-again" sourceRef="after-triage" targetRef="triage"><conditionExpression xsi:type="tFormalExpression">=triaged.route = "triage"</conditionExpression></sequenceFlow>
     <sequenceFlow id="triaged-push" sourceRef="after-triage" targetRef="push"><conditionExpression xsi:type="tFormalExpression">=triaged.route = "push"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="triaged-ruling" sourceRef="after-triage" targetRef="owner-ruling"><conditionExpression xsi:type="tFormalExpression">=triaged.route = "ruling"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="triaged-reword" sourceRef="after-triage" targetRef="reword"><conditionExpression xsi:type="tFormalExpression">=triaged.route = "reword"</conditionExpression></sequenceFlow>
     <sequenceFlow id="triaged-pr" sourceRef="after-triage" targetRef="pr" />
 
-    <!-- 只有机主本人能放宽自己的话。空的 coda:fields 让这张卡不会先交父会话的 Agent 代答，脚本再核对一次答复人。 -->
-    <userTask id="owner-ruling" name="裁决原话分歧" coda:assignee="user" coda:noteLabel="补充说明" coda:status="等你裁决原话分歧">
-      <documentation>主 Agent 的实现与你说过的话对不上，它请你裁决：
+    <!-- 意图只有机主本人能改。空的 coda:fields 让这张卡不会先交父会话的 Agent 代答，脚本再核对一次答复人。 -->
+    <userTask id="reword" name="改意图" coda:assignee="user" coda:noteLabel="补充说明" coda:status="等你决定改不改意图">
+      <documentation>主 Agent 想改你确认过的意图：
 
-{{triaged.ruling}}
+{{triaged.proposal}}
 
 PR：{{pr.url}}
-{{if ruled.route = "ruling" then "\n" + ruled.feedback else ""}}</documentation>
+{{if reworded.route = "reword" then "\n" + reworded.feedback else ""}}</documentation>
       <extensionElements>
         <coda:fields value='="[]"' />
-        <coda:choice id="allow" name="允许按当前范围放行" primary="true" />
-        <coda:choice id="require-fix" name="按原话补齐" />
+        <coda:choice id="agree" name="同意改" primary="true" />
+        <coda:choice id="keep" name="按原来的做" />
         <coda:choice id="stop" name="暂不合并" />
       </extensionElements>
     </userTask>
-    <sequenceFlow id="ruling-how" sourceRef="owner-ruling" targetRef="ruling-stop" />
-    <exclusiveGateway id="ruling-stop" name="暂不合并吗" default="ruling-record" />
-    <sequenceFlow id="ruling-stopped" sourceRef="ruling-stop" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=owner-ruling.chose.stop</conditionExpression></sequenceFlow>
-    <sequenceFlow id="ruling-record" sourceRef="ruling-stop" targetRef="ruled" />
-    <scriptTask id="ruled" name="记下裁决" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+    <sequenceFlow id="reword-how" sourceRef="reword" targetRef="reword-stop" />
+    <exclusiveGateway id="reword-stop" name="暂不合并吗" default="reword-record" />
+    <sequenceFlow id="reword-stopped" sourceRef="reword-stop" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=reword.chose.stop</conditionExpression></sequenceFlow>
+    <sequenceFlow id="reword-record" sourceRef="reword-stop" targetRef="reworded" />
+    <scriptTask id="reworded" name="记下改意图" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="ANSWER" value="=owner-ruling" />
-        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="text" /><coda:output name="state" />
+        <coda:env name="ANSWER" value="=reword" />
+        <coda:output name="route" /><coda:output name="feedback" /><coda:output name="state" />
       </extensionElements>
-      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" ruled</script>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" reworded</script>
     </scriptTask>
-    <sequenceFlow id="ruled-how" sourceRef="ruled" targetRef="after-ruling" />
-    <exclusiveGateway id="after-ruling" name="裁决结论" default="ruled-pr" />
-    <sequenceFlow id="ruled-again" sourceRef="after-ruling" targetRef="owner-ruling"><conditionExpression xsi:type="tFormalExpression">=ruled.route = "ruling"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="ruled-triage" sourceRef="after-ruling" targetRef="triage"><conditionExpression xsi:type="tFormalExpression">=ruled.route = "triage"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="ruled-fix" sourceRef="after-ruling" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=ruled.route = "fix"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="ruled-pr" sourceRef="after-ruling" targetRef="pr" />
+    <sequenceFlow id="reworded-how" sourceRef="reworded" targetRef="after-reword" />
+    <exclusiveGateway id="after-reword" name="改不改" default="reworded-pr" />
+    <sequenceFlow id="reworded-again" sourceRef="after-reword" targetRef="reword"><conditionExpression xsi:type="tFormalExpression">=reworded.route = "reword"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="reworded-fix" sourceRef="after-reword" targetRef="problem"><conditionExpression xsi:type="tFormalExpression">=reworded.route = "fix"</conditionExpression></sequenceFlow>
+    <!-- 同意改：回到「开 PR 或更新」，它看出有条目的说法变了，就去核验。 -->
+    <sequenceFlow id="reworded-pr" sourceRef="after-reword" targetRef="pr" />
 
     <serviceTask id="premerge" name="合并前检查" coda:action="run-workflows" coda:status="合并前检查">
       <extensionElements><coda:param name="hook" value="premerge" /><coda:param name="commit" value="=pr.head" /></extensionElements>
@@ -262,7 +262,7 @@ PR：{{pr.url}}
     <sequenceFlow id="approval-check-failed-ready" sourceRef="approval-check-failed" targetRef="ready" />
     <sequenceFlow id="approval-check-ready" sourceRef="approval-check" targetRef="ready" />
 
-    <!-- 检查失败、版本变了、机主要求补齐，都在这里交给主 Agent。改什么由前一步记下，改完从推送重新走。 -->
+    <!-- 检查失败、版本变了、机主没同意改意图，都在这里交给主 Agent。改什么由前一步记下，改完从推送重新走。 -->
     <scriptTask id="problem" name="要修改的地方" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:output name="text" />
@@ -345,7 +345,7 @@ PR：{{pr.url}}
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" configured</script>
     </scriptTask>
     <sequenceFlow id="configured-sign" sourceRef="configured" targetRef="sign" />
-    <userTask id="approve" name="批准合并" coda:assignee="user" coda:status='=if verified.clean = true then "核验与检查通过：等你批准合并" else "核验后仍有没解的条目：等你决定"'>
+    <userTask id="approve" name="批准合并" coda:assignee="user" coda:status='=if verified.clean = true then "核验与检查通过：等你批准合并" else "有条目不是「做到」或还有反例：等你决定"'>
       <documentation>{{sign.body}}</documentation>
       <extensionElements>
         <coda:fields value='="[]"' />
@@ -358,7 +358,7 @@ PR：{{pr.url}}
     <sequenceFlow id="approve-stop" sourceRef="after-approve" targetRef="stopped"><conditionExpression xsi:type="tFormalExpression">=approve.chose.stop</conditionExpression></sequenceFlow>
     <sequenceFlow id="approve-merge" sourceRef="after-approve" targetRef="approval" />
     <endEvent id="stopped" name="暂不合并">
-      <extensionElements><coda:output name="outcome" value="stopped" /><coda:output name="commit" value="" /><coda:output name="result" value="={ v: 2, pr: { number: number(pr.number), url: pr.url } }" /></extensionElements>
+      <extensionElements><coda:output name="outcome" value="stopped" /><coda:output name="commit" value="" /><coda:output name="result" value="={ v: 3, pr: { number: number(pr.number), url: pr.url } }" /></extensionElements>
     </endEvent>
     <scriptTask id="approval" name="记下批准" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
@@ -442,7 +442,7 @@ PR {{pr.url}} 已合并为 {{merge.commit}}。按这次合并进来的改动写�
     <endEvent id="done" name="已合并" coda:status="已合并">
       <extensionElements>
         <coda:output name="outcome" value="merged" /><coda:output name="commit" value="=merge.commit" />
-        <coda:output name="result" value='={ v: 2, repo: merge.repo, base: lane.base, head: pr.head, commit: merge.commit,
+        <coda:output name="result" value='={ v: 3, repo: merge.repo, base: lane.base, head: pr.head, commit: merge.commit,
           localSync: if sync-local.result = null then "没有同步本机托管克隆：这一步出错，不影响已完成的合并" else sync-local.result + (if sync-local.reason = null or sync-local.reason = "" then "" else "（" + sync-local.reason + "）"),
           afterMerge: if ran.line = null then "没有合并后的流程要跑" else ran.line,
           pr: { number: number(pr.number), url: pr.url } }' />
