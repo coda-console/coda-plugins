@@ -63,7 +63,7 @@ export function createFetcher({ wanted, now, setTimer, clearTimer }) {
   }
 
   return {
-    /** 重算该取的并接着取；不再该取的（关了显示、不再是好友、退群）立即停下。算不出来就隔 60 秒再算。 */
+    /** 重算该取的并接着取；不再该取的（关了显示、退群）立即停下。算不出来就隔 60 秒再算。 */
     refresh() {
       again = true;
       if (recompute !== null) clearTimer(recompute);

@@ -17,7 +17,7 @@
 // 群内多跳隧道另模拟 Level 43 的 `serveTunnel` / `openTunnel`（见 openTunnel）：源与终点须持有效 24h 证书，严格逐跳推进：到了一跳先核对
 // 来路的直连好友绑定（中继证书过期照样按绑定放行），中间跳再问它登记的 `relay`，放行了才拨下一跳；终点只拿端到端源身份问 `authorize`，
 // 放行后给一对半关闭双工流；`net.failEdge(a, b)` 让 a—b 这条边（好友绑定与邻居快照都不动）传输拨号失败，回 next_unavailable 与精确的 edge；
-// 中继交回的任期信号、拉黑、断网、解除好友、停机、经过的中继或终点撤回 `serveTunnel` 登记都立即强拆经过的隧道（两端收到 interrupted 错误，
+// 中继交回的任期信号、拉黑、断网、停机、经过的中继或终点撤回 `serveTunnel` 登记都立即强拆经过的隧道（两端收到 interrupted 错误，
 // 不是正常 EOF）；这些在拨号途中（等中继、等 authorize）发生的，拨号直接失败、不调 handle。
 // `net.wire` 是传输钩子（延迟、篡改、提前结束或截断），`net.tunnels` 记每次拨号与结果，各端 `tunnelSeen` 记 relay / authorize / handle 的调用。
 // 发送附件另模拟宿主的上传：`node.upload({ name, bytes, preview?, …展示信息 })` 照宿主放成 `<目录>/<id>/<name>` 与旁边的 `<id>.preview.jpg`，给上传 ID，
@@ -542,13 +542,6 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   net.befriend = (a, b) => {
     a.friends.add(b.name);
     b.friends.add(a.name);
-    notify(a);
-    notify(b);
-  };
-  net.unfriend = (a, b) => {
-    a.friends.delete(b.name);
-    b.friends.delete(a.name);
-    cutTunnels(tunnel => tunnel.path.some((one, i) => (one === a && tunnel.path[i + 1] === b) || (one === b && tunnel.path[i + 1] === a)));
     notify(a);
     notify(b);
   };

@@ -24,7 +24,7 @@ const AVATAR = 'avatar', ATTACHMENT = 'attachment';
 const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
 const AVATAR_CACHE = 256;
 // 附件服务的路径：`/<本机个人身份>/<群 ID，冒号写成斜杠>/<sha256>`，指针因此只在那一个对话里有效。
-const ATTACHMENT_PATH = /^\/([0-9a-f]{64})\/(dm|grp)\/([0-9a-f]{32})\/([0-9a-f]{64})$/;
+const ATTACHMENT_PATH = /^\/([0-9a-f]{64})\/grp\/([0-9a-f]{32})\/([0-9a-f]{64})$/;
 const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions';
 const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 // 会话的写法：裸 UUID、`coda://sessions/<UUID>` 或新址 `coda://coda.session/external/<UUID>`（不带参数），给回记录 ID；别的给 undefined。
@@ -222,7 +222,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     guard(ctx);
     if (ctx.caller?.principal?.owner === false) throw coda.error('forbidden', '好友对话的附件不给访客', { effects: 'none' });
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
-    const url = new URL(request.url), [, hex, kind, id, sha256] = (url.search ? null : ATTACHMENT_PATH.exec(url.pathname)) ?? [], context = `${kind}:${id}`;
+    const url = new URL(request.url), [, hex, id, sha256] = (url.search ? null : ATTACHMENT_PATH.exec(url.pathname)) ?? [], context = `grp:${id}`;
     const found = hex ? (await filesIn(`ed25519:${hex}`, context)).filter(one => one.sha256 === sha256) : [];
     const file = found.length ? await groups.attachments.openAttachment({ context, sha256 }) : null;
     if (file) return fileResponse(request, file, found[0].mime);

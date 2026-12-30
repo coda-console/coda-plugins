@@ -28,11 +28,11 @@ const oneLine = text => [...text.replace(/\s+/g, ' ').trim().slice(0, MAX_QUOTE 
 export function createInteractions() {
   const messages = new Map(), changes = new Map(), recalls = new Set(), holders = new Map();
 
-  function under(usable = () => true) {
+  function under(usable) {
     const states = new Map();
     const find = id => { const entry = messages.get(id); return entry && usable(entry) ? entry : null; };
 
-    // 一条消息现在的样子：`recall` 是第一条有效的撤回，`latest` 是各表情下每人最新的一次，`reactions` 是当前的回应。
+    // 一条消息现在的样子：`recall` 是第一条有效的撤回，`reactions` 是当前的回应。
     function stateOf(id) {
       if (states.has(id)) return states.get(id);
       const { author } = messages.get(id).event, latest = new Map();
@@ -49,7 +49,7 @@ export function createInteractions() {
       }
       const reactions = recall ? [] : [...latest].map(([emoji, by]) => ({ emoji, by: [...by.values()].filter(event => !event.about.remove).map(event => ({ id: event.author })) }))
         .filter(({ by }) => by.length);
-      states.set(id, { recall, latest, reactions });
+      states.set(id, { recall, reactions });
       return states.get(id);
     }
 
@@ -105,20 +105,20 @@ export function createInteractions() {
 
       /**
        * `self` 要发的变更或引用，核对目标：不在、不是自己的（撤回）、已撤回（回应、引用）抛 invalid_input。撤过的再撤给 `{ sent }`（第一次那条的
-       * `{ id, cursor }`）；回应另给 `last`（自己上一次对它点这个表情的 order，没有就不给）；引用给目标作者 `author`。
+       * `{ id, cursor }`）；引用给目标作者 `author`。
        */
       check(self, { about, replyTo }) {
         const id = about?.message ?? replyTo;
         if (id === undefined) return {};
         const target = find(id);
         if (!target) throw invalidInput('找不到这条消息');
-        const { author } = target.event, { recall, latest } = stateOf(id);
+        const { author } = target.event, { recall } = stateOf(id);
         if (about?.change === 'recall') {
           if (author !== self) throw invalidInput('只能撤回自己发的消息');
           return recall ? { sent: place(recall) } : {};
         }
         if (recall) throw invalidInput(`这条消息已撤回，不能${about ? '回应' : '回复'}`);
-        return about ? { last: latest.get(about.value)?.get(self)?.order } : { author };
+        return about ? {} : { author };
       },
     };
   }

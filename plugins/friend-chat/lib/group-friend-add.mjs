@@ -22,7 +22,7 @@ const SWEEP_RETRY = 30_000;
 const requestDeadline = (expires, certUntil) => Math.min(expires, (certUntil ?? Infinity) + CLOCK_SKEW_MS);
 const outDeadline = one => Math.max(requestDeadline(one.expires, one.certUntil), one.inviteExpires ?? 0);
 const inDeadline = one => requestDeadline(one.expires, one.requestRecord?.cert?.until);
-export const linkIdOf = author => `fc-${createHash('sha256').update(author).digest('hex').slice(0, 60)}`;
+const linkIdOf = author => `fc-${createHash('sha256').update(author).digest('hex').slice(0, 60)}`;
 
 /** `accord`：group-accord.mjs 的 accordClient；`now`、`setTimer`、`clearTimer`：时钟；`ledger`、`identity`、`transport` 见 group-engine.mjs 的 startGroupEngine。 */
 export function createFriendAdd(coda, { accord, now, setTimer, clearTimer, ledger, identity, transport }) {

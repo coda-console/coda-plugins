@@ -160,7 +160,7 @@ test('引文是一行、至多 200 个字，不切坏表情', () => {
   const long = entry(1, { id: 'long', text: `a\r\n\u2028b ${'👍'.repeat(300)}` }), reply = entry(2, { id: 'reply', text: '答', replyTo: 'long' });
   index.add(long);
   index.add(reply);
-  const { text } = index.under().view(reply, () => ({})).quote;
+  const { text } = index.under(() => true).view(reply, () => ({})).quote;
   assert.equal(text, `a b ${'👍'.repeat(196)}`);
 });
 

@@ -5,10 +5,9 @@
 // 本人各台机器之间经搬运记录补齐（group-carry.mjs），在另一台退了群，这台随之收尾。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 群内免扫码加好友：邻居快照带本机长期收件公钥，申请与邀请经群日志逐跳转交；引擎在每轮对齐的收尾交给它结案与推进。
 // 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群收回刚结束那一任期的附件供应。
-// 同一个端点也供单聊取件：按 Accord 里此刻可对话的好友放行，不再可对话立即断开。
 import { join } from 'node:path';
 import { createAttachments } from './attachments.mjs';
-import { ACCORD, accordClient, accordView, carriers, directPeers, invitees } from './group-accord.mjs';
+import { ACCORD, accordClient, accordView, carriers, invitees } from './group-accord.mjs';
 import { createAttachmentMaintenance } from './group-attachment-maintenance.mjs';
 import { createGroupAttachments } from './group-attachments.mjs';
 import { createCarry } from './group-carry.mjs';
@@ -81,7 +80,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
 
   // 附件存储与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
-  const tunnels = createGroupTunnels(coda, { snapshot: ledger.routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer,
+  const tunnels = createGroupTunnels(coda, { snapshot: ledger.routingView, attachments, setTimer, clearTimer,
     reclaim: group => upkeep.beforeGive(group) });
   // 附件维护（group-attachment-maintenance.mjs）：撤回、退群后的收回，没收回成的下次对齐再来。
   const upkeep = createAttachmentMaintenance({ attachments, cut: (group, sha256) => tunnels.cutFile(group, sha256), ledger: () => ledger.store, stopped,
@@ -200,11 +199,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     await transport.reconcileSoon();
   }
   const adoptSoon = entry => (adopting = adopting.then(() => transport.stopped ? null : adopt(entry)).catch(() => {}));
-  // Accord 变了：不再可对话的好友，单聊取件当场断开，不等上一轮对齐做完。
-  function heard(entry) {
-    if (!transport.stopped) tunnels.setDirect(directPeers(entry).keys());
-    return adoptSoon(entry);
-  }
 
   // ---- 启动 ------------------------------------------------------------------------------------------------------------
   const handles = [];
@@ -213,7 +207,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     transport.stopped = true;
     await runAll([
       closeAll,
-      () => tunnels.setDirect([]),
       () => watcher?.dispose(),
       () => presence.stop(),
       () => sync.dispose(),
@@ -238,20 +231,19 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     await sync.serve();
     handles.push(await tunnels.serve());
     // 首次载入失败要让启动方知道，不吞成一张空的群列表。
-    const entry = await coda.get(ACCORD), first = adopt(entry);
-    tunnels.setDirect(directPeers(entry).keys());
+    const first = adopt(await coda.get(ACCORD));
     adopting = first.catch(() => {});
     await first;
     // 多了一台机器，或别台起停：该搬的搬，会话由谁发布重新算。
     await presence.start();
-    watcher = await coda.watch(ACCORD.kind, change => heard(change.type === 'DELETED' ? null : change.entry), { id: ACCORD.id });
+    watcher = await coda.watch(ACCORD.kind, change => adoptSoon(change.type === 'DELETED' ? null : change.entry), { id: ACCORD.id });
   } catch (e) {
     await stop().catch(error => console.error('[friend-chat] 群引擎启动失败后的回收出错：', error?.message ?? error));
     throw e;
   }
 
   return {
-    membership: createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => heard(await coda.get(ACCORD)) }),
+    membership: createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => adoptSoon(await coda.get(ACCORD)) }),
     messages: createMessages(coda, { ledger, identity, transport }),
     attachments: createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }),
     friendAdd: {

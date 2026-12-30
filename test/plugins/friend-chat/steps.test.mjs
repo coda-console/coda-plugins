@@ -128,9 +128,9 @@ test('send-preflight：缺会话 ID、目标不存在或不可用都拒绝（ok=
   assert.match(missing.outputs.reason, /没有这个好友对话/);
   assert.deepEqual(missing.calls, [['self', 'resolve-session', JSON.stringify({ record: RECORD, requireActive: true })]]);
 
-  const inactive = await preflight(s, { coda: resolved({ state: 'unreachable', reason: '对方已解除好友' }) });
+  const inactive = await preflight(s, { coda: resolved({ state: 'unreachable', reason: '你已不在这个群里' }) });
   assert.equal(inactive.outputs.ok, 'false');
-  assert.match(inactive.outputs.reason, /对方已解除好友/);
+  assert.match(inactive.outputs.reason, /你已不在这个群里/);
 
   const noState = await preflight(s, { CODA_PLUGIN_STATE: undefined });
   assert.equal(noState.outputs.ok, 'false');
