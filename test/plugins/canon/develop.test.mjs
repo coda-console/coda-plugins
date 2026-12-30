@@ -10,7 +10,7 @@ import { agent, child, DELIVERY, later, PLUGIN, repository, RUN, sha, walk, worl
 const REPORT = '### 做了什么\n- 支持了五种型号\n### 需要你知道\n无\n### 自报未做与未验\n型号 E 没有实机验过';
 const vars = { canon: { reviewers: { '*': { agent: 'checker', mode: 'agent' } } } };
 const block = (over = {}) => `核对过了。\n\n\`\`\`canon-verify\n${JSON.stringify({ mainPath: { status: 'verified', summary: '跑了 app，五种都有', screenshots: [] }, wordDeviations: [], counterexamples: [], recordOnly: [], ...over })}\n\`\`\``;
-const deviation = { id: 'W1', quote: '五种型号都要支持', expectedCount: 5, actualCount: 3, detail: '漏了 D 和 E' };
+const deviation = { id: 'W1', source: 'card', quote: '五种型号都要支持', expectedCount: 5, actualCount: 3, detail: '漏了 D 和 E' };
 const counter = { id: 'C1', title: '旧响应覆盖新状态', location: 'app.js:3', trigger: '连点两次刷新', consequence: '列表回到旧数据', baseline: 'base 上没有这个请求' };
 const note = { title: '变量名可以更清楚', location: 'app.js:9', note: '以后再说' };
 const hook = (id, over = {}) => ({ id, name: `流程 ${id}`, default: false, ...over });
@@ -58,7 +58,7 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   // 核验提示词带机主原话、根会话引用与原样的自报；只留档的进 PR 正文的折叠块与产物。
   const [{ prompt, args }] = f.w.read().prompts;
   for (const text of ['五种型号都要支持', 'coda://threads/root', '型号 E 没有实机验过', '没有合并裁决权', '全集数量核对']) assert.ok(prompt.includes(text), text);
-  assert.doesNotMatch(prompt, /\{\{|整单需求：|本仓分工：/);
+  assert.doesNotMatch(prompt, /\{\{|整单需求|分工：/);
   assert.equal(args[args.indexOf('--agent') + 1], 'checker');
   assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
   assert.match(f.pr().body, /已实测。跑了 app/);
@@ -121,7 +121,7 @@ test('原话分歧只认机主本人：放行后只剩反例回到处理卡；�
 });
 
 test('窄复核用已放行的编号报新的原话偏离：不当成旧条目略过，请核验者换编号后落成 W2，交机主决定', async t => {
-  const resolutions = [{ id: 'C1', status: 'resolved', evidence: '好了' }], other = { ...deviation, quote: '旧数据要保留', detail: '升级时清空了' };
+  const resolutions = [{ id: 'C1', status: 'resolved', evidence: '好了' }], other = { ...deviation, source: 'chat', quote: '旧数据要保留', detail: '升级时清空了' };
   const f = setup(t, { policy: true, answers: [block({ wordDeviations: [deviation], counterexamples: [counter] }), block({ resolutions, wordDeviations: [other] }), block({ resolutions, wordDeviations: [{ ...other, id: 'W2' }] })] });
   const result = await f.go({ triage: [{ choice: 'ask-owner', note: '原话说的是三种常用的' }, f.work({ choice: 'fixed', note: '修了时序' })], 'owner-ruling': [{ choice: 'allow', note: '先做三种' }], approve: [{ choice: 'stop' }] });
   assert.deepEqual([result.end, result.times('approve'), result.times('merge')], ['stopped', 1, 0], '不能自动签署');
@@ -238,7 +238,7 @@ test('目标分支保护检查：以目标分支的提交运行、带待验提�
   }));
 });
 
-const delivering = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: {}, status: {} }, MEMBER = `canon/${DELIVERY}`;
+const delivering = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { inputs: { intent: '' } }, status: {} }, MEMBER = `canon/${DELIVERY}`;
 // 多棒意图：会话与运行的记录写在世界里，真跑只读桥核实。
 const INTENT = 'intent-1';
 const intentRun = (over = {}, status = {}) => ({ id: INTENT, local: true, project: 'p-app', plugin: 'canon', workflow: 'intent', state: 'succeeded', found: true,
@@ -253,7 +253,7 @@ test('多棒意图：同一根会话里机主本人确认过的才用，整单�
   assert.deepEqual([result.end, result.times('approve'), result.context.sign.route, f.w.artifact('develop').approval.by], ['done', 1, 'card', 'user']);
   assert.match(result.cards('approve')[0].text, /合并策略这次没有自动签署：这次不是你本人开工的/);
   const [{ prompt }] = f.w.read().prompts;
-  assert.match(prompt, /整单多棒意图背景（后续棒次的工作不判为本棒遗漏）[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*本棒分工：[\s\S]*这一棒只改 app[\s\S]*明确排在后续棒次的工作不算本棒遗漏/);
+  assert.match(prompt, /## 机主要的是什么\n\n机主一次确认的整单需求与分棒计划：卡片原文[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*## 这一次核验的范围\n\n本棒分工：主 Agent 整理的[\s\S]*不是机主原话[\s\S]*这一棒只改 app[\s\S]*明确排在后续棒次的工作不算本 PR 遗漏/);
 
   await Promise.all(Object.entries({
     '没有这次运行': [null, /意图确认 intent-1 不能用：读不到这次运行/],
@@ -275,7 +275,7 @@ test('多棒意图：成员自己没带，用所属交付绑定的那个；交�
   const f = withIntent(t, intentRun(), { runs: { [DELIVERY]: parent }, requirements: { [RUN]: '本仓只改 app', [DELIVERY]: '第二棒：改 app 与 api', [INTENT]: '三棒的整单' } }), { inputs } = handoff(f, '第一版');
   const result = await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } });
   assert.deepEqual([result.end, result.outcome], ['delivered', 'ready']);
-  assert.match(f.w.read().prompts[0].prompt, /整单多棒意图背景[\s\S]*三棒的整单[\s\S]*这一棒是一次多仓交付[\s\S]*这次交付的需求：主 Agent 按整单意图写的[\s\S]*第二棒：改 app 与 api[\s\S]*本仓分工：[\s\S]*本仓只改 app/);
+  assert.match(f.w.read().prompts[0].prompt, /卡片原文[\s\S]*三棒的整单[\s\S]*## 这一次核验的范围\n\n这次交付的需求：主 Agent 整理的[\s\S]*第二棒：改 app 与 api[\s\S]*本仓分工：[\s\S]*本仓只改 app/);
 });
 
 test('多棒意图：从所属交付继承的不能用，也在开分支前就停下', async t => {
@@ -373,7 +373,7 @@ test('PR 在流程之外被合并：停下写明，不记成这次签署的结�
 
 test('没有适用的核验者就停下，不跳过也不回退', async t => {
   const f = setup(t, {});
-  for (const reviewers of [{}, { other: { agent: 'checker' } }]) await assert.rejects(f.go({ report: [f.work()] }, { vars: { canon: { reviewers } } }), /未在输入 reviewer 或设置 canon\.reviewers 中找到适用的核验者（作者的 Agent 是 writer）/);
+  for (const reviewers of [{}, { other: { agent: 'checker' } }]) await assert.rejects(f.go({ report: [f.work()] }, { vars: { canon: { reviewers } } }), /没有找到适用的核验者（作者的 Agent 是 writer），核验没有做。[\s\S]*\/canon 模式里「调研／核验」角色、设置「核验组合」，或设置「角色模板」/);
   assert.equal(f.w.read().prompts.length, 0);
 });
 
@@ -413,7 +413,7 @@ function handoff(f, text) {
 
 test('交付成员：从交接提交开自己的本地分支、推到远端 canon/<交付>，过了门禁把凭据交在结束输出 result 就成功结束，不出批准卡也不等合并', async t => {
   const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })], runs: { [DELIVERY]: delivering },
-    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '只做 app 里的五种型号', deliveryRequirement: 'api 加字段，app 支持五种型号' } });
+    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '只做 app 里的五种型号', deliveryRequirement: 'api 加字段，app 支持五种型号', ownByUser: false, deliveryByUser: true } });
   const { head, inputs } = handoff(f, '冻结工作树里的改动');
   const fixed = () => { f.repo.commit('修好反例', f.branch); return { choice: 'fixed', note: '修好了' }; };
   const result = await f.go({ report: [{ choice: 'done', note: REPORT }], triage: [fixed] }, { inputs });
@@ -421,10 +421,10 @@ test('交付成员：从交接提交开自己的本地分支、推到远端 cano
   assert.deepEqual(result.asked.map(card => card.id), ['report', 'triage']);
   const ready = f.ready();
   assert.deepEqual([result.outcome, result.commit, JSON.parse(result.result)], ['ready', '', ready]);
-  // 核验者两段都拿到：整单需求只作背景，本仓分工定范围；复核时也一样。
+  // 机主确认的整单原文与 Agent 写的本仓分工分在两节；复核时也一样。
   for (const { prompt } of f.w.read().prompts) {
-    assert.match(prompt, /整单需求：机主发起交付时确认的原文[\s\S]*只作背景[\s\S]*api 加字段，app 支持五种型号[\s\S]*本仓分工：[\s\S]*判定范围的依据[\s\S]*只做 app 里的五种型号/);
-    assert.match(prompt, /只对本仓分工范围内应做的事判定 `wordDeviations`[\s\S]*没有违背整单目标、跨仓约束[\s\S]*和机主在根会话里的原话。明确归其他成员仓的工作不算本仓偏离/);
+    assert.match(prompt, /## 机主要的是什么\n\n机主发起交付时确认的整单需求：卡片原文[\s\S]*api 加字段，app 支持五种型号[\s\S]*## 这一次核验的范围\n\n本仓分工：[\s\S]*划定这个 PR 的范围边界，不是机主原话[\s\S]*只做 app 里的五种型号/);
+    assert.match(prompt, /符合整单目标与跨仓约束[\s\S]*明确归其他仓的工作由交付层核对，不算本 PR 遗漏/);
   }
   assert.match(f.w.read().prompts[0].prompt, /应有数量只数分工范围内的/);
   assert.deepEqual([ready.v, ready.source, ready.delivery, ready.runId, ready.projectId, ready.repo, ready.pr.number, ready.base, ready.method], [2, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', 'squash']);
@@ -574,14 +574,135 @@ test('推送落盘后中断、重跑「推送改动」：照原出口去检查�
 
 });
 
+// 一条成员运行结束了：把宿主会记下的写进世界，给之后的只读桥读。
+function record(f, id, result, day) {
+  const step = (name, minute) => { const outputs = result.context[name]; return outputs ? [{ job: name, state: 'succeeded', finishedAt: `2026-01-0${day}T00:0${minute}:00.000Z`, outputs: Object.fromEntries(Object.entries(outputs).map(([key, value]) => [key, typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')])) }] : []; };
+  const task = name => ({ step: name, state: result.times(name) ? 'succeeded' : 'skipped', ...result.times(name) && { startedAt: '2026-01-01T00:00:00.000Z' } });
+  f.w.change(now => { now.runs[id] = { ...now.runs[id], state: result.end ? 'succeeded' : 'failed', spec: { inputs: { delivery: DELIVERY }, origin: { session: 'member' } },
+    status: { createdAt: `2026-01-0${day}T00:00:00.000Z`, jobs: [...step('verified', 1), ...step('triaged', 2), ...step('ruled', 3)], tasks: [task('triage'), task('owner-ruling')],
+      ...result.end && { outputs: { outcome: result.outcome, commit: result.commit, result: result.result } } } }; });
+}
+const inMember = { spec: { inputs: { delivery: DELIVERY }, origin: { session: 'member' } } };
+
+test('同一交付里换一条运行：接着上一条核验的提交只做窄复核，开过处理卡的不再开第二张，没解的直接进凭据交机主', async t => {
+  const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }], counterexamples: [{ ...counter, id: 'C2', title: '又一处' }], wordDeviations: [deviation] })], runs: { [DELIVERY]: delivering },
+    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '本仓只做 app', deliveryRequirement: '五种型号都要支持', deliveryByUser: true } });
+  f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
+  const first = handoff(f, '第一版'), one = await f.go({ report: [], triage: [{ choice: 'declined', note: '到不了' }] }, { inputs: { ...first.inputs, report: REPORT } });
+  assert.deepEqual([one.end, one.times('triage'), JSON.parse(one.result).triaged, JSON.parse(one.result).reworks, JSON.parse(one.result).numbered], ['delivered', 1, true, 0, { W: 0, C: 1 }]);
+  record(f, RUN, one, 1);
+
+  const second = handoff(f, '第二版'), id = another(f, 'second');
+  f.w.change(now => { now.runs[id] = { ...now.runs[id], state: 'running', ...inMember, status: { createdAt: '2026-01-02T00:00:00.000Z' } }; });
+  const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT }, replay: ['lane'] }), ready = JSON.parse(two.result);
+  const { prompt, args } = f.w.read().prompts.at(-1);
+  assert.deepEqual([two.end, two.times('verify'), two.times('triage'), f.w.read().prompts.length], ['delivered', 1, 0, 2]);
+  assert.match(prompt, new RegExp(`这是窄复核[\\s\\S]*git diff ${first.head} ${second.head}[\\s\\S]*\\*\\*C1\\*\\* 旧响应覆盖新状态`));
+  assert.doesNotMatch(prompt, /这是首次核验/);
+  assert.match(args[args.indexOf('--title') + 1], /^窄复核/);
+  assert.deepEqual([ready.head, ready.cleanVerify, ready.openCounterexamples.map(c => c.id), ready.openDeviations.map(w => w.id), ready.triaged, ready.numbered], [second.head, false, ['C2'], ['W1'], true, { W: 1, C: 2 }]);
+  assert.equal(JSON.parse(readFileSync(f.w.at(`${id}/verify.json`), 'utf8')).since, first.head);
+
+  // 第三条：上一条核验过的就是这个提交，不再核验，照旧带着没解的交机主。
+  record(f, id, two, 2);
+  another(f, 'third');
+  f.w.change(now => { now.runs['run-third'] = { ...now.runs['run-third'], state: 'running', ...inMember, status: {} }; });
+  const three = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } });
+  assert.deepEqual([three.end, three.times('verify'), three.times('triage'), JSON.parse(three.result).openCounterexamples.map(c => c.id)], ['delivered', 0, 0, ['C2']]);
+});
+
+test('机主放行原话分歧后、走到交出凭据之前就取消：替换运行接着裁决后的状态，不再报、不再问；旧成员在第三个会话、列不出来时靠本机分支找回', async t => {
+  const f = setup(t, { answers: [block({ wordDeviations: [deviation] }), block()], runs: { [DELIVERY]: delivering }, context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '本仓只做 app', deliveryRequirement: '五种型号都要支持', deliveryByUser: true } });
+  f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
+  const first = handoff(f, '第一版'), cancelled = await f.go({ report: [], triage: [{ choice: 'ask-owner', note: '原话说的是三种常用的' }], 'owner-ruling': [{ choice: 'allow', note: '先做三种' }] }, { inputs: { ...first.inputs, report: REPORT } });
+  const old = '0f6f2a58-3a52-4b0e-9b53-6f0f5b6b1c11';
+  record(f, RUN, cancelled, 1);
+  f.repo.git('branch', `canon/${old}`, first.head);
+  f.w.change(now => {
+    const { [RUN]: run } = now.runs, { outputs: _outputs, ...status } = run.status;
+    assert.deepEqual(status.jobs.map(({ job }) => job), ['verified', 'triaged', 'ruled']);
+    delete now.runs[RUN];
+    // 没有结束输出，发起它的会话也没有记录；同项目后来又结束了一条，快照里没有它。
+    now.runs[old] = { ...run, id: old, state: 'cancelled', spec: { ...run.spec, origin: { session: 'gone' } }, status };
+    now.runs.newer = { found: true, id: 'newer', project: run.project, workflow: 'lint', state: 'succeeded', spec: { origin: { session: 'x' } }, status: {} };
+  });
+  const second = handoff(f, '第二版'), id = 'run-second';
+  mkdirSync(f.w.at(id));
+  Object.assign(f.w.env, { GITHUB_RUN_ID: id, CODA_ARTIFACTS: f.w.at(id) });
+  f.w.change(now => { now.runs[id] = { ...now.runs[old], id, state: 'running', spec: { inputs: { delivery: DELIVERY }, origin: { session: 'third' } }, status: {} }; });
+  const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } }), ready = JSON.parse(two.result), { prompt } = f.w.read().prompts.at(-1);
+  assert.match(prompt, /这是窄复核[\s\S]*机主本人已裁决放行，不要再报[\s\S]*W1/);
+  assert.deepEqual([two.end, two.times('triage'), two.times('owner-ruling'), ready.cleanVerify, ready.openDeviations.length, ready.waivedDeviations.map(w => w.id), ready.triaged], ['delivered', 0, 0, true, 0, ['W1'], true]);
+});
+
+test('换运行时上一条干净、没开过处理卡：窄复核发现新问题仍开一次；读不到以前的核验就按首次核验；以前的提交取不到就重新全量、但不再开卡', async t => {
+  const start = async (over = {}) => {
+    const f = setup(t, { answers: [block(), block({ counterexamples: [counter] })], runs: { [DELIVERY]: delivering }, ...over });
+    f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
+    record(f, RUN, await f.go({ report: [] }, { inputs: { ...handoff(f, '第一版').inputs, report: REPORT } }), 1);
+    const next = handoff(f, '第二版'), id = another(f, 'second');
+    f.w.change(now => { now.runs[id] = { ...now.runs[id], state: 'running', ...inMember, status: {} }; });
+    return { f, run: triage => f.go({ report: [], triage }, { inputs: { ...next.inputs, report: REPORT } }) };
+  };
+  const declined = [{ choice: 'declined', note: '到不了' }];
+  await Promise.all([
+    (async () => { const { f, run } = await start(), two = await run(declined); assert.deepEqual([two.times('triage'), two.end], [1, 'delivered']); assert.match(f.w.read().prompts.at(-1).prompt, /这是窄复核/); })(),
+    (async () => { const { f, run } = await start({ priorFails: true }), two = await run(declined); assert.equal(two.times('triage'), 1); assert.match(f.w.read().prompts.at(-1).prompt, /这是首次核验/); })(),
+    (async () => {
+      const { f, run } = await start();
+      f.w.change(now => { const { outputs } = now.runs[RUN].status, lost = JSON.parse(outputs.result); outputs.result = JSON.stringify({ ...lost, head: sha('9'), triaged: true }); now.runs[RUN].status.jobs = []; });
+      const two = await run([]);
+      assert.deepEqual([two.times('triage'), JSON.parse(two.result).openCounterexamples.length], [0, 1]);
+      assert.match(f.w.read().prompts.at(-1).prompt, /这是首次核验/);
+    })(),
+  ]);
+});
+
+test('所属交付与现在的 develop 不是同一代：不开分支，写明怎么办；第 2 代与没写 v 的 2.0.0 都收', async t => {
+  const init = outputs => ({ jobs: [{ job: 'init', outputs }] });
+  await Promise.all(Object.entries({
+    '写着别的代': [{ inputs: { intent: '' } }, init({ v: '1' })], '上一代的输入': [{ inputs: { noProtectedChanges: '' } }, init({ title: 'x' })], '什么都认不出': [{}, {}],
+  }).map(async ([name, [spec, status]]) => {
+    const f = setup(t, { runs: { [DELIVERY]: { ...delivering, spec, status } } }), { inputs } = handoff(f, '第一版');
+    await assert.rejects(f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } }), /不是同一代[\s\S]*重新发起 canon\/deliver/, name);
+    assert.equal(f.repo.git('branch', '--list', f.branch), '', name);
+  }));
+  const f = setup(t, { answers: [block()], runs: { [DELIVERY]: { ...delivering, spec: {}, status: init({ v: '2' }) } } }), { inputs } = handoff(f, '第一版');
+  assert.equal((await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT } })).end, 'delivered');
+});
+
+test('核验者取会话链上 /canon 模式的「调研／核验」角色，没有再看核验组合与角色模板；发起时选的最优先', async t => {
+  const verifier = agent => ({ role: 'verify', who: { agent, model: 'opus' } }), context = { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', modeRoles: [verifier('writer'), verifier('mode-checker')] };
+  const templates = [{ template: '默认', ...verifier('template-checker') }], used = async (over, canon, inputs = {}) => {
+    const f = setup(t, { answers: [block()], ...over });
+    await f.go({ approve: [{ choice: 'merge' }] }, { vars: { canon }, inputs: { title: '型号', ...inputs } });
+    const { args } = f.w.read().prompts[0];
+    return args[args.indexOf('--agent') + 1];
+  };
+  assert.deepEqual(await Promise.all([used({ context }, { ...vars.canon, templates }), used({}, { ...vars.canon, templates }), used({}, { reviewers: {}, templates }), used({ context }, { templates }, { reviewer: { agent: 'picked' } })]), ['mode-checker', 'checker', 'template-checker', 'picked']);
+});
+
+test('原话偏离的来源由流程核对：没写来源请核验者改正；引文只在 Agent 写的汇报里、或标成卡片却不在卡片上的，降为只留档，不返工', async t => {
+  const { source: _source, ...bare } = deviation, made = [{ ...deviation, quote: '还要支持第六种' }, { ...deviation, id: 'W2', source: 'chat', quote: '型号 E 没有实机验过' }, { ...deviation, id: 'W3', source: 'chat', quote: '支持了五种型号' }];
+  const f = setup(t, { policy: true, answers: [block({ wordDeviations: [bare] }), block({ wordDeviations: made })] });
+  const result = await f.go({}), { prompts } = f.w.read();
+  assert.deepEqual([result.end, result.times('triage'), result.times('approve'), prompts.length], ['done', 0, 0, 2]);
+  assert.match(prompts[1].prompt, /wordDeviations\[0\]\.source 须是 card/);
+  assert.deepEqual(f.w.artifact('verify').recordOnly.map(r => r.title), ['「还要支持第六种」', '「型号 E 没有实机验过」', '「支持了五种型号」'], '汇报里「做了什么」一节的话也不是机主说的');
+  // Agent 免确认发起的：它写的需求进范围一节，不当卡片原文；根会话也读不到，就没有原话可对照。
+  const g = setup(t, { answers: [block({ wordDeviations: [deviation] })], context: { rootThreadId: null, rootThreadRef: null, requirement: '五种型号都要支持', ownByUser: false, modeRoles: [] } });
+  assert.equal((await g.go({ approve: [{ choice: 'merge' }] })).times('triage'), 0);
+  assert.match(g.w.read().prompts[0].prompt, /没有机主确认过的卡片原文[\s\S]*没有机主原话可以对照[\s\S]*## 这一次核验的范围\n\n这次运行的需求说明：主 Agent 整理的[\s\S]*五种型号都要支持/);
+});
+
 test('交付开工时没写需求、在「写需求」卡补的整单目标也给成员的核验者，并与机主发起时的原文分开标明', async t => {
   // 交付真走一遍「写需求」，它的「准备交付」输出就是只读桥要读的记录。
   const parent = world(t, { runs: { [RUN]: { found: true, id: RUN, project: 'p-env' } } });
   const { context: { init } } = await walk(parent, 'deliver', { message: '', answers: { brief: [{ choice: 'start', note: '跨仓需求\n\napi 加字段，接口兼容旧客户端' }], collect: [{ choice: 'stop' }] }, actions: { 'session-environment-changes': () => { throw new Error('没有本机会话'); } } });
-  assert.equal(init.goal, 'api 加字段，接口兼容旧客户端');
+  assert.deepEqual([init.goal, String(init.v)], ['api 加字段，接口兼容旧客户端', '2']);
   const handlers = new Map(), said = { [RUN]: '只做 app 里的五种型号', [DELIVERY]: '' };
-  await activate({ self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose() {} }; } }, query: async ({ id }) => ({ message: said[id] }), list: async () => [],
-    get: async ({ kind, id }) => kind === 'coda/thread@1' ? { spec: {} } : id === DELIVERY ? { id, spec: {}, status: { state: 'running', jobs: [{ job: 'init', outputs: init }] } } : null });
+  await activate({ self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose() {} }; } }, query: async ({ id }) => ({ message: said[id] }), list: async () => [], protocols: { register: () => ({ dispose() {} }) }, watch: async () => ({ dispose() {} }), tell: async () => {},
+    get: async ({ kind, id }) => kind === 'coda/thread@1' ? { spec: {} } : id === DELIVERY ? { id, spec: { origin: { by: 'user' } }, status: { state: 'running', jobs: [{ job: 'init', outputs: init }] } } : null });
   t.after(deactivate);
   const promptOf = async () => {
     const context = await handlers.get('owner-context')({ thread: 'root', run: RUN, delivery: DELIVERY });
@@ -590,11 +711,11 @@ test('交付开工时没写需求、在「写需求」卡补的整单目标也�
     return f.w.read().prompts[0].prompt;
   };
   const added = await promptOf();
-  assert.match(added, /所属多仓交付在「写需求」卡补写的整单目标与完成标准：不是机主发起时的原文[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：[\s\S]*只做 app 里的五种型号[\s\S]*只对本仓分工范围内应做的事判定/);
-  assert.doesNotMatch(added, /整单需求：机主发起交付时确认的原文|机主确认过的需求原文/);
+  assert.match(added, /## 机主要的是什么\n\n这次运行没有机主确认过的卡片原文，以根会话里机主说的话为准[\s\S]*## 这一次核验的范围\n\n交付「写需求」卡整理的整单目标与完成标准：主 Agent 整理的[\s\S]*不是机主原话[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：[\s\S]*只做 app 里的五种型号/);
+  assert.doesNotMatch(added, /：卡片原文/);
   // 发起时写了原文、卡上又整理过：两段都给，整理的不能放宽原文。
   said[DELIVERY] = '两个仓一起改';
-  assert.match(await promptOf(), /整单需求：机主发起交付时确认的原文[\s\S]*两个仓一起改[\s\S]*「写需求」卡整理的整单目标与完成标准：[\s\S]*不得放宽机主确认的原文与根会话原话[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：/);
+  assert.match(await promptOf(), /机主发起交付时确认的整单需求：卡片原文[\s\S]*两个仓一起改[\s\S]*## 这一次核验的范围[\s\S]*「写需求」卡整理的整单目标与完成标准：[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：/);
   // 发起时就写全了：目标就是那段原文，只给一次。
   said[DELIVERY] = init.goal;
   const same = await promptOf();

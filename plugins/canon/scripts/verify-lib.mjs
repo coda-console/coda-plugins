@@ -6,15 +6,22 @@ const isText = value => typeof value === 'string' && value.trim() !== '';
 const isCount = value => value === undefined || value === null || Number.isInteger(value) && value >= 0;
 const LIMIT = 2000, words = value => typeof value === 'string' ? value.trim().slice(0, LIMIT) : '';
 
-// 发起时选的核验者，否则核验组合里最具体的一行：`*`、agent、agent|model、agent|model|effort，各级都要等于作者的（作者的 Agent 按实现 ID 认）。没有适用的是 null。
-export function pickReviewer({ picked, reviewers = {}, impl, session }) {
-  if (picked) return picked;
+// 选核验者，依次看：发起时选的；会话链上 /canon 模式的「调研／核验」角色；核验组合里最具体的一行（`*`、agent、agent|model、agent|model|effort，各级都要等于作者的，作者的 Agent 按实现 ID 认）；角色模板第一套里的「调研／核验」。都没有是 null。
+// 角色有几行时优先与作者不同 Agent 或不同模型的，没有就用第一行。
+export function pickReviewer({ picked, modeRoles = [], reviewers = {}, templates = [], impl, session }) {
+  if (picked?.agent) return picked;
+  const own = [session?.agent, impl].filter(Boolean);
+  const verifier = rows => {
+    const found = (Array.isArray(rows) ? rows : []).filter(row => row?.role === 'verify' && row.who?.agent).map(({ who }) => who);
+    return found.find(who => own.length && !own.includes(who.agent) || who.model && session?.model && who.model !== session.model) ?? found[0];
+  };
   const level = key => key === '*' ? 0 : key.split('|').length;
-  const row = Object.keys(reviewers).filter(key => {
+  const row = Object.keys(reviewers ?? {}).filter(key => {
     const [agent, model, effort] = key.split('|');
-    return key === '*' || agent === impl && (!model || model === session?.model) && (!effort || effort === session?.effort);
+    return reviewers[key]?.agent && (key === '*' || agent === impl && (!model || model === session?.model) && (!effort || effort === session?.effort));
   }).sort((a, b) => level(b) - level(a))[0];
-  return row === undefined ? null : reviewers[row];
+  const rows = Array.isArray(templates) ? templates : [], first = rows.find(row => isText(row?.template))?.template;
+  return verifier(modeRoles) ?? reviewers?.[row] ?? verifier(rows.filter(row => first && row?.template === first)) ?? null;
 }
 
 // 汇报里「### 自报未做与未验」那一节的正文，没有这一节或没写字是空串。
@@ -25,8 +32,9 @@ export const usedIds = previous => previous ? [...new Set([...['wordDeviations',
   ...['W', 'C'].flatMap(prefix => Array.from({ length: previous.numbered?.[prefix] ?? 0 }, (_, i) => `${prefix}${i + 1}`))])] : [];
 
 // 回复里最后一个 canon-verify 代码块。earlier 是上次没解的条目（窄复核），每条都要在 resolutions 里判一次；reservedIds 是新条目不能用的编号，earlier 的自动算在内。
+// 原话偏离的 source 说这句引自哪里：card 是机主确认过的卡片原文，chat 是根会话里机主说的话。写了就要写对，requireWordSource 时必须写。
 // 错误逐项列出，用来请核验者在同一会话里改正。缺 trigger、consequence、baseline 的反例不是格式错误：sift 把它降级。
-export function readBlock(answer, earlier = [], reservedIds = []) {
+export function readBlock(answer, earlier = [], reservedIds = [], { requireWordSource = false } = {}) {
   const block = [...String(answer ?? '').matchAll(/^```canon-verify[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm)].at(-1);
   if (!block) return { errors: ['回复末尾没有 canon-verify 代码块'] };
   let value;
@@ -54,6 +62,7 @@ export function readBlock(answer, earlier = [], reservedIds = []) {
     freshWord(w, at);
     need(isText(w.quote), `${at}.quote 须引机主原话或确认要求`);
     need(isText(w.detail), `${at}.detail 须写偏离或漏做的事实`);
+    if (requireWordSource || w.source !== undefined) need(['card', 'chat'].includes(w.source), `${at}.source 须是 card（引自机主确认过的卡片原文）或 chat（引自根会话里机主说的话）`);
     need(isCount(w.expectedCount) && isCount(w.actualCount), `${at} 的 expectedCount、actualCount 须是非负整数或 null`);
   });
   each('counterexamples', (c, at) => { freshCounter(c, at); need(isText(c.title), `${at}.title 须非空`); });
@@ -68,24 +77,37 @@ export function readBlock(answer, earlier = [], reservedIds = []) {
   return { errors, value };
 }
 
-// 硬过滤：trigger、consequence、baseline 缺一个的反例降级到只留档的 recordOnly。
+// 引文是不是机主的原话，只按空白归一后的包含关系定，不猜。truth：cardTexts 是机主确认过的卡片原文，agentOnlyTexts 是 Agent 写的分工、汇报与说明，hasRootThread 是读得到根会话。
+// 说得过去是空串，否则是降级的原因。根会话的消息流程读不到，chat 只排除无根会话与只在 Agent 文字里出现的。
+const norm = text => String(text ?? '').replace(/\s+/g, ' ').trim();
+function wordProblem({ quote, source }, { cardTexts = [], agentOnlyTexts = [], hasRootThread = true }) {
+  const said = norm(quote), within = texts => texts.some(text => norm(text).includes(said));
+  if (within(cardTexts)) return source === 'chat' && !hasRootThread ? '写的来源是根会话，但这次运行读不到根会话' : '';
+  if (within(agentOnlyTexts)) return '这句只出现在 Agent 写的分工、汇报或说明里，不是机主原话';
+  if (source === 'chat') return hasRootThread ? '' : '写的来源是根会话，但这次运行读不到根会话';
+  return `${source === 'card' ? '写的来源是机主确认过的卡片原文' : '没有写来源'}，卡片原文里找不到这句`;
+}
+
+// 硬过滤：来源对不上的原话偏离（给了 truth 才核对），与 trigger、consequence、baseline 缺一个的反例，降级到只留档的 recordOnly，附上原因。
 const PROOF = ['trigger', 'consequence', 'baseline'];
-export function sift({ mainPath, wordDeviations, counterexamples, recordOnly }) {
+export function sift({ mainPath, wordDeviations, counterexamples, recordOnly }, truth = null) {
   const proven = c => PROOF.every(key => isText(c[key]));
+  const judged = wordDeviations.map(w => ({ w, problem: truth ? wordProblem(w, truth) : '' }));
   return {
     mainPath: { status: mainPath.status, summary: words(mainPath.summary), screenshots: (mainPath.screenshots ?? []).filter(isText) },
-    wordDeviations: wordDeviations.map(w => ({ id: words(w.id), quote: words(w.quote), expectedCount: w.expectedCount ?? null, actualCount: w.actualCount ?? null, detail: words(w.detail) })),
+    wordDeviations: judged.filter(({ problem }) => !problem).map(({ w }) => ({ id: words(w.id), ...w.source && { source: w.source }, quote: words(w.quote), expectedCount: w.expectedCount ?? null, actualCount: w.actualCount ?? null, detail: words(w.detail) })),
     counterexamples: counterexamples.filter(proven).map(c => ({ id: words(c.id), title: words(c.title), location: words(c.location), trigger: words(c.trigger), consequence: words(c.consequence), baseline: words(c.baseline) })),
     recordOnly: [...recordOnly.map(r => ({ title: words(r.title), location: words(r.location), note: words(r.note) })),
+      ...judged.filter(({ problem }) => problem).map(({ w, problem }) => ({ title: `「${words(w.quote)}」`, location: '', note: `按原话偏离报出，已降级：${problem}；${words(w.detail)}${count({ expectedCount: w.expectedCount ?? null, actualCount: w.actualCount ?? null })}` })),
       ...counterexamples.filter(c => !proven(c)).map(c => ({ title: words(c.title), location: words(c.location),
         note: [`缺少 ${PROOF.filter(key => !isText(c[key])).join('、')}，按未证实降级`, ...PROOF.map(key => words(c[key]))].filter(Boolean).join('；') }))],
   };
 }
 
 // 一次核验落成的结论。previous 是上一次的（没有是首次核验）：上次没解的只在明确判 resolved 时才算解决；机主放行过的（waived）原样留着，不算偏离。
-// 列出来的每一条都算新条目，接着原来的编号往下排，绝不因为编号相同就丢掉（撞号由 readBlock 拦下）；只留档的跨次累计。
-export function settle(value, previous = null) {
-  const found = sift(value), waived = previous?.waived ?? [], judged = new Map((value.resolutions ?? []).map(r => [r?.id, r]));
+// 列出来的每一条都算新条目，接着原来的编号往下排，绝不因为编号相同就丢掉（撞号由 readBlock 拦下）；只留档的跨次累计。truth 见 sift，只核对这次新列的。
+export function settle(value, previous = null, truth = null) {
+  const found = sift(value, truth), waived = previous?.waived ?? [], judged = new Map((value.resolutions ?? []).map(r => [r?.id, r]));
   const merge = (key, prefix) => {
     let last = previous?.numbered?.[prefix] ?? 0;
     const open = (previous?.[key] ?? []).filter(({ id }) => judged.get(id)?.status !== 'resolved')
