@@ -7,12 +7,14 @@ import { el, hostOf, icon, ICONS, Panels, speedOf } from './panels.mjs';
 import { Latest, scaleOf, toPage } from './picture.mjs';
 import { EDGE, Mouse, Touch } from './pointer.mjs';
 import { Receipts } from './receipts.mjs';
+import { Teller } from './tell.mjs';
 import { modeOf, Typing } from './typing.mjs';
 
 const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
 const $ = id => document.getElementById(id);
 const app = $('app'), whole = $('page'), stage = $('stage'), picture = $('picture'), ime = $('ime'), url = $('url');
 app.classList.add(mac ? 'mac' : 'ios');
+const teller = new Teller(coda);
 
 const NOWHERE = { id: null, url: '', title: '', loading: false, back: false, forward: false };
 let view = null, page = NOWHERE, tabs = { tabs: [], active: null }, quality = 'auto', addressing = false;
@@ -45,9 +47,17 @@ const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, trip: 
 const outbox = new Outbox({ send: batch => link.input(batch), gone, sent: (seq, times) => meter.sent(seq, times), trip(ms) { meter.add('trip', ms); receipts.measured(ms); } });
 // 断开时还按着的手指、鼠标与键，记下它们的放开，新的连接一开始就补上。
 const owed = [];
-const send = event => link.live ? outbox.push(event) : owed.push(event);
-// 做一件事；没做成就说一声。
-const act = body => link.live ? link.act(body).catch(error => { if (typeof error.code === 'string' && !['session_gone', 'dialog_gone'].includes(error.code)) toast(error.message); return null; }) : null;
+// 挪一挪鼠标不算动手。
+const send = event => {
+  if (event.type !== 'mouse' || event.phase !== 'move') teller.act();
+  return link.live ? outbox.push(event) : owed.push(event);
+};
+// 做一件事；没做成就说一声。跟着画面与焦点自己发的、关掉浏览器，不算用户动手。
+const act = body => {
+  if (!link.live) return null;
+  if (!['viewport', 'reveal', 'close', 'clear'].includes(body.action)) teller.act();
+  return link.act(body).catch(error => { if (typeof error.code === 'string' && !['session_gone', 'dialog_gone'].includes(error.code)) toast(error.message); return null; });
+};
 
 // —— 画面 ——
 // 画着的那一张的视口：画布、布局与坐标都按它。`turning`：要求改、受控端还没说改好的有几次。
@@ -140,7 +150,7 @@ async function answer(accept, text) {
 const heard = {
   viewport(event) { view = event; turning = Math.max(0, turning - 1); if (panels.kind === 'more') more(); },
   tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
-  page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
+  page(event) { page = event; teller.see(event); picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
   focus(event) {
     spot = event.at;
     typing.focus(event.editable);
@@ -241,6 +251,7 @@ function render(state) {
     resting = null;
     if (panels.kind && !(panels.kind === 'dialog' && state.name === 'reconnecting')) panels.close();
     if (state.name !== 'reconnecting') typing.close();
+    teller.quit();
   }
   bars();
 }
