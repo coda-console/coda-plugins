@@ -1,6 +1,6 @@
 // 开工预计范围只用来解释差异。交接依据是主 Agent 核对过的挂载、项目与盘面，最终签署仍依据各仓的 memberReady。
 import { canonical } from './deliver-lib.mjs';
-import { mountNamed, mountNames, obstacles, reasonsText } from './delivery-baseline.mjs';
+import { candidatesText, mountNamed, mountNames, obstacles, reasonsText, sameMount } from './delivery-baseline.mjs';
 
 const changed = m => m.delivery.state === 'ready' || m.delivery.state === 'blocked';
 const describe = list => list.join('、') || '未指定';
@@ -17,14 +17,14 @@ export function selectScope(plan, members, note) {
   for (const name of selected) {
     const { member: m, error } = mountNamed(members, name), why = m ? obstacles(m) : [];
     if (error) return error;
-    if (why.length) return `${m.mount} 无法交接（${reasonsText(why)}），先处理工作树、项目登记或远端仓库`;
+    if (why.length) return `${m.mount} 无法交接（${reasonsText(why)}${candidatesText(m)}），先处理工作树、项目登记或远端仓库`;
     if (plan.mode === 'simple' && m.delivery.state !== 'ready') return `${m.mount} 没有净改动，请核对提交所在仓库`;
     scope.push({ instanceId: m.instanceId, mount: m.mount, projectId: m.projectId, head: m.head });
   }
   plan.scope = scope;
 }
 
-const selected = (plan, m) => plan.scope.some(item => item.instanceId === m.instanceId && item.projectId === m.projectId && item.head === m.head);
+const selected = (plan, m) => plan.scope.some(item => sameMount(item, m) && item.projectId === m.projectId && item.head === m.head);
 export function handoffProblem(plan, m, ready, inputs) {
   if (!m || !selected(plan, m)) return '项目或提交未核对，请重新核对本次范围';
   if (m.baseRef && ready.base !== m.baseRef) return `${m.mount} 的目标分支应为 ${m.baseRef}`;
@@ -54,7 +54,7 @@ export function developmentContext(plan, snapshot, runId) {
   if (plan.initial?.length) lines.push(`首次扫描已有改动或阻塞：${describe(plan.initial)}。`);
   const merged = members.filter(m => m.delivery.state === 'already-merged');
   for (const [text, before] of [['开工前已合入且本次未改动', true], ['本交付已合并且没有新改动', false]]) {
-    const mounts = merged.filter(m => Boolean(plan.baseline?.some(b => b.instanceId === m.instanceId && !b.changed)) === before).map(m => m.mount);
+    const mounts = merged.filter(m => Boolean(plan.baseline?.some(b => sameMount(b, m) && !b.changed)) === before).map(m => m.mount);
     if (mounts.length) lines.push(`${text}：${describe(mounts)}。无需登记这些旧提交，不要回退工作树。`);
   }
   if (!supervised) lines.push('直接在本环境各目标目录实现并提交，再核对本次范围。每个仓只交自己目录里的改动。');
@@ -62,9 +62,9 @@ export function developmentContext(plan, snapshot, runId) {
   const ready = [];
   for (const m of members) {
     if (!selected(plan, m)) {
-      if (changed(m) || plan.scope.some(item => item.instanceId === m.instanceId)) lines.push(`- ${m.mount} 尚未核对或已变化，不能交接。`);
+      if (changed(m) || plan.scope.some(item => sameMount(item, m))) lines.push(`- ${m.mount} 尚未核对或已变化，不能交接。`);
       const missing = supervised && !changed(m) ? obstacles(m) : [];
-      if (missing.length) lines.push(`- ${m.mount} 不能派块：${reasonsText(missing)}`);
+      if (missing.length) lines.push(`- ${m.mount} 不能派块：${reasonsText(missing)}${candidatesText(m)}`);
       continue;
     }
     if (obstacles(m).length) continue;

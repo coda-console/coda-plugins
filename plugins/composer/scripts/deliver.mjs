@@ -1,7 +1,7 @@
-// 需求交付（README「需求交付」）：发现会话工作区各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
+// 需求交付（README「需求交付」）：发现会话多仓工作树或环境工作区里各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
 // 单张批准卡签署本阶段，逐仓串行合并并在真实合并提交上运行各仓的合并后流程。台账是本次运行产物里的 deliver.json（v2，原子写）。
 import { development, developmentContext, handoffProblem, scopeSummary, selectScope } from './environment-development.mjs';
-import { baselineLines, deliveryMembers, located, memberOf, movedWorkspace, quotedPath, readSnapshot, reasonsText, restoredProblem, scanBaseline, shortMount, withoutWorkspace, workspaceRoot } from './delivery-baseline.mjs';
+import { baselineLines, boardOf, candidatesText, deliveryMembers, located, memberOf, movedWorkspace, placeText, quotedPath, readSnapshot, reasonsText, restoredProblem, sameRepository, scanBaseline, shortMount, withoutWorkspace, workspaceRoot } from './delivery-baseline.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,8 +65,8 @@ function load() {
 // 交回「登记成员」的话：收集任务展示后由下一次登记清掉。
 const tell = text => writeFileSync(feedbackPath, text);
 const told = () => existsSync(feedbackPath) ? readFileSync(feedbackPath, 'utf8') : '';
-// 环境：mode 为 environment（带 v2 快照）、plain（宿主明说会话没有工作区）或 failed（读环境失败，只能重新扫描或放弃）。
-// 上次扫描落盘的清单照 v2 重新核对一遍：文件坏了、清单坏了或是旧版，都按读环境失败处理并写明原因，不拿它往下算。
+// 环境：mode 为 environment（带 v1 或 v2 快照）、plain（宿主明说会话没有冻结的环境）或 failed（读环境失败，只能重新扫描或放弃）。
+// 上次扫描落盘的清单照它写明的版本重新核对一遍：文件坏了、清单坏了，都按读环境失败处理并写明原因，不拿它往下算。
 const scanned = await (async () => {
   if (!existsSync(environmentPath)) return { mode: 'failed', error: '还没有扫描环境' };
   let found;
@@ -76,12 +76,12 @@ const scanned = await (async () => {
   return error ? { mode: 'failed', error } : found;
 })();
 const environment = () => scanned.mode !== 'environment' ? scanned
-  : { ...scanned, snapshot: { ...scanned.snapshot, members: deliveryMembers(ledger.development, scanned.snapshot.members, ledger.members.filter(member => member.merge)) } };
+  : { ...scanned, snapshot: { ...scanned.snapshot, members: deliveryMembers(ledger.development, boardOf(scanned.snapshot), ledger.members.filter(member => member.merge)) } };
 // 环境模式下可登记的项目：工作区里各仓登记的项目。
 const allowedProjects = ({ mode, snapshot }) => mode === 'environment' ? snapshot.members.map(m => m.projectId).filter(Boolean) : null;
 // 非环境会话里宿主只许发起项目的跨项目挂点：别的项目的成员不列、不跑合并后流程。
 const hooksSkipped = (ledger, member) => environment().mode === 'plain' && member.ready.projectId !== ledger.ownProjectId;
-// 交给宿主动作的仓：工作区里的按仓实例认，没有工作区的按项目认。两个参数互斥，流程按 instance 空不空走不同的节点。
+// 交给宿主动作的仓：环境工作区里的按仓实例认，目录会话（v1）与不是多仓会话的按项目认。两个参数互斥，流程按 instance 空不空走不同的节点。
 const repositoryOf = member => ({ instance: member.instanceId ?? '', project: member.instanceId ? '' : member.ready.projectId });
 // 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全（GH_REPO 让 gh 按仓库的 owner 选账号，不带会话）。
 // owner、name 用 -f 原样传字符串（-F 会把纯数字、true/false/null 转型，把 @ 开头的当文件读），只有 number 用 -F 传整数。
@@ -195,7 +195,7 @@ function contextText(ledger) {
   const handoff = `refs/heads/delivery/${runId}`;
   if (found.mode === 'environment') {
     const { snapshot } = found;
-    lines.push(`工作区 ${snapshot.workspaceId}，环境 ${snapshot.environmentId}。目录名都是相对工作区根的路径，仓之间没有主次。`);
+    lines.push(placeText(snapshot));
     const blocked = snapshot.members.filter(m => m.delivery.state === 'blocked'), unchanged = snapshot.members.filter(m => m.delivery.state === 'no-net-change');
     const plan = ledger.development;
     const work = plan && developmentContext(plan, snapshot, runId);
@@ -204,7 +204,7 @@ function contextText(ledger) {
     if (blocked.length) {
       lines.push('', '### 阻塞（不处理不能签署；处理后选「重新扫描」。流程不会替你提交、切分支、注册项目，也不会建远端仓库）');
       for (const m of blocked) {
-        lines.push(`- ${m.mount}（${m.repo ?? '没有远端仓库'}，工作树 ${m.worktree}）：${reasonsText(m.delivery.reasons)}`);
+        lines.push(`- ${m.mount}（${m.repo ?? '没有远端仓库'}，工作树 ${m.worktree}）：${reasonsText(m.delivery.reasons)}${candidatesText(m)}`);
       }
     }
     if (unchanged.length) {
@@ -213,10 +213,10 @@ function contextText(ledger) {
     }
     if (ready.length) {
       lines.push('', '### 有改动，可交付（每仓先推送精确提交，再在那个项目发起成员流程；都要登记进某个阶段才能签署）');
-      const { root, problem } = workspaceRoot(snapshot);
+      const workspace = workspaceRoot(snapshot), { problem } = workspace;
       if (problem && problem !== plan?.baselineProblem) lines.push(`没能在本机证实工作区在哪，下面的目录都写成相对工作区根的路径：${problem}。`);
       for (const m of ready) {
-        const at = located(root, m);
+        const at = located(workspace, m);
         const ref = `${handoff}/${m.head}`;
         // 冻结基线是这个仓要投的目标分支：交接参数显式带上 base，不让成员流程按默认分支另找目标。
         const base = m.baseRef ? `, base: "${m.baseRef}"` : '';
@@ -479,7 +479,7 @@ function recordMerged(ledger, member, pr) {
   }
   // worktreeHead 是最近一次快照里冻结工作树停的提交（非环境会话没有）。
   const merge = { oid: pr.mergeCommit.oid, prHead: pr.headRefOid, baseRef: pr.baseRefName, observedAt: now(),
-    worktreeHead: environment().snapshot?.members.find(m => m.instanceId === member.instanceId)?.head };
+    worktreeHead: environment().snapshot?.members.find(m => sameRepository(m, member))?.head };
   const first = landedOn(member.ready, merge.oid);
   if (first) Object.assign(merge, { firstParent: first, baseDrift: first !== member.ready.checkedBase });
   Object.assign(member, { merge, phase: 'merged', status: 'merged' });
@@ -590,21 +590,20 @@ switch (action) {
     output('title', env.TITLE);
     output('goal', env.GOAL);
     break;
-  // 环境会话：严格校验工作区的改动清单，只收 v2；不合规范直接失败，不当作没有改动。
+  // 多仓会话：严格校验改动清单，目录会话是 v1、环境工作区是 v2；不合规范直接失败，不当作没有改动。
   case 'environment': {
     const { snapshot, error } = await readSnapshot(env.SNAPSHOT);
     if (error) stop(error);
-    // 旧冻结环境的台账按项目认成员，没有仓实例，接不上工作区的清单。
-    if (ledger.checkoutId) stop(`台账来自旧冻结环境 ${ledger.checkoutId}，不能接着用工作区 ${snapshot.workspaceId} 的清单：请重新发起交付`);
-    const moved = ledger.workspaceId && movedWorkspace(ledger, snapshot);
+    const moved = (ledger.workspaceId || ledger.checkoutId) && movedWorkspace(ledger, snapshot);
     if (moved) stop(moved);
     scanBaseline(ledger.development, snapshot, ledger.members.filter(member => member.merge));
-    Object.assign(ledger, { workspaceId: snapshot.workspaceId, environmentId: snapshot.environmentId });
+    const { version, members: _, ...place } = snapshot;
+    Object.assign(ledger, place);
     save(ledger);
     writeFileSync(environmentPath, JSON.stringify({ mode: 'environment', snapshot }));
     break;
   }
-  // session-environment-changes 失败：只有宿主明确说会话没有工作区、且本交付从没在环境模式下时，才降级为多仓收集（仍只收 memberReady v1）；
+  // session-environment-changes 失败：只有宿主明确说会话没有冻结的环境（单仓目录）、且本交付从没在环境模式下时，才降级为多仓收集（仍只收 memberReady v1）；
   // 清单读不到、越权、或问不清原因时一律阻断，把宿主的原话交给主 Agent，只能重新扫描或放弃。
   case 'plain': {
     const { error } = lastFailure('discover');
@@ -729,9 +728,9 @@ switch (action) {
       // 已合并的成员只在它的 head 或合并提交就是盘面上的 head 时才算覆盖；盘面又有了新 head 就要为它登记未合并的新凭据。
       // 未合并的成员（simple 与 develop 都一样）head 要就是盘面上的 head：冻结工作树的提交不被别的 head 的凭据静默顶掉。
       // 使用独立分支的 develop 成员只在冻结工作树没有改动（不是 ready）时按自己的 PR 登记。
-      const covers = (member, m) => member.instanceId === m.instanceId && (member.ready.head === m.head || member.merge?.oid === m.head);
+      const covers = (member, m) => sameRepository(member, m) && (member.ready.head === m.head || member.merge?.oid === m.head);
       const mismatches = found.snapshot.members.filter(m => m.delivery.state === 'ready').flatMap(m => members.filter(member => !member.merge && member.ready.source === 'develop'
-        && member.instanceId === m.instanceId && member.ready.head !== m.head).map(member => `${m.mount} 有冻结工作树提交 ${m.head}，登记的 develop 成员 ${member.id} 的 head 是 ${member.ready.head}`));
+        && sameRepository(member, m) && member.ready.head !== m.head).map(member => `${m.mount} 有冻结工作树提交 ${m.head}，登记的 develop 成员 ${member.id} 的 head 是 ${member.ready.head}`));
       if (mismatches.length) fail(`${mismatches.join('；')}。要交付冻结工作树的提交，请推送它并按 simple 交接（handoffHead 是这个提交）；要改走独立 develop 分支，请确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」`);
       const missing = found.snapshot.members.filter(m => m.delivery.state === 'ready' && !members.some(member => covers(member, m)));
       if (missing.length) fail(`有改动的仓没有登记进任何阶段（已合并的旧记录、停在别的 head 的凭据都不覆盖盘面的 head）：${missing.map(m => `${m.mount} ${m.head}`).join('、')}`);

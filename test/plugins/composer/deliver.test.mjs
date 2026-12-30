@@ -13,7 +13,7 @@ import { environmentChangesV2Problem, optionsProblem as protocolOptionsProblem }
 import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, parseRegistration, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { readSnapshot } from '../../../plugins/composer/scripts/delivery-baseline.mjs';
 import { ownerDecisions } from '../../../plugins/composer/scripts/owner-decisions.mjs';
-import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, patchReads, preauth } from './deliver-harness.mjs';
+import { RUN, sha, DIGEST, legacySnapshot, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, patchReads, preauth } from './deliver-harness.mjs';
 
 const { optionsProblem } = await workflowValidators();
 
@@ -73,11 +73,7 @@ const INVALID = [
   snapshot(member('lib', { reasons: ['DIRTY', 'DIRTY'], dirty: true, state: 'blocked' })),
   snapshot(member('lib', { reasons: ['NOPE'], state: 'blocked' })),
 ];
-// 旧冻结环境的清单，照当时的真实形状。
-const V1 = { version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-coda', members: [{ mount: 'coda', repo: 'github.com/acme/coda', projectId: 'p-coda', mapping: 'entry', candidates: [], baseRef: 'main',
-  frozenCommit: sha('f'), expectedBranch: 'work', worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, disposition: 'ready', reasons: [] }] };
-
-test('环境改动清单只收 v2，直接用协议包的校验器；读不到、不存在、异树都不当作没有改动', async () => {
+test('环境改动清单 v2 直接用协议包的校验器；读不到、不存在、异树都不当作没有改动', async () => {
   for (const value of VALID) assert.deepEqual([environmentChangesV2Problem(value), await readSnapshot(JSON.stringify(value))], [null, { snapshot: value }], JSON.stringify(value));
   for (const value of INVALID) {
     const problem = environmentChangesV2Problem(value);
@@ -86,13 +82,14 @@ test('环境改动清单只收 v2，直接用协议包的校验器；读不到�
   }
 });
 
-test('没写版本、v1、不认识的版本直接拒绝：写明要 v2 与实际收到的版本，即使别的字段都合 v2 也不猜，不建环境台账', async t => {
+test('没写版本、不认识的版本、版本与内容对不上都直接拒绝：写明实际收到的版本，不按别的格式猜，不建环境台账', async t => {
   const f = fixture(t), cases = [
-    [V1, /须是 v2，实际收到的是 1。这是旧冻结环境会话的清单/],
-    [{ ...snapshot(), version: 1 }, /须是 v2，实际收到的是 1。/],
-    [without(snapshot(), 'version'), /须是 v2，实际收到的没有写版本。/],
-    [{ ...snapshot(), version: 3 }, /须是 v2，实际收到的是 3。没有按别的格式去读/],
-    [{ ...snapshot(), version: '2' }, /须是 v2，实际收到的是 "2"。/],
+    [{ ...snapshot(), version: 1 }, /环境改动清单不合规范/],
+    [{ ...legacySnapshot(), version: 2 }, /环境改动清单不合规范/],
+    [without(legacySnapshot(), 'version'), /须是 v1 或 v2，实际收到的没有写版本。/],
+    [without(snapshot(), 'version'), /须是 v1 或 v2，实际收到的没有写版本。/],
+    [{ ...snapshot(), version: 3 }, /须是 v1 或 v2，实际收到的是 3。没有按别的格式去读/],
+    [{ ...snapshot(), version: '2' }, /须是 v1 或 v2，实际收到的是 "2"。/],
     [null, /没有写版本/], [[], /没有写版本/],
   ];
   for (const [value, said] of cases) {
@@ -102,9 +99,9 @@ test('没写版本、v1、不认识的版本直接拒绝：写明要 v2 与实�
     assert.equal(f.ledger().workspaceId, null);
   }
   assert.match((await readSnapshot('{')).error, /不是 JSON/);
-  // 先扫描成功、重扫又读到旧版：沿用不了，也不降级成单仓。
+  // 先扫描成功、重扫又读到另一种会话的清单：沿用不了，也不降级成单仓。
   f.discover(snapshot());
-  f.run('environment', { SNAPSHOT: JSON.stringify(V1) }, 1);
+  assert.match(f.run('environment', { SNAPSHOT: JSON.stringify(legacySnapshot()) }, 1).stderr, /工作区变了：台账来自工作区 workspace-1（环境 environment-1），现在是目录会话的工作树 checkout-1/);
   assert.equal(f.ledger().workspaceId, 'workspace-1');
 });
 
