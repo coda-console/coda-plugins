@@ -193,7 +193,7 @@ export const startProblem = ({ CODA_RUN_START }) => CODA_RUN_START === 'user' ? 
 // 带了形状合法的 reviewPass 才多这个键，带了 ownerDecisions 才多这个键（规范形式，就是批准卡列出的）：没带的成员，签署内容与摘要不变。
 export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
-    run: member.id, source: member.ready.source, ...member.instanceId && { instanceId: member.instanceId, mount: member.mount }, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
+    run: member.id, source: member.ready.source, ...member.instanceId && { instanceId: member.instanceId }, ...member.mount && { mount: member.mount }, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
     acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
     reviewOverride: member.ready.reviewOverride ?? null, ...reviewPassOf(member.ready) && { reviewPass: reviewPassOf(member.ready) },
@@ -305,7 +305,7 @@ export function parseRegistration(note) {
 }
 
 // —— 台账 ——
-// workspaceId、environmentId 是清单说的工作区与环境；ownProjectId 只在没有工作区的会话里记：这次运行自己的项目。
+// 第一次读到清单时记下它说的是哪一个工作区：v2 是 workspaceId、environmentId，v1 是 checkoutId、entryProjectId（读到才有这两项）。ownProjectId 只在不是多仓的会话里记：这次运行自己的项目。
 export const newLedger = deliveryId => ({ v: 2, deliveryId, workspaceId: null, environmentId: null, ownProjectId: null, revision: 0, cursor: 0,
   state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [] });
 // 同目录临时文件写满全部字节（writeSync 可能短写，按返回的字节数接着写）、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。

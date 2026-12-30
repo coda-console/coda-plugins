@@ -28,6 +28,7 @@ appendFileSync(process.env.CALLS, JSON.stringify({ tool: TOOL_NAME, args, thread
 const TOOLS = {
   coda: `
 if (args[0] === 'resources') { say('title  核验者甲'); process.exit(0); }
+if (args[0] === 'query' && args.slice(1).join(' ') === 'coda/thread@1 thread-1 workspace' && world.workspace) { say(world.workspace); process.exit(0); }
 if (args[0] !== 'self') no('替身没有这个命令');
 const input = JSON.parse(args[2]);
 // 真跑只读桥（main.mjs）：会话、输入框与运行的记录、需求原文都由用例写在这个世界里。运行记录可以只写 found 那一层的字段，这里补齐成宿主的样子。
