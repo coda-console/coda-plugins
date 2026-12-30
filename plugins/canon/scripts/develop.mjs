@@ -191,7 +191,7 @@ switch (action) {
     } else if (answer.choice === 'reword') {
       const { problem, ...proposal } = readChanges(answer.note, state.intent.items);
       if (problem) again(`请机主改意图的备注没有读通：${problem}。`);
-      else { save({ proposal }); outputs({ route: 'reword', feedback: '', proposal: changesText(proposal), state: carried() }); }
+      else { save({ proposal }); outputs({ route: 'reword', feedback: '', proposal: changesText(proposal, state.intent), state: carried() }); }
     } else fail(`处理卡没有这个选项：${answer.choice}`);
     break;
   }

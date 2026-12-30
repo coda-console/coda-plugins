@@ -67,7 +67,7 @@ test('意图没写全先由主 Agent 补写：批准卡写明还没经机主确�
   assert.match(result.cards('collect')[0].text, /### 意图（Agent 写的，机主还没确认过）\n两个仓一起改/);
   assert.match(result.cards('approve')[0].text, /^需求：跨仓需求\n\n这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*没有自动签署：意图还没经你确认/);
   const g = setup(t, { members: [ready('api')], policy: true }), named = await g.go({ brief: [{ choice: 'start', note: '跨仓需求' }], collect: [register('run-api')] }, { inputs: { expected: 'api' } });
-  assert.deepEqual([named.end, named.times('approve'), g.w.artifact('deliver').intent], ['done', 0, { text: GOAL, confirmed: true, items: [item(1, GOAL)] }]);
+  assert.deepEqual([named.end, named.times('approve'), g.w.artifact('deliver').intent], ['done', 0, { text: GOAL, confirmed: true, shared: false, items: [item(1, GOAL)] }]);
 });
 
 test('登记核对凭据、盘面与范围：不对的逐条退回，改对后才进签署', async t => {
@@ -286,8 +286,8 @@ test('登记卡上请机主改意图：备注读不通退回；同意后回登�
   // 每次改动都由做改动的那一步写出，成员经只读桥读到最后一份。
   assert.deepEqual([result.context.reworded.intent, result.context.context.intent, result.context.register.intent].map(value => (typeof value === 'string' ? JSON.parse(value) : value).items[1].text), Array(3).fill('详情页显示新字段'));
   const [old, fresh] = result.cards('approve').map(card => card.text);
-  assert.match(old, /2\. \*\*没验到\*\*（你改过，原来是「列表显示新字段」）：详情页显示新字段\n   - app：核验的是改之前的说法/);
-  assert.doesNotMatch(old, /api：核验的是改之前的说法/, '不归这个仓的条目，说法变了也不算它的');
+  assert.match(old, /2\. \*\*没验到\*\*（你改过，原来是「列表显示新字段」）：详情页显示新字段\n   - api：核验的是改之前的说法\n   - app：核验的是改之前的说法/, '还没有哪个仓对新说法给过结论：不知道改过之后归谁，都算没验到');
+  assert.doesNotMatch(fresh, /改之前的说法/, 'app 按新说法做到了，api 以前说的「不在这次范围」不再列');
   assert.match(fresh, /^需求：跨仓需求\n\n3 条都做到了。/);
   await assert.rejects(setup(t, { members: pair() }).go({ collect: [said], reword: [{ choice: 'agree', ...agent }] }, three), /改意图只认机主本人的答复/);
 });
@@ -311,8 +311,27 @@ test('多棒意图：开工前就核实；后续棒次不是本人开工，策�
   const result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { inputs });
   assert.deepEqual([result.end, result.times('approve'), f.w.artifact('deliver').approval.by], ['done', 1, 'user']);
   assert.match(result.cards('approve')[0].text, /^需求：第二棒\n\n1 条都做到了。[\s\S]*整单[\s\S]*不是你本人开工的/);
-  assert.deepEqual([f.w.artifact('deliver').intent.confirmed, f.w.artifact('deliver').chained], [true, true]);
+  assert.deepEqual([f.w.artifact('deliver').intent.confirmed, f.w.artifact('deliver').intent.shared], [true, true]);
   for (const [found, why] of [[intent({ origin: { session: 'elsewhere' } }), /不在同一根会话/], [intent({}, { startedBy: 'other' }), /Agent 代答的不算/], [undefined, /读不到这次运行/]]) await assert.rejects(start(found).go({}, { inputs }), why);
+});
+
+// 多棒共用的意图：机主本人带着 intent 开工，合并策略可以签署。
+const chained = (t, over = {}) => setup(t, { policy: true, requirements: { [RUN]: '这一棒改两个仓', 'intent-1': THREE }, ...over, runs: { 'intent-1': { id: 'intent-1', spec: { plugin: 'canon', workflow: 'intent', origin: { session: 'root' } }, status: { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user' } } } } });
+const baton = { inputs: { title: '第二棒', expected: 'api app', intent: 'intent-1' } }, said = { choice: 'reword', note: '第 2 条改成：详情页显示新字段\n列表放不下' };
+
+test('多棒里各仓都按旧说法答了「不在这次范围」：改过的那条算没验到，不自动签署', async t => {
+  const f = chained(t, { members: pair({}, { results: [elsewhere(1, '归 api'), elsewhere(2, '归后面的棒次'), did(3)] }) });
+  const result = await f.go({ collect: [said, register('run-api\nrun-app'), { choice: 'stop' }], reword: [{ choice: 'agree' }], approve: [{ choice: 'stop' }] }, baton);
+  assert.deepEqual([result.context.sign.route, result.times('approve'), f.merges()], ['card', 1, []]);
+  assert.match(result.cards('approve')[0].text, /第 2 条没验到。[\s\S]*2\. \*\*没验到\*\*（你改过，原来是「列表显示新字段」）：详情页显示新字段\n   - api：核验的是改之前的说法\n   - app：核验的是改之前的说法[\s\S]*没有自动签署：第 2 条没验到/);
+});
+
+test('改意图卡：多棒共用的意图写明只改这一棒，同意后登记卡提醒后面几棒怎么改；单棒的都没有', async t => {
+  const answers = { collect: [said, { choice: 'stop' }], reword: [{ choice: 'agree' }] }, [many, one] = await Promise.all([chained(t).go(answers, baton), setup(t).go(answers, three)]);
+  const [card, single] = [many, one].map(result => result.cards('reword')[0].text), [back, plain] = [many, one].map(result => result.cards('collect')[1].text);
+  assert.ok(card.includes('理由：列表放不下\n\n这份意图分几棒做，同意只改这一棒，后面几棒仍按原来的。要整单都改，选「按原来的做」，让 Agent 重新出一张整单的意图卡。'), card);
+  assert.match(back, /机主同意改意图[\s\S]*后面几棒要跟着改的，重新发起 intent/);
+  assert.doesNotMatch(`${single}${plain}`, /几棒/);
 });
 
 test('进了合并队列停在对账卡，不重复发起；合并后与批准的不符不往下走', async t => {

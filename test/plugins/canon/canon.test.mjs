@@ -70,10 +70,10 @@ test('只读桥：owner-context 给意图、分工、是不是只做一部分；
 
   // 单独开工：自己的需求原文，是不是机主确认的看是不是他本人开工。
   make('run', { message: '记录里的' });
-  assert.deepEqual(await context({}), { intent: { text: '记录里的', confirmed: true, items: null }, division: '', partial: false, modeRoles: [] });
+  assert.deepEqual(await context({}), { intent: { text: '记录里的', confirmed: true, shared: false, items: null }, division: '', partial: false, modeRoles: [] });
   requirements.run = { message: ' 五种都要 ', truncated: { message: true } };
   make('run', { origin: { by: 'agent', session: 'b' } });
-  assert.deepEqual((await context({})).intent, { text: '五种都要\n…（需求原文过长，已截断）', confirmed: false, items: null });
+  assert.deepEqual((await context({})).intent, { text: '五种都要\n…（需求原文过长，已截断）', confirmed: false, shared: false, items: null });
   requirements.run = { message: '本仓只做 app' };
 
   // 所属交付：用它此刻公开的意图，最后完成的一份作数；没有完成时间的按步骤先后，读不出来的那份不算。
@@ -100,7 +100,7 @@ test('只读桥：owner-context 给意图、分工、是不是只做一部分；
 
   // 多棒意图：须是同一根会话里机主本人确认过的；原文过长照样写明截断，读不到 requirement 时用记录里的 message。
   make('intent', { workflow: 'intent', message: '整单', origin: { session: 'a' } }, { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user' } });
-  assert.deepEqual(await context({ intent: 'intent' }), { intent: { text: '整单', confirmed: true, items: null }, division: '本仓只做 app', partial: true, modeRoles: [] });
+  assert.deepEqual(await context({ intent: 'intent' }), { intent: { text: '整单', confirmed: true, shared: true, items: null }, division: '本仓只做 app', partial: true, modeRoles: [] });
   requirements.intent = { message: '整单原文', truncated: { message: true } };
   assert.equal((await context({ intent: 'intent' })).intent.text, '整单原文\n…（需求原文过长，已截断）');
   // 以运行记录里的会话为准，记录里没有才用步骤给的 thread。走不到没有上级的那个会话：两边走到同一个也不算同根。

@@ -41,7 +41,7 @@ const mapped = m => ['entry', 'unique'].includes(m.mapping);
 const foreign = ({ ready }) => ledger.mode !== 'environment' && ready.projectId !== ledger.entryProjectId;
 
 // 一张清单：每一条在各成员那里的结论合成一个。
-const checklist = () => combine(ledger.intent, ledger.members.map(({ name, ready }) => ({ name, results: ready.results })), ledger.chained);
+const checklist = () => combine(ledger.intent, ledger.members.map(({ name, ready }) => ({ name, results: ready.results })), ledger.intent.shared);
 const publish = () => output('intent', JSON.stringify(ledger.intent));
 
 // 交回「登记成员」：原因写在卡上，签署作废。
@@ -198,7 +198,7 @@ function answered() {
     const { problem, ...proposal } = readChanges(note, ledger.intent.items);
     if (problem) { collect(`请机主改意图的备注没有读通：${problem}。`); return; }
     save({ proposal });
-    outputs({ route: 'reword', proposal: changesText(proposal) });
+    outputs({ route: 'reword', proposal: changesText(proposal, ledger.intent) });
     return;
   }
   if (ledger.mode === 'failed') { collect('冻结环境还没读到，不能登记，也不能结束。请排查后选「重新扫描」。'); return; }
@@ -221,8 +221,8 @@ switch (action) {
   }
   // 定下意图：带了多棒意图的用那次确认的，不能用就不开工；其余用发起这次交付的文字，没有才用「写需求」卡上写的，那时机主还没确认过。
   case 'init': {
-    const { intent: { text, confirmed }, partial } = ownerContext({ intent: env.INTENT }), given = text || env.GOAL;
-    save({ intent: { text: given, confirmed: Boolean(text) && confirmed, items: readItems(given, env.TITLE) }, chained: partial, plan: { ...ledger.plan, expected: names(env.EXPECTED), reviewer: json('REVIEWER') } });
+    const { intent: { text, confirmed, shared } } = ownerContext({ intent: env.INTENT }), given = text || env.GOAL;
+    save({ intent: { text: given, confirmed: Boolean(text) && confirmed, shared, items: readItems(given, env.TITLE) }, plan: { ...ledger.plan, expected: names(env.EXPECTED), reviewer: json('REVIEWER') } });
     outputs({ title: env.TITLE, v: '3' });
     publish();
     break;
@@ -258,7 +258,7 @@ switch (action) {
   case 'reworded': {
     const said = note ? `：${note}` : '。';
     if (!byOwner(answer)) fail('改意图只认机主本人的答复');
-    if (answer.choice === 'agree') back(`机主同意改意图${said}\n改过的条目以上面写的为准。已经核验过旧说法的成员要重新发起 develop；进行中的下一次核验会用新说法。`, { intent: { ...ledger.intent, items: reword(ledger.intent.items, ledger.proposal.changes) } });
+    if (answer.choice === 'agree') back(`机主同意改意图${said}\n改过的条目以上面写的为准。已经核验过旧说法的成员要重新发起 develop；进行中的下一次核验会用新说法。${ledger.intent.shared ? '后面几棒要跟着改的，重新发起 intent。' : ''}`, { intent: { ...ledger.intent, items: reword(ledger.intent.items, ledger.proposal.changes) } });
     else back(`机主没有同意改意图，按原来的做${said}`);
     publish();
     break;

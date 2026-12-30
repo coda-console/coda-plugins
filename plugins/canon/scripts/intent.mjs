@@ -120,12 +120,15 @@ export function credentialProblems({ items, results, reworded }) {
 
 // —— 合 ——
 // 每一条在各成员那里的结论合成一个，取最差的。members 是 [{ name, results }]，单仓只有一个、name 是空的。said 是各成员的回答，不在范围的不参与比较。
+// 过时的回答不论原来是什么都算没验到（stale）；只有过时的「不在这次范围」，在有成员对现在的说法给过别的结论时不列：机主改一条，无关的仓不必跟着重验。
 // chained 是还有后面的棒次（或别的仓）：没人做的条目不算漏。
 export function combine({ items }, members, chained) {
   return items.map(item => {
-    const said = members.map(({ name, results }) => {
-      const old = results.find(({ id }) => id === item.id), fresh = old?.text === item.text || old?.result === 'elsewhere';
-      return { name, ...fresh ? old : { result: 'unverified', ran: '', saw: old ? '核验的是改之前的说法' : '没有核验这一条', at: old?.at ?? '', screenshots: [] } };
+    const worked = members.some(({ results }) => !['elsewhere', undefined].includes(answerTo(results, item)?.result));
+    const said = members.flatMap(({ name, results }) => {
+      const old = results.find(({ id }) => id === item.id), fresh = answerTo(results, item);
+      if (!fresh && worked && old?.result === 'elsewhere') return [];
+      return [{ name, ...fresh ?? { stale: true, result: 'unverified', ran: '', saw: old ? '核验的是改之前的说法' : '没有核验这一条', at: old?.at ?? '', screenshots: [] } }];
     });
     const counted = said.filter(({ result }) => result !== 'elsewhere'), result = ['missing', 'unverified', 'done'].find(worst => counted.some(({ result }) => result === worst)) ?? (chained ? 'elsewhere' : 'missing');
     return { ...item, result, said, nobody: !counted.length };
@@ -145,13 +148,13 @@ function headline(rows) {
 }
 const named = (name, text) => name ? `${name}：${text}` : text;
 // 批准卡（单仓、多仓）与 PR 正文共用的清单：第一行是几条做到，然后逐条带结论，不是「做到」的把原因直接写在下面，截图不折叠，怎么验的折叠在最后。
-// PR 正文只列这个仓做的条目：有的仓是公开的，别的仓的条目不该出现在它的 PR 里。截图文件只在本机，卡上才显示。
+// PR 正文只列这个仓对现在的说法给过结论、又归它做的条目，也不写原来的说法：有的仓是公开的，改过的条目可能归了别的仓，旧说法也可能是别的仓的内容。截图文件只在本机，卡上才显示。
 export function checklistText({ confirmed }, all, { pr = false } = {}) {
-  const rows = pr ? all.filter(({ result }) => result !== 'elsewhere') : all, inOrder = rows.every(({ id }, i) => id === i + 1);
+  const rows = pr ? all.filter(({ said }) => said.some(({ stale, result }) => !stale && result !== 'elsewhere')) : all, inOrder = rows.every(({ id }, i) => id === i + 1);
   const why = ({ result, said, nobody }) => nobody && result === 'missing' ? ['登记的仓里没有一个做这条']
     : said.filter(one => result === 'elsewhere' || !FINE.includes(one.result)).map(one => named(one.name, `${one.result === result ? '' : `${LABELS[one.result]}。`}${line(one.saw)}`));
   // 中间缺了几条时不用有序列表：渲染时会重新从头编号，编号就对不上了。
-  const list = rows.map(row => [`${inOrder ? `${row.id}. ` : `- 第 ${row.id} 条 `}**${LABELS[row.result]}**${row.was ? `（你改过，原来是「${line(row.was)}」）` : ''}：${under(row.text, inOrder ? '   ' : '  ')}`,
+  const list = rows.map(row => [`${inOrder ? `${row.id}. ` : `- 第 ${row.id} 条 `}**${LABELS[row.result]}**${row.was && !pr ? `（你改过，原来是「${line(row.was)}」）` : ''}：${under(row.text, inOrder ? '   ' : '  ')}`,
     ...row.result === 'done' ? [] : why(row).map(text => `${inOrder ? '   ' : '  '}- ${text}`)].join('\n'));
   const shots = rows.flatMap(({ id, said }) => said.flatMap(({ name, screenshots = [] }) => screenshots.map((path, i) => ({ id, path, text: `${name ? `${name} ` : ''}第 ${id} 条 运行态截图 ${i + 1}` }))));
   // 有仓做了这一条，就不列说它「不在这次范围」的仓。
@@ -160,7 +163,7 @@ export function checklistText({ confirmed }, all, { pr = false } = {}) {
   return [!confirmed && '这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。',
     ...rows.length ? [headline(rows), `### 做成什么样\n${list.join('\n')}`,
       pr ? shots.length && `运行态截图 ${shots.length} 张（${ordinal([...new Set(shots.map(({ id }) => id))])}），在本次运行的产物里。` : shots.map(({ path, text }) => `![${text}](${path})`).join('\n'),
-      detailsBlock('怎么验的', proof)] : ['意图里没有归这个仓的条目。']].filter(Boolean).join('\n\n');
+      detailsBlock('怎么验的', proof)] : ['现在没有要在这里列出的条目。']].filter(Boolean).join('\n\n');
 }
 // 没做到的条目：处理卡用。
 export const missingText = (intent, results) => missingItems(intent, results).map(item => { const { ran, saw } = answerTo(results, item); return `- **第 ${item.id} 条** ${under(item.text, '  ')}\n  - 跑了：${line(ran)}\n  - 看到：${line(saw)}`; }).join('\n');
@@ -173,5 +176,6 @@ export function intentText({ text, items }) {
   const changed = items.filter(({ was }) => was);
   return [text.trim() || items[0].text, changed.length && `机主后来改过的条目，以这里为准：\n${changed.map(({ id, text, was }) => `- 第 ${id} 条：${line(text)}（原来是「${line(was)}」）`).join('\n')}`].filter(Boolean).join('\n\n');
 }
-// 请机主改意图的卡：每条写明原来是什么、想改成什么。
-export const changesText = ({ changes, reason }) => [...changes.map(({ id, from, text }) => `**第 ${id} 条**\n- 原来：${under(from, '  ')}\n- 改成：${line(text)}`), `理由：${escapeDetails(reason || '没有写')}`].join('\n\n');
+// 请机主改意图的卡：每条写明原来是什么、想改成什么。shared 是意图由几棒共用：后面几棒读的仍是最初确认的那份，要让机主在知情时同意。
+export const changesText = ({ changes, reason }, { shared }) => [...changes.map(({ id, from, text }) => `**第 ${id} 条**\n- 原来：${under(from, '  ')}\n- 改成：${line(text)}`), `理由：${escapeDetails(reason || '没有写')}`,
+  ...shared ? ['这份意图分几棒做，同意只改这一棒，后面几棒仍按原来的。要整单都改，选「按原来的做」，让 Agent 重新出一张整单的意图卡。'] : []].join('\n\n');

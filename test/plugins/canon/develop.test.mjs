@@ -155,7 +155,8 @@ test('改意图只认机主本人：同意后对同一个提交只核验改过�
   assert.match(again.args[again.args.indexOf('--title') + 1], /^核验改过的条目/);
   const { intent, reworded } = f.w.artifact('develop');
   assert.deepEqual([intent.items, reworded], [[{ id: 1, text: '先支持三种常用型号', was: '五种型号都要支持' }], [{ id: 1, from: '五种型号都要支持', text: '先支持三种常用型号' }]]);
-  assert.match(f.pr().body, /1\. \*\*做到\*\*（你改过，原来是「五种型号都要支持」）：先支持三种常用型号/);
+  assert.match(f.pr().body, /1\. \*\*做到\*\*：先支持三种常用型号/);
+  assert.doesNotMatch(f.pr().body, /你改过|五种型号都要支持/);
 
   const g = setup(t, { answers: [first, block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })] });
   const fixed = await g.go({ triage: [said], reword: [{ choice: 'keep', note: '五种都要' }], fix: [g.work()], approve: [{ choice: 'merge' }] });
@@ -333,6 +334,30 @@ test('交付中途改了意图：成员下一次核验前读到新说法，自�
   const g = setup(t, { runs: { [DELIVERY]: { ...delivering, status: { jobs: [{ job: 'init', outputs: { v: '3' } }] } } } }), next = handoff(g, '第一版');
   await assert.rejects(g.go({ report: [] }, { inputs: { ...next.inputs, report: REPORT } }), /读不到交付 .* 的意图/);
   assert.equal(g.repo.git('branch', '--list', g.branch), '');
+});
+
+test('机主把一条改成归别的仓做：重新核验之前与之后，PR 正文里都没有新说法，也没有旧说法', async t => {
+  const items = ['设置页列出五种型号', '首页能切换型号'].map((text, i) => ({ id: i + 1, text })), intent = { text: TWO, confirmed: true, items }, secret = '内部后台按型号导出报表';
+  const f = setup(t, { answers: [block({ items: [done(1), done(2)] }), block({ items: [{ id: 2, result: 'elsewhere', saw: '归内部后台仓' }] })], runs: { [DELIVERY]: { ...delivering, status: publishing(intent) } } }), { inputs } = handoff(f, '第一版');
+  const bodies = [], moved = publishing(intent, ['reworded', { ...intent, items: [items[0], { id: 2, text: secret, was: items[1].text }] }]);
+  const result = await f.go({ report: [] }, { inputs: { ...inputs, report: REPORT }, before: { verified: () => f.w.change(now => { now.runs[DELIVERY].status = moved; }), verify: () => bodies.push(f.pr().body) } });
+  bodies.push(f.pr().body);
+  assert.deepEqual([result.end, result.times('verify'), result.times('pr'), bodies.length], ['delivered', 2, 3, 3]);
+  for (const body of bodies.slice(1)) {
+    for (const text of [secret, items[1].text, '你改过', '归内部后台仓', '第 2 条']) assert.ok(!body.includes(text), `PR 正文里有「${text}」：\n${body}`);
+    assert.match(body, /^1 条都做到了。\n\n### 做成什么样\n1\. \*\*做到\*\*：设置页列出五种型号\n/);
+  }
+});
+
+// 多棒共用的意图，「改意图」卡上要说清同意只改这一棒。
+const ONLY_THIS = '这份意图分几棒做，同意只改这一棒，后面几棒仍按原来的。要整单都改，选「按原来的做」，让 Agent 重新出一张整单的意图卡。';
+test('改意图卡：多棒共用的意图写明只改这一棒，带 intent 的与它的交付成员都有；单棒的没有', async t => {
+  const answers = [block({ items: [lacking(1)] })], replies = { triage: [{ choice: 'reword', note: '第 1 条改成：先做三种\n没有样机' }], reword: [{ choice: 'stop' }] };
+  const shared = { text: '整单', confirmed: true, shared: true, items: [{ id: 1, text: '整单' }] };
+  const member = setup(t, { answers, runs: { [DELIVERY]: { ...delivering, status: publishing(shared) } } }), { inputs } = handoff(member, '第一版');
+  const [own, inherited, single] = (await Promise.all([withIntent(t, intentRun(), { answers }).go(replies, { inputs: { title: 'app', intent: INTENT } }), member.go({ ...replies, report: [] }, { inputs: { ...inputs, report: REPORT } }), setup(t, { answers }).go(replies)])).map(result => result.cards('reword')[0].text);
+  for (const [name, text] of Object.entries({ own, inherited })) assert.ok(text.includes(`理由：没有样机\n\n${ONLY_THIS}`), `${name}：\n${text}`);
+  assert.doesNotMatch(single, /几棒/);
 });
 
 const CI = 'https://github.com/acme/app/pull/1', ci = (...buckets) => ({ [CI]: buckets.map(bucket => [{ name: 'CI', bucket }]) });

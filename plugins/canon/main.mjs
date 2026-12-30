@@ -22,7 +22,7 @@ const parsed = text => { try { return JSON.parse(text); } catch { return null; }
 // 几个步骤都会写下的同一个输出（JSON 文本），按完成的先后；没有完成时间或时间一样的按 steps 的先后。最后一份作数。
 const written = (found, steps, key) => steps.map((step, order) => { const job = jobOf(found, step); return { order, at: Date.parse(job?.finishedAt) || 0, value: parsed(job?.outputs?.[key]) }; })
   .filter(({ value }) => value).sort((a, b) => a.at - b.at || a.order - b.order).map(({ value }) => value);
-// 交付（deliver）此刻公开的意图 { text, confirmed, items }：开工时定下，机主中途改过、登记带进来的都会再写一份。宿主只留每个步骤最近一次的输出，「核对登记」重跑时是空的，这时用「整理登记信息」那份。
+// 交付（deliver）此刻公开的意图 { text, confirmed, shared, items }：开工时定下，机主中途改过、登记带进来的都会再写一份。宿主只留每个步骤最近一次的输出，「核对登记」重跑时是空的，这时用「整理登记信息」那份。
 const publishedIntent = found => written(found, ['init', 'context', 'register', 'reworded'], 'intent').findLast(({ items }) => Array.isArray(items) && items.length);
 
 // 根会话：沿父会话往上走，见过的不再走，最多 16 层。root 是走到的最后一个，第一个就读不到是 null；
@@ -225,15 +225,15 @@ export async function activate(coda) {
       return priorDevelop(coda, { delivery, excludeRun, candidates });
     }),
     // 这次运行的意图从哪来：有所属交付用它此刻公开的；带了多棒 intent 用那次确认的原文（给了却不能用就报错，绝不当作没有）；其余用这次运行自己的需求原文，是不是机主确认的看是不是他本人开工。
-    // division 是主 Agent 免确认写给这次交付、这个仓或这一棒的分工，partial 说条目可以不在这次范围。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
+    // shared 是这份意图由几棒共用。division 是主 Agent 免确认写给这次交付、这个仓或这一棒的分工，partial 说条目可以不在这次范围。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
     // 会话以运行记录为准，记录里没有才用 thread。
     coda.self.handle('owner-context', async ({ thread, run, delivery, intent } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
       const read = id => coda.get({ kind: RUN, id }), ran = await read(run);
       if (!ran) throw new Error(`读不到运行 ${run}`);
       const at = await rootOf(coda, sessionOf(ran) ?? thread), own = await messageOf(coda, ran), modeRoles = await modeRolesOf(coda, at.path);
-      const chained = isId(intent) ? { text: await intentOf(coda, intent, at), confirmed: true, items: null } : null;
-      if (!isId(delivery)) return { intent: chained ?? { text: own, confirmed: ran.spec.origin?.by === 'user', items: null }, division: chained ? own : '', partial: Boolean(chained), modeRoles };
+      const chained = isId(intent) ? { text: await intentOf(coda, intent, at), confirmed: true, shared: true, items: null } : null;
+      if (!isId(delivery)) return { intent: chained ?? { text: own, confirmed: ran.spec.origin?.by === 'user', shared: false, items: null }, division: chained ? own : '', partial: Boolean(chained), modeRoles };
       const parent = await read(delivery), published = publishedIntent(parent);
       if (!published) throw new Error(`读不到交付 ${delivery} 的意图`);
       // 交付自己属于多棒意图时，发起它的文字（没写就是「写需求」卡上补的）也是分工。

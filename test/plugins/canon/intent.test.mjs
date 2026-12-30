@@ -51,7 +51,7 @@ test('成员改过的条目：接着交付此刻的说法重算，登记时带�
 test('多仓合并：取最差的；不在范围的不计；说法过时的按没验到；没人做的看后面还有没有棒次', () => {
   const one = [{ id: 1, text: '甲', was: '旧的' }], of = (...members) => combine({ items: one }, members.map((results, i) => ({ name: 'ab'[i], results })), false)[0];
   const [ok, bad, doubt, away] = ['done', 'missing', 'unverified', 'elsewhere'].map(result => answer(1, '甲', result));
-  for (const [members, result] of [[[[ok], [bad]], 'missing'], [[[doubt], [bad]], 'missing'], [[[ok], [doubt]], 'unverified'], [[[away], [ok]], 'done'], [[[ok], []], 'unverified'], [[[ok], [answer(1, '旧的')]], 'unverified'], [[[ok], [answer(1, '旧的', 'elsewhere')]], 'done'], [[[away], [away]], 'missing'], [[], 'missing']]) assert.equal(of(...members).result, result, JSON.stringify(members));
+  for (const [members, result] of [[[[ok], [bad]], 'missing'], [[[doubt], [bad]], 'missing'], [[[ok], [doubt]], 'unverified'], [[[away], [ok]], 'done'], [[[ok], []], 'unverified'], [[[ok], [answer(1, '旧的')]], 'unverified'], [[[ok], [answer(1, '旧的', 'elsewhere')]], 'done'], [[[away], [away]], 'missing'], [[[away], [answer(1, '旧的', 'elsewhere')]], 'unverified'], [[], 'missing']]) assert.equal(of(...members).result, result, JSON.stringify(members));
   assert.equal(of([ok], [answer(1, '旧的')]).said[1].saw, '核验的是改之前的说法');
   assert.equal(combine({ items: one }, [{ name: 'a', results: [away] }], true)[0].result, 'elsewhere');
 });
