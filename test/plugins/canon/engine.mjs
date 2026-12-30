@@ -47,8 +47,7 @@ const bridge = () => import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(asy
   say(await handlers[args[1]](input));
 }).catch(error => no(error.message));
 if (args[1] === 'run') say(world.runs[input.run] ?? { found: false });
-// threads 给了就真跑，没给就用用例直接写好的 context。
-else if (args[1] === 'owner-context') { if (world.threads) bridge(); else say(world.context); }
+else if (args[1] === 'owner-context') bridge();
 else if (args[1] === 'prior-develop') { if (world.priorFails) no('断网'); else bridge(); }
 else if (args[1] === 'pull-request-runs') say({ runs: world.followers[input.url] ?? [] });
 else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
@@ -100,8 +99,7 @@ export function world(t, over = {}) {
   writeFileSync(at('calls'), '');
   const read = () => JSON.parse(readFileSync(at('world.json'), 'utf8'));
   const change = edit => { const now = read(); edit(now); writeFileSync(at('world.json'), JSON.stringify(now)); };
-  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, api: {}, threads: null, composers: {}, requirements: {}, answers: [], prompts: [], merge: '',
-    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '', ownByUser: true, deliveryByUser: true, modeRoles: [] }, ...over }));
+  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, api: {}, threads: { root: { spec: {} }, 'thread-1': { spec: { parent: { id: 'root' } } } }, composers: {}, requirements: {}, answers: [], prompts: [], merge: '', ...over }));
   // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的开工来历、设置与会话。
   const env = { ...process.env, PATH: `${at('bin')}:${process.env.PATH}`, WORLD: at('world.json'), CALLS: at('calls'), ORIGIN: at('origin.git'), CODA_ARTIFACTS: at('artifacts'), RUNNER_TEMP: at('tmp'), CODA_PLUGIN_PATH: PLUGIN,
     GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01',
@@ -144,6 +142,8 @@ const text = value => value === null || value === undefined ? '' : typeof value 
 export async function walk(w, name, { inputs = {}, message = '', vars = {}, answers = {}, actions = {}, replay = [], unwritable = [], before = {}, limit = 400 } = {}) {
   const { root, problem } = await readWorkflow(readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8'), name);
   assert.ok(!problem, problem);
+  // 发起时写的文字就是这次运行的需求原文，用例自己写过的不动。
+  w.change(now => { now.requirements[w.env.GITHUB_RUN_ID] ??= message; });
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
   const defaults = Object.fromEntries(of(process_, 'Input').map(({ name, type, default: value }) => [name, type === 'agent' ? null : typedValue(value ?? '')]));
   assert.deepEqual(Object.keys(inputs).filter(key => !Object.hasOwn(defaults, key)), [], '宿主拒收流程没声明的输入');

@@ -11,19 +11,22 @@ const wordsOf = found => {
   const text = (typeof found === 'string' ? found : found?.message ?? '').trim();
   return text && found.truncated?.message ? `${text}\n…（需求原文过长，已截断）` : text;
 };
+// 发起一条运行时写的那段文字：读不到需求原文时用运行记录里的。
+const messageOf = async (coda, found) => wordsOf(await requirementOf(coda, found.id)) || String(found.spec.message ?? '').trim();
 // 运行里一个步骤最新的那一次（status.jobs 是数组或对象都认），没有是 undefined。
 const jobOf = (found, name) => {
   const jobs = found?.status?.jobs ?? [];
   return (Array.isArray(jobs) ? jobs : Object.entries(jobs).map(([job, value]) => ({ job, ...value }))).findLast(({ job }) => job === name);
 };
 const parsed = text => { try { return JSON.parse(text); } catch { return null; } };
-// 交付（deliver）的整单目标：它的「准备交付」（init）输出的 goal。开工时没写全的，是主 Agent 在「写需求」卡上补的，不在 requirement 里；读不到是空串。
-async function goalOf(coda, run) {
-  return String(jobOf(await coda.get({ kind: RUN, id: run }).catch(() => null), 'init')?.outputs?.goal ?? '').trim();
-}
+// 几个步骤都会写下的同一个输出（JSON 文本），按完成的先后；没有完成时间或时间一样的按 steps 的先后。最后一份作数。
+const written = (found, steps, key) => steps.map((step, order) => { const job = jobOf(found, step); return { order, at: Date.parse(job?.finishedAt) || 0, value: parsed(job?.outputs?.[key]) }; })
+  .filter(({ value }) => value).sort((a, b) => a.at - b.at || a.order - b.order).map(({ value }) => value);
+// 交付（deliver）此刻公开的意图 { text, confirmed, items }：开工时定下，机主中途改过、登记带进来的都会再写一份。宿主只留每个步骤最近一次的输出，「核对登记」重跑时是空的，这时用「整理登记信息」那份。
+const publishedIntent = found => written(found, ['init', 'context', 'register', 'reworded'], 'intent').findLast(({ items }) => Array.isArray(items) && items.length);
 
 // 根会话：沿父会话往上走，见过的不再走，最多 16 层。root 是走到的最后一个，第一个就读不到是 null；
-// top 说它确实是没有上级的那个：读不到记录、成环或到了上限都不算，那时 root 只能当线索，不能用来认定同根。
+// top 说它确实是没有上级的那个：读不到记录、成环或到了上限都不算，那时不能用来认定同根。
 // path 是走过的会话，从 thread 起到 root。
 // 会话记录里父会话是 spec.parent（coda/thread@1），交接来源宿主目前不给；另两个名字是日后记录里直接带时用的。
 async function rootOf(coda, thread) {
@@ -52,7 +55,7 @@ const sameRoot = (a, b) => a.top && b.top && a.root === b.root;
 
 // 发起一条运行的会话（coda/workflow-run@1 的 spec.origin.session）；定时等没有会话的是 null。
 const sessionOf = found => found?.spec.origin?.session ?? null;
-// 多棒意图确认（canon/intent）的需求原文。必须是成功结束的 canon/intent、由机主本人确认，且与 own（这次运行的根会话）同一根会话；不符就抛出原因。
+// 多棒意图确认（canon/intent）里机主确认的原文。必须是成功结束的 canon/intent、由机主本人确认，且与 own（这次运行的根会话）同一根会话；不符就抛出原因。
 async function intentOf(coda, intent, own) {
   const no = why => { throw new Error(`意图确认 ${intent} 不能用：${why}`); };
   const found = await coda.get({ kind: RUN, id: intent }).catch(() => null);
@@ -64,7 +67,7 @@ async function intentOf(coda, intent, own) {
   const from = await rootOf(coda, sessionOf(found));
   if (!own.top || !from.top) no('会话的上级没有读全，确认不了是不是同一根会话');
   if (!sameRoot(from, own)) no('它与这次运行不在同一根会话');
-  return wordsOf(await requirementOf(coda, intent)) || String(spec.message ?? '').trim();
+  return messageOf(coda, found);
 }
 
 // 同一交付、同一项目以前的 develop 运行留下的核验：替换运行接着它做窄复核，开过的处理卡不再开。
@@ -81,14 +84,14 @@ async function priorDevelop(coda, { delivery, excludeRun, candidates = [] }) {
   const ids = [...new Set([...listed.filter(run => isMember(run) && !old(run)).map(({ id }) => id), ...Array.isArray(candidates) ? candidates.filter(isId) : []])].filter(id => id !== excludeRun);
   const earlier = (await batched(ids, id => coda.get({ kind: RUN, id }).catch(() => null))).filter(found => found && isMember(found) && found.spec.inputs?.delivery === delivery)
     .sort((a, b) => Date.parse(a.status.createdAt) - Date.parse(b.status.createdAt));
-  const prior = { verify: null, triaged: false, reworks: 0 };
+  const prior = { verify: null, reworded: [], triaged: false, reworks: 0 };
   for (const found of earlier) {
-    const { states, latest: state } = statesIn(found), ready = readyIn(found);
+    // 三个步骤都会写下核验状态；这一次没有重新核验的（接着上一条运行，提交与意图都没变），只有凭据里有。
+    const states = written(found, ['verified', 'triaged', 'reworded'], 'state').filter(({ verify }) => Array.isArray(verify?.results)), ready = readyIn(found);
     // tasks 里没走到的任务也列着，开过的才有开始时间。
-    prior.triaged ||= jobOf(found, 'verified')?.outputs?.route === 'triage' || states.some(({ triaged }) => triaged === true) || ready?.triaged === true || ready?.cleanVerify === false
-      || (found.status.tasks ?? []).some(({ step, startedAt }) => ['triage', 'owner-ruling'].includes(step) && Boolean(startedAt));
-    const verify = verifyIn(state, ready);
-    if (verify) Object.assign(prior, { verify, reworks: ready?.reworks ?? state?.reworks ?? 0 });
+    prior.triaged ||= states.some(({ triaged }) => triaged === true) || ready?.triaged === true || (found.status.tasks ?? []).some(({ step, startedAt }) => step === 'triage' && Boolean(startedAt));
+    const state = states.at(-1) ?? ready;
+    if (state) Object.assign(prior, { verify: state.verify, reworded: state.reworded, reworks: state.reworks });
   }
   return prior;
 }
@@ -105,21 +108,12 @@ function relatedSessions(threads, runs) {
   const roots = new Set(own.map(top));
   return [...new Set([...own, ...threads.filter(({ id, spec, status }) => roots.has(top(id)) || (spec.project ? projects.includes(spec.project) : !status?.archived)).map(({ id }) => id)])];
 }
-// 三个步骤都会写下核验状态：记下核验、记下处理、记下裁决。最后完成的一份作数，完成时间一样的按流程先后。
-function statesIn(found) {
-  const written = ['verified', 'triaged', 'ruled'].map((step, order) => { const job = jobOf(found, step); return { order, at: Date.parse(job?.finishedAt) || 0, state: parsed(job?.outputs?.state) }; })
-    .filter(({ state }) => state?.verify?.head).sort((a, b) => a.at - b.at || a.order - b.order);
-  return { states: written.map(({ state }) => state), latest: written.at(-1)?.state ?? null };
-}
-const readyIn = found => { const ready = parsed(found.status.outputs?.result); return ready?.v === 2 && ready.head && ready.mainPath ? ready : null; };
-// 核验状态先看步骤写下的（statesIn），没有就从凭据还原。凭据说的是同一个提交时，没解的与机主放行过的以凭据为准：它在最后。
-function verifyIn(state, ready) {
-  const recorded = state?.verify?.head ? state.verify : null, settled = ready && { wordDeviations: ready.openDeviations ?? [], counterexamples: ready.openCounterexamples ?? [], waived: ready.waivedDeviations ?? [] };
-  const verify = recorded ? { ...recorded, ...recorded.head === ready?.head && settled } : ready && { head: ready.head, mainPath: ready.mainPath, ...settled, recordOnly: [], who: '以前的运行', numbered: ready.numbered };
-  if (!verify) return null;
-  // 旧凭据没有编号计数：从条目自己的编号里数，新条目才不会撞号。
-  const highest = prefix => Math.max(verify.numbered?.[prefix] ?? 0, ...[verify.wordDeviations, verify.counterexamples, verify.waived].flat().map(({ id }) => id?.startsWith(prefix) ? Number(id.slice(1)) || 0 : 0));
-  return { ...verify, numbered: { W: highest('W'), C: highest('C') } };
+// 凭据里的核验状态，写成与步骤写下的一样；只认第 3 代。
+function readyIn(found) {
+  const ready = parsed(found.status.outputs?.result);
+  if (ready?.v !== 3 || !Array.isArray(ready.results)) return null;
+  const { head, results, openCounterexamples, numbered, reworded, triaged, reworks } = ready;
+  return { verify: { head, results, counterexamples: openCounterexamples, recordOnly: [], numbered, who: '以前的运行' }, reworded, triaged, reworks };
 }
 
 // 输入框模式 /canon：说明在用户的下一条消息里带上，没有消息就在一轮结束时补；对话压缩后立即再给一遍；退出时告知一次。
@@ -230,25 +224,21 @@ export async function activate(coda) {
       if (!isId(delivery) || !isId(excludeRun)) throw new Error('需要 delivery 与 excludeRun');
       return priorDevelop(coda, { delivery, excludeRun, candidates });
     }),
-    // 核验要对照的机主原话在哪：根会话，以及本运行与所属交付各自的需求原文。deliveryRequirement 是机主发起交付时确认的原文，deliveryGoal 是交付用的整单目标（可能是「写需求」卡上补写的），两样分开给。
-    // intentRequirement 是多棒意图确认的原文：这次运行的会话以它的运行记录为准，记录里没有才用 thread。intent 须与它同一根会话；没给而所属交付绑定了一个，就用交付的，这时交付也须同根。给了却不能用就报错，绝不当作没有。
-    // ownByUser、deliveryByUser 说这两份原文是不是机主本人确认启动的：不是就是 Agent 写的，只能当分工。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
+    // 这次运行的意图从哪来：有所属交付用它此刻公开的；带了多棒 intent 用那次确认的原文（给了却不能用就报错，绝不当作没有）；其余用这次运行自己的需求原文，是不是机主确认的看是不是他本人开工。
+    // division 是主 Agent 免确认写给这次交付、这个仓或这一棒的分工，partial 说条目可以不在这次范围。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
+    // 会话以运行记录为准，记录里没有才用 thread。
     coda.self.handle('owner-context', async ({ thread, run, delivery, intent } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
-      const ran = await coda.get({ kind: RUN, id: run });
-      const [at, own, parent, deliveryGoal, parentRun] = await Promise.all([rootOf(coda, sessionOf(ran) ?? thread), requirementOf(coda, run), ...isId(delivery) ? [requirementOf(coda, delivery), goalOf(coda, delivery), coda.get({ kind: RUN, id: delivery }).catch(() => null)] : [null, '', null]]);
-      let intentRequirement = '';
-      if (isId(intent)) intentRequirement = await intentOf(coda, intent, at);
-      else if (isId(delivery)) {
-        const bound = parentRun?.spec.inputs?.intent;
-        if (isId(bound)) {
-          if (!sameRoot(await rootOf(coda, sessionOf(parentRun)), at)) throw new Error(`意图确认 ${bound} 不能用：绑定它的交付 ${delivery} 与这次运行不在同一根会话，或会话的上级没有读全`);
-          intentRequirement = await intentOf(coda, bound, at);
-        }
-      }
-      const rootThreadId = at.root;
-      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal, intentRequirement,
-        ownByUser: ran?.spec?.origin?.by === 'user', deliveryByUser: parentRun?.spec?.origin?.by === 'user', modeRoles: await modeRolesOf(coda, at.path) };
+      const read = id => coda.get({ kind: RUN, id }), ran = await read(run);
+      if (!ran) throw new Error(`读不到运行 ${run}`);
+      const at = await rootOf(coda, sessionOf(ran) ?? thread), own = await messageOf(coda, ran), modeRoles = await modeRolesOf(coda, at.path);
+      const chained = isId(intent) ? { text: await intentOf(coda, intent, at), confirmed: true, items: null } : null;
+      if (!isId(delivery)) return { intent: chained ?? { text: own, confirmed: ran.spec.origin?.by === 'user', items: null }, division: chained ? own : '', partial: Boolean(chained), modeRoles };
+      const parent = await read(delivery), published = publishedIntent(parent);
+      if (!published) throw new Error(`读不到交付 ${delivery} 的意图`);
+      // 交付自己属于多棒意图时，发起它的文字（没写就是「写需求」卡上补的）也是分工。
+      const whole = await messageOf(coda, parent) || String(jobOf(parent, 'brief-result')?.outputs?.goal ?? '').trim();
+      return { intent: published, division: [whole !== published.text && whole && `这次交付：\n${whole}`, own && `这个仓：\n${own}`].filter(Boolean).join('\n\n'), partial: true, modeRoles };
     }),
     // 项目里还没结束、跟着这个 PR 的 pull-request 运行，不论谁提供、哪个会话发起：有就是 PR 已被接管。
     coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {
