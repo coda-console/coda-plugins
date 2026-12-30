@@ -45,6 +45,7 @@ const invite = a.draft('friend-invite', { to: KB, requestId, expires, envelope }
 
 for (const [name, record, reason] of [
   ['建群', created, null],
+  ['建群不写群名', a.draft('create', { nonce: NONCE }), null],
   ['发言', text, null],
   ['好友申请', request, null],
   ['好友邀请', invite, null],
@@ -56,6 +57,7 @@ for (const [name, record, reason] of [
   ['未指明任期', changeBody(text, { termHash: '' }), 'termHash 不合法'],
   ['正文超长', changeBody(text, { text: 'a'.repeat(16 * 1024 + 1) }), '正文不合法'],
   ['非法群名', changeBody(created, { title: '' }), '群名不合法'],
+  ['改名不写群名', a.draft('profile'), '群名不合法'],
   ['自邀', changeBody(admit, { invitee: KA }), '不能邀请自己'],
   ['入群缺引用', b.draft('join', { admitHash: '' }), 'admitHash 不合法'],
   ['退群缺引用', b.draft('leave', { entryHash: '' }), 'entryHash 不合法'],

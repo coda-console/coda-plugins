@@ -1,7 +1,6 @@
-// 好友对话的互动（引用、提及、撤回、回应）：单聊与群聊共用的一份解释——谁能改、谁先谁后、读出来是什么样、发之前怎么核对。
-// 单聊（store.mjs）与群聊（group-state.mjs）各把自己的签名事件翻成条目 `{ localSeq, event }` 或 `{ cursor, event }`，event 是
-// `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，files 是附件与预览图的摘要，order 是作者自己的先后（群 `[签名时间, 事件哈希]`、
-// 单聊 `[sentAt, 事件 ID]`，只在同一作者之间比），about 是 changeOf 认过的变更。不合规、没有可显示内容的条目 event 为 null。
+// 好友对话的互动（引用、提及、撤回、回应）怎么解释：谁能改、谁先谁后、读出来是什么样、发之前怎么核对。
+// group-state.mjs 把签名事件翻成条目 `{ cursor, event }`，event 是 `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，
+// files 是附件与预览图的摘要，order 是 `[签名时间, 事件哈希]`，about 是 changeOf 认过的变更。不合规、没有可显示内容的条目 event 为 null。
 // - 撤回只认目标消息的作者本人；回应谁都能加，同一个人对同一条、同一个表情以他自己最新的一次为准；撤回后回应与引文都不再带出内容。
 // - 目标还没到、看不到、不是普通消息，或撤的不是自己的：变更既不生效也不显示，目标到了自然生效。
 // - 撤回收回哪些附件也只从这里推出（`withdrawn`），不另记清单。
@@ -11,17 +10,14 @@ import { changeOf, changeText, invalidInput, REACTIONS, unsupported } from './en
 export const RECALLED = '消息已撤回';
 const MAX_QUOTE = 200;
 
-/** 这种对话的 `post` 收哪些互动，即 `read` 答的 `interactions`。 */
-export const accepted = ({ group }) => ({ reply: true, ...(group ? { mention: true } : {}), recall: true, reactions: REACTIONS });
+/** `post` 收哪些互动，即 `read` 答的 `interactions`。 */
+export const accepted = { reply: true, mention: true, recall: true, reactions: REACTIONS };
 
 /** `post` 输入里互动的写法：不收的 unsupported，搭配不对的 invalid_input，都没有写入。目标在不在、能不能改由 `check` 核对。 */
-export function checkInput({ text, parts, replyTo, mentions, about }, { group }) {
-  if (about === undefined) {
-    if (mentions?.length && !group) throw unsupported('单聊里不能 @ 成员');
-    return;
-  }
+export function checkInput({ text, parts, replyTo, mentions, about }) {
+  if (about === undefined) return;
   if (text !== '' || parts !== undefined || replyTo !== undefined || mentions !== undefined) throw invalidInput('撤回和回应不能带别的内容');
-  if (!changeOf(about) || about.change === 'edit') throw unsupported('好友对话只收撤回，和这几个表情的回应：' + REACTIONS.join(' '));
+  if (!changeOf(about)) throw unsupported('好友对话只收撤回，和这几个表情的回应：' + REACTIONS.join(' '));
 }
 
 const compare = (a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
@@ -41,10 +37,8 @@ export function createInteractions() {
       if (states.has(id)) return states.get(id);
       const { author } = messages.get(id).event, latest = new Map();
       let recall = null;
-      // 群消息跨机到达顺序不同，首次撤回和回应的展示顺序都按签名顺序确定。单聊沿用入账顺序。
-      const edits = changes.get(id) ?? [];
-      const ordered = messages.get(id).cursor && edits.length > 1 ? edits.toSorted((a, b) => compare(a.event.order, b.event.order)) : edits;
-      for (const entry of ordered) {
+      // 消息跨机到达顺序不同，首次撤回和回应的展示顺序都按签名顺序确定。
+      for (const entry of (changes.get(id) ?? []).toSorted((a, b) => compare(a.event.order, b.event.order))) {
         const { event } = entry, { change, value } = event.about;
         if (!usable(entry)) continue;
         if (change === 'recall' && event.author === author) recall ??= entry;
@@ -66,7 +60,7 @@ export function createInteractions() {
       return { quote: { sender, ...(stateOf(id).recall ? { recalled: true } : line ? { text: line } : {}) } };
     }
 
-    const place = ({ event: { id }, cursor, localSeq }) => ({ id, cursor: cursor ?? String(localSeq) });
+    const place = ({ event: { id }, cursor }) => ({ id, cursor });
 
     return {
       /** 普通消息 `id` 是不是已撤回。 */
@@ -93,9 +87,7 @@ export function createInteractions() {
         if (!entry.event || !usable(entry)) return false;
         const { author, about } = entry.event, target = about && find(about.message);
         if (!about) return true;
-        if (!target || about.change === 'reaction') return Boolean(target);
-        // 改过的内容也是原内容：目标撤回后，编辑不再显示。
-        return target.event.author === author && (about.change === 'recall' || !stateOf(about.message).recall);
+        return Boolean(target) && (about.change === 'reaction' || target.event.author === author);
       },
 
       /** 要给出来的条目读出来的样子（各项都带，按读的一方要什么收尾见 `present`）；`content(entry)` 给普通消息的 parts 等，已撤回的不问它。 */
@@ -105,7 +97,7 @@ export function createInteractions() {
         // 回应写明冲着谁：目标消息的作者算被提及，取消的不写。
         if (about?.change === 'reaction') return { ...base, text: changeText(about), about: { ...about, reactions: stateOf(about.message).reactions },
           ...(about.remove ? {} : { mentions: [find(about.message).event.author] }) };
-        if (about) return { ...base, text: changeText(about) ?? text, about };
+        if (about) return { ...base, text: changeText(about), about };
         const { recall, reactions } = stateOf(id);
         if (recall) return { ...base, text: RECALLED, recalled: true };
         return { ...base, text, ...content(entry), ...(replyTo ? { replyTo } : {}), ...(mentions ? { mentions } : {}), ...quoteOf(replyTo), ...(reactions.length ? { reactions } : {}) };
@@ -154,13 +146,13 @@ export const peopleIn = messages => messages.flatMap(({ sender, quote, reactions
 
 /**
  * 按读的一方收尾：没在 `accept` 里要 interactions 的不给 quote、recalled、reactions，取消回应那一行也不给 about（旧版会当成加了回应）。
- * `titles`（个人公钥 → 展示名）给了就给引文与回应里的人配上名字。
+ * `titles`（个人公钥 → 展示名）给引文与回应里的人配上名字。
  */
 export function present({ quote, recalled, reactions, about, ...message }, accept, titles) {
   const { reactions: now, remove, ...change } = about ?? {};
   if (!accept?.includes('interactions')) return about && !remove ? { ...message, about: change } : message;
-  const named = list => titles ? list.map(({ emoji, by }) => ({ emoji, by: by.map(({ id }) => ({ id, name: titles.get(id) })) })) : list;
+  const named = list => list.map(({ emoji, by }) => ({ emoji, by: by.map(({ id }) => ({ id, name: titles.get(id) })) }));
   return { ...message, ...(about ? { about: { ...change, ...(now ? { reactions: named(now) } : {}) } } : {}),
-    ...(quote ? { quote: { ...quote, ...(titles ? { senderName: titles.get(quote.sender) } : {}) } } : {}),
+    ...(quote ? { quote: { ...quote, senderName: titles.get(quote.sender) } } : {}),
     ...(recalled ? { recalled } : {}), ...(reactions ? { reactions: named(reactions) } : {}) };
 }

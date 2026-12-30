@@ -62,7 +62,7 @@
           "type": "boolean",
           "order": 0,
           "default": true,
-          "description": "关闭后，这台不再把好友对话投影成会话，已发布的会话记录撤下（磁盘上的历史消息不删）：本机的对话不再出现在查询列表里，也不能经代发能力选中；仍能查询并代发空间里其他开着投影的机器上的好友对话。同一好友绑在多台机器上时，可只在一台打开，避免客户端里出现重复会话。"
+          "description": "关闭后，这台不再把好友对话投影成会话，已发布的会话记录撤下（磁盘上的历史消息不删）：本机的对话不再出现在查询列表里，也不能经代发能力选中；仍能查询并代发空间里其他开着投影的机器上的好友对话。本人几台机器都开着时，同一个对话只由其中一台显示。"
         }
       }
     },
@@ -162,7 +162,6 @@
       ]
     },
     "reservedAccordKinds": [
-      "friend-chat/event",
       "friend-chat/group-event",
       "friend-chat/group-neighbors",
       "friend-chat/group-endpoint",

@@ -1,10 +1,9 @@
-// 群与单聊的附件：登记、分块上传、取件、读回、接管、撤回登记、打开与持有清单，以及群内路由与隧道。
+// 群附件：登记、分块上传、取件、读回、接管、撤回登记、打开与持有清单，以及群内路由与隧道。
 // 正文存在 attachments.mjs，隧道是 group-tunnel.mjs，撤回、退群后的收回归 group-attachment-maintenance.mjs。
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
-import { dmConversationId } from './identity.mjs';
 
-/** `ledger`、`identity` 见 group-engine.mjs；`attachments`：附件存储；`directStore(owner)`：单聊投影。 */
-export function createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep, directStore }) {
+/** `ledger`、`identity` 见 group-engine.mjs；`attachments`：附件存储。 */
+export function createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   // 取件的落点：对方开始给正文时先告诉 `onStart`。
   const started = (sink, onStart) => ({ ...sink, start(from) { onStart?.(); return sink.start(from); } });
@@ -60,29 +59,16 @@ export function createGroupAttachments(coda, { ledger, identity, attachments, tu
       if (!await ledger.requireStore().entered(group, identity.root)) throw fail('invalid_state', '本机没有加入过这个群');
       return attachments.readChunk({ context: group, sha256, offset, length });
     },
-    /** 直连向好友 `peer` 的机器 `machine`（发出那条消息的那台）取单聊附件存进本机：`{ peer, machine, sha256, size?, signal?, onStart? }`，同 cacheGroupAttachment；失败的意思见 pullDirectAttachment。 */
-    async cacheDirectAttachment({ peer, machine, sha256, size, signal, onStart }) {
-      ledger.requireStore();
-      const conv = dmConversationId(identity.root, peer), owner = identity.root;
-      return attachments.receive({ conv, sha256, size },
-        (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, size, offset, signal }, started(sink, onStart))).finally(() => upkeep.reclaimSoon(conv, owner));
-    },
     /**
-     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给群 `group` 或单聊 `conv` 的附件，给 `{ sha256, size }`；在签名发布之前做。
+     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给群 `group` 的附件，给 `{ sha256, size }`；在签名发布之前做。
      * `signal`、`batch` 见 attachments.mjs 的 takeIn。
      */
-    async takeInAttachment({ group, conv, ...source }) {
-      return attachments.takeIn({ ...(group ? { group, termHash: await memberTerm(group) } : { conv }), ...source });
+    async takeInAttachment({ group, ...source }) {
+      return attachments.takeIn({ group, termHash: await memberTerm(group), ...source });
     },
-    /** 对话 `context` 里的这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release；发的途中没收回的随后收回。 */
+    /** 群里的这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release；发的途中没收回的随后收回。 */
     releaseAttachments: upkeep.release,
-    /** 个人身份 `owner` 的单聊投影（store.mjs），会话服务与这里共用一份。 */
-    directStore,
-    /** 单聊 `conv` 有新入库：收回其中撤回了的附件。 */
-    reclaimDirect: upkeep.reclaimSoon,
-    /** 单聊 `conv` 的账本读完并入库了，见 group-attachment-maintenance.mjs 的 directRead。 */
-    directRead: upkeep.directRead,
-    /** 本机在对话 `context`（单聊会话 ID 或群 ID）里发过或收到的附件：`{ context, sha256 }`，见 attachments.mjs 的 openLocal。 */
+    /** 本机在群 `context` 里发过或收到的附件：`{ context, sha256 }`，见 attachments.mjs 的 openLocal。 */
     openAttachment: options => attachments.openLocal(options),
     /** 此刻本机有哪些附件，见 attachments.mjs 的 holding。 */
     heldAttachments: () => attachments.holding(),

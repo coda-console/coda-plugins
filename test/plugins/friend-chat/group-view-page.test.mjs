@@ -7,10 +7,10 @@ const GROUP = `grp:${'1'.repeat(32)}`, INVITED = `grp:${'2'.repeat(32)}`;
 const A = { id: 'a', name: '工作 Mac' }, B = { id: 'b', name: '家里 Mac' };
 const member = (author, name, extra = {}) => ({ author, name, self: false, link: 'none', blocked: false, ...extra });
 const group = (title = '小组', extra = {}) => ({
-  group: GROUP, title, size: 5, active: true, members: [member(ME, '我', { self: true })], neighbors: {}, incoming: [], ...extra,
+  group: GROUP, title, name: title, size: 5, active: true, members: [member(ME, '我', { self: true })], neighbors: {}, incoming: [], ...extra,
 });
 const snapshot = (extra = {}) => ({
-  v: 2, root: ME, certActive: true, provideSessions: true,
+  v: 3, root: ME, certActive: true, provideSessions: true,
   groups: [], pendingInvites: [], friends: [], blocked: [], ...extra,
 });
 
@@ -99,7 +99,7 @@ test('切到另一台的身份后，同一群 ID 的退群确认和旧机回执�
       return {};
     },
   });
-  const draft = input(page, '群名');
+  const draft = input(page, '群名（可以不填）');
   type(draft, '甲的草稿');
   await openGroup(page, '甲的群');
   await click(page, '退出群聊');
@@ -227,4 +227,31 @@ test('外来的群名和成员名按纯文本显示', async t => {
   await openGroup(page, title);
   assert.ok(page.text().includes(name));
   assert.equal(page.all(n => n.tag === 'img').length, 0);
+});
+
+test('留空建群：不拦、不带群名；回执未决时按没写群名的群核对；没有群名的群显示展示标题，改名框是空的', async t => {
+  const reads = { a: snapshot({ groups: [group('Bob', { name: '' })] }) }, created = [];
+  const page = await open(t, reads, {
+    groupCreate({ title }) { created.push(title); throw new Error('建群回执丢失'); },
+    groupRename({ title }) { reads.a = snapshot({ groups: [group(title)] }); return {}; },
+  });
+  type(input(page, '群名（可以不填）'), '  ');
+  await click(page, '新建群聊');
+  assert.deepEqual(created, ['']);
+  await click(page, '刷新');
+  assert.match(page.text(), /列表里现有 1 个没写群名的群，看不出是不是这次建的/);
+
+  await openGroup(page, 'Bob');
+  const title = labeled(page, '群名');
+  assert.equal(title.value, '');
+  // 只打了空白不算改。
+  type(title, ' ');
+  labeled(page, '保存群名').click();
+  await flush();
+  assert.deepEqual([title.value, /群名不能为空/.test(page.text())], ['', false]);
+  type(title, '两家人');
+  labeled(page, '保存群名').click();
+  await flush();
+  assert.match(page.text(), /群名已更新/);
+  assert.equal(labeled(page, '群名').value, '两家人');
 });

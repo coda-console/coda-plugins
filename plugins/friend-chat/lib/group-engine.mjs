@@ -5,7 +5,7 @@
 // 本人各台机器之间经搬运记录补齐（group-carry.mjs），在另一台退了群，这台随之收尾。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 群内免扫码加好友：邻居快照带本机长期收件公钥，申请与邀请经群日志逐跳转交；引擎在每轮对齐的收尾交给它结案与推进。
 // 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群收回刚结束那一任期的附件供应。
-// 同一个端点也供单聊取件：按 Accord 里此刻可对话的好友放行，不再可对话立即断开；附件存储（attachments.mjs）由单聊与群聊共用。
+// 同一个端点也供单聊取件：按 Accord 里此刻可对话的好友放行，不再可对话立即断开。
 import { join } from 'node:path';
 import { createAttachments } from './attachments.mjs';
 import { ACCORD, accordClient, accordView, carriers, directPeers, invitees } from './group-accord.mjs';
@@ -25,7 +25,6 @@ import { createPresence } from './group-presence.mjs';
 import { createGroupStore } from './group-store.mjs';
 import { createGroupSync } from './group-sync.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
-import { createStore } from './store.mjs';
 import { runAll } from './teardown.mjs';
 
 // 本人的搬运记录隔多久整份核对一遍。
@@ -80,19 +79,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     ingested: group => { upkeep.reclaimSoon(group); sync.wake(group); },
     left: (...args) => delivery.departed(...args) });
 
-  // directStores：单聊投影，按个人身份，会话服务用的也是这几份。
-  const directStores = new Map();
-  function directStore(owner) {
-    if (!directStores.has(owner)) directStores.set(owner, createStore(stateDir, owner));
-    return directStores.get(owner);
-  }
-  // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
+  // 附件存储与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
   const tunnels = createGroupTunnels(coda, { snapshot: ledger.routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer,
-    reclaim: (context, sha256) => upkeep.beforeGive(context, sha256) });
+    reclaim: group => upkeep.beforeGive(group) });
   // 附件维护（group-attachment-maintenance.mjs）：撤回、退群后的收回，没收回成的下次对齐再来。
-  const upkeep = createAttachmentMaintenance(coda, { attachments, cut: (context, sha256) => tunnels.cutFile(context, sha256), ledger: () => ledger.store, owner: () => identity.root, directStore,
-    stopped, track: transport.track, retryLater: transport.retryLater });
+  const upkeep = createAttachmentMaintenance({ attachments, cut: (group, sha256) => tunnels.cutFile(group, sha256), ledger: () => ledger.store, stopped,
+    track: transport.track, retryLater: transport.retryLater });
 
   const endpoint = createEndpoint(coda, { self: () => identity.machine, stopped, setTimer, clearTimer });
   const sync = createGroupSync(coda, { setTimer, clearTimer, heartbeatMs, endpoint, ledger, identity, transport });
@@ -260,7 +253,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   return {
     membership: createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => heard(await coda.get(ACCORD)) }),
     messages: createMessages(coda, { ledger, identity, transport }),
-    attachments: createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep, directStore }),
+    attachments: createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }),
     friendAdd: {
       requestFriend: friendAdd.requestFriend,
       prepareFriendApproval: friendAdd.prepareFriendApproval,

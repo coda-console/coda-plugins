@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
+import { XS_A, XS_B } from '../../helpers/accord-keys.mjs';
 import { groupNetwork, invite, until } from './group-network-host.mjs';
 
 const rejects = (promise, code) => assert.rejects(promise, error => error.code === code && error.effects === 'none');
@@ -124,4 +125,16 @@ test('发出申请后刷新失败，回执仍说明已提交，防止误重发',
   const sent = await bridge['friend-request-send']({ group, targetAuthor: a.root });
   assert.deepEqual([sent.result.status, sent.snapshot, sent.snapshotError], ['requested', undefined, '读取失败']);
   assert.equal((await memberOf(view.c, group, a.root)).friend.requestId, sent.result.requestId);
+});
+
+test('没有群名的标题与会话一致：拉黑名单里有人与成员撞号，标题和成员名都不加位，拉黑名单照旧加位', async t => {
+  const net = groupNetwork(t), a = await net.node('A', { sessions: true }), { group } = await a.engine.membership.createGroup(), { listGroups } = a.engine.membership;
+  a.engine.membership.listGroups = async () => (await listGroups()).map(info => ({ ...info, members: [...info.members, { author: XS_A }] }));
+  a.blocked.set(XS_B, 1);
+  net.touch(a);
+  await a.settled();
+  await a.service.settled();
+  const { groups: [info], blocked } = await bridgeOf(a).groupSnapshot(), { title } = (await a.sessions())[`${a.root}:${group}`].spec;
+  assert.deepEqual([info.title, info.members.find(member => member.author === XS_A).name, blocked[0].name], [title, title, 'xs #14084']);
+  assert.equal(title, 'xs #4084');
 });

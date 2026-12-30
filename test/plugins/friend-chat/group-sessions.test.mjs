@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { titleOf } from '../../helpers/accord-keys.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
+import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
 import { HOUR, groupNetwork, invite, until, signGroupEvent, pushGroupEvents } from './group-network-host.mjs';
 
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -155,4 +156,41 @@ test('个人证书过期：会话转 unreachable，历史照常可读，post 拒
   await rejects(b.post(keyOf(b, group), { text: '过期后' }), 'invalid_state');
   assert.deepEqual(await b.texts(group), ['过期前']);
   assert.equal((await sessionOf(b, group)).status.head, sent.message.cursor);
+});
+
+test('不写群名建群、邀请一位好友、对方同意、互发，再拉第三人：标题跟着成员变，三人都收得到', async t => {
+  const net = groupNetwork(t), [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name, { sessions: true })));
+  net.befriend(a, b);
+  net.befriend(b, c);
+  const view = node => createGroupViewBridge(node.coda, node.engine), { group } = await view(a).groupCreate({ title: ' ' });
+  const titled = (node, ...others) => until(async () => {
+    const expected = others.map(one => one.root).sort().map(author => titleOf(author)).join('、') || '群聊';
+    const [shown] = (await view(node).groupSnapshot()).groups;
+    return (await sessionOf(node, group))?.spec.title === expected && shown?.title === expected && shown.name === '';
+  }, `${node.name} 的标题是 ${others.map(one => one.name)}`);
+  await titled(a);
+  await a.engine.membership.inviteFriend(group, a.friend(b));
+  await until(async () => (await b.engine.membership.listPendingInvites()).length === 1, 'B 收到邀请');
+  assert.equal((await view(b).groupSnapshot()).pendingInvites[0].title, titleOf(a.root), '邀请用邀请人的名字');
+  assert.equal(await sessionOf(b, group), undefined, '同意之前没有会话');
+  await b.engine.membership.acceptInvite(group);
+  await titled(a, b);
+  await titled(b, a);
+  await a.post(keyOf(a, group), { text: '在吗' });
+  await until(has(b, group, '在吗'), 'B 收到');
+  await b.post(keyOf(b, group), { text: '在' });
+  await until(has(a, group, '在'), 'A 收到');
+
+  await invite(b, c, group);
+  await titled(a, b, c);
+  await titled(b, a, c);
+  await titled(c, a, b);
+  for (const [from, text] of [[a, 'A 说'], [b, 'B 说'], [c, 'C 说']]) {
+    await from.post(keyOf(from, group), { text });
+    for (const node of [a, b, c]) await until(has(node, group, text), `${node.name} 收到 ${text}`);
+  }
+  await c.engine.membership.leaveGroup(group);
+  await titled(a, b);
+  await a.engine.membership.updateTitle(group, '老朋友');
+  await until(async () => (await sessionOf(b, group)).spec.title === '老朋友', '起了名字就用群名');
 });

@@ -35,7 +35,7 @@ const ui = { data: null, error: null, notice: null, busy: false, writing: null, 
 // bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。ready：打开页面的那台有了结果（或等够了），可以画了。
 let seen = '', generation = 0, stamp = 0, bound = null, ready = false;
 const asked = new Map(), readAt = new Map(), reading = new Map(), snaps = new Map(), down = new Map();
-const SNAPSHOT_VERSION = 2, HOME_WAIT = 1500;
+const SNAPSHOT_VERSION = 3, HOME_WAIT = 1500;
 // 这几台都读成过的代次；读不到的那台不等，全都读不到就按最近读成的算。
 const freshOf = ids => {
   const alive = (ids ?? []).filter(id => snaps.has(id));
@@ -176,7 +176,7 @@ async function read(machine, mine) {
 function refresh(machine) {
   const held = rename && !rename.caught, data = merge();
   // 全都读不到时留着上次的画面。
-  const error = data ? null : snaps.size ? '这几台电脑上的「好友对话」都要升级到 0.12.0 或更新，才能在这里管理群聊' : down.size === order.length ? `读取失败：${down.get(home)}` : null;
+  const error = data ? null : snaps.size ? '这几台电脑上的「好友对话」都要升级到 0.13.0 或更新，才能在这里管理群聊' : down.size === order.length ? `读取失败：${down.get(home)}` : null;
   if (!data && !error) return;
   const pendingChanged = observe(machine, data);
   const next = JSON.stringify([data, error]);
@@ -279,12 +279,12 @@ function finish(job, error) {
 const OBSERVE = {
   respond: () => '当前有该群的待处理邀请，无法确认是否为原邀请，也无法确认上次操作的结果。',
   create: (job, data) => {
-    const count = data.groups.filter(info => info.title === job.input.title).length;
-    return count ? `列表里现有 ${count} 个名为「${job.input.title}」的群，看不出是不是这次建的。` : `列表里现在没有名为「${job.input.title}」的群。`;
+    const { title } = job.input, count = data.groups.filter(info => info.name === title).length, what = title ? `名为「${title}」的群` : '没写群名的群';
+    return count ? `列表里现有 ${count} 个${what}，看不出是不是这次建的。` : `列表里现在找不到${what}。`;
   },
   rename: (job, data) => {
     const info = data.groups.find(one => one.group === job.row);
-    return info ? `这个群现在叫「${info.title}」。` : '列表里现在没有这个群。';
+    return !info ? '列表里现在没有这个群。' : info.name ? `这个群现在叫「${info.name}」。` : '这个群现在没有群名。';
   },
   invite: (job, data) => {
     const info = data.groups.find(one => one.group === job.row);
@@ -342,7 +342,7 @@ function observe(machine, data) {
     }
     if (job.op === 'respond' && !job.canObserve) continue;
     const observed = mine ? OBSERVE[job.op](job, told) : null;
-    const title = mine && job.op === 'rename' ? told.groups.find(one => one.group === job.row)?.title : undefined;
+    const title = mine && job.op === 'rename' ? told.groups.find(one => one.group === job.row)?.name : undefined;
     if (job.observed !== observed || job.seen !== title) {
       job.observed = observed;
       job.seen = title;
@@ -412,7 +412,7 @@ function rebind() {
 }
 
 // ---- 输入框：只建一次，重画时原样放回，不丢正在打的字；输入不触发重画（重画会让输入框失去焦点），校验在点按钮时做 ----
-const createInput = h('input', { type: 'text', placeholder: '群名', autocomplete: 'off', maxlength: '128' });
+const createInput = h('input', { type: 'text', placeholder: '群名（可以不填）', autocomplete: 'off', maxlength: '128' });
 const blockInput = h('input', { type: 'text', placeholder: 'ed25519:… 公钥', autocomplete: 'off', spellcheck: 'false' });
 for (const input of [createInput, blockInput]) {
   input.rev = 0;
@@ -462,8 +462,8 @@ function bindRename() {
     if (rename && (rename.rev !== rename.synced || freshOf(rename.heldBy) <= rename.held)) drafts.set(`rename|${rename.key}`, { value: renameInput.value, base: rename.base, rev: rename.rev, synced: rename.synced, rejected: rename.rejected, held: rename.held, heldBy: rename.heldBy });
     const saved = key ? drafts.get(`rename|${key}`) : null;
     drafts.delete(`rename|${key}`);
-    rename = info ? { key, who: scope(), group: info.group, base: saved?.base ?? info.title, rev: saved?.rev ?? 0, synced: saved?.synced ?? 0, rejected: saved?.rejected ?? null, held: saved?.held ?? 0, heldBy: saved?.heldBy } : null;
-    renameInput.value = saved?.value ?? info?.title ?? '';
+    rename = info ? { key, who: scope(), group: info.group, base: saved?.base ?? info.name, rev: saved?.rev ?? 0, synced: saved?.synced ?? 0, rejected: saved?.rejected ?? null, held: saved?.held ?? 0, heldBy: saved?.heldBy } : null;
+    renameInput.value = saved?.value ?? info?.name ?? '';
   }
   syncRename(info);
 }
@@ -476,12 +476,12 @@ function syncRename(info) {
   rename && (rename.caught = freshOf(rename.heldBy) > rename.held);
   if (info && !waiting && rename.caught) {
     // 手动改回原名的稿仍可显式保存；只差首尾空白的输入随新群名更新。
-    if (info.title !== rename.base && rename.rev !== rename.synced && rename.rev !== rename.rejected) {
+    if (info.name !== rename.base && rename.rev !== rename.synced && rename.rev !== rename.rejected) {
       const original = singleLineTitle(rename.base);
       if (renameInput.value === original) rename.rejected = rename.rev;
       else if (renameInput.value.trim() === original.trim()) rename.synced = rename.rev;
     }
-    rename.base = info.title;
+    rename.base = info.name;
     if (rename.rev === rename.synced) renameInput.value = rename.base;
   }
   renameNo.hidden = renameOk.hidden = !renameDirty();
@@ -502,9 +502,9 @@ async function saveTitle(how) {
   const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), title = renameInput.value.trim(), rev = r.rev;
   if (ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
   if (how === 'blur' && rev === r.rejected) return;
-  if (!title) { ui.notes.set(slot, requiredTitle); return draw(); }
   ui.notes.delete(slot);
   if (title === singleLineTitle(r.base).trim()) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
+  if (!title) { ui.notes.set(slot, requiredTitle); return draw(); }
   // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
   await write('rename', r.group, 'groupRename', { group: r.group, title }, { to: info.holders, ok: '群名已更新', done: (result, seen, machines) => renameDraft(r.key, d => {
     if (result === 'ok') {
@@ -609,7 +609,7 @@ function status(data) {
       data && !data.provideSessions ? h('span', { class: 'badge' }, '未投影成会话') : null),
     data?.root === null ? h('p', { class: 'warn' }, NO_IDENTITY) : data && !data.certActive ? h('p', { class: 'warn' }, NO_CERT) : null,
     data?.away ? h('p', { class: 'hint' }, `有 ${data.away} 台电脑没连上，那边的好友和待办暂时看不到。`) : null,
-    data?.outdated ? h('p', { class: 'warn' }, `有 ${data.outdated} 台电脑上的「好友对话」要升级到 0.12.0 或更新，升级后才会一起显示。`) : null,
+    data?.outdated ? h('p', { class: 'warn' }, `有 ${data.outdated} 台电脑上的「好友对话」要升级到 0.13.0 或更新，升级后才会一起显示。`) : null,
     ui.error ? h('p', { class: 'error' }, ui.error) : null,
     text ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, text) : null);
 }
@@ -769,12 +769,11 @@ function detail(data, info) {
 }
 
 function complain(text) { ui.notice = { kind: 'error', text }; draw(); }
-// 新建、按公钥拉黑的就地错误；取消清掉这一项的输入与错误（待核对时不清）。
+// 按公钥拉黑的就地错误；取消清掉这一项的输入与错误（待核对时不清）。
 const problem = (op, text) => { ui.notes.set(slotOf(scope(), op), { kind: 'error', text }); draw(); };
 const clearDraft = (op, input) => { Object.assign(input, { value: '', rev: ++stamp }); ui.notes.delete(slotOf(scope(), op)); draw(); };
 function create() {
   const title = createInput.value.trim(), who = scope(), rev = createInput.rev;
-  if (!title) return problem('create', '请输入群名');
   write('create', '', 'groupCreate', { title }, { to: ui.data.certified, ok: '群聊已创建', done: result => { if (result === 'ok') clearIf('create', who, rev); } });
 }
 // 拉黑按电脑生效：发给连得上的每一台，没连上的说清楚。

@@ -4,10 +4,11 @@ import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { ACCORD, accordView } from './group-accord.mjs';
 import { CHUNK_BYTES } from './attachments.mjs';
 import { isGroupId } from './group-events.mjs';
+import { groupNames, groupTitle } from './group-title.mjs';
 import { resolveAccordPeers } from './identity.mjs';
 
 /** 快照的形状：页面只合并同一版的，别的当作那台的插件要升级。 */
-export const SNAPSHOT_VERSION = 2;
+export const SNAPSHOT_VERSION = 3;
 const PROVIDE = 'friend-chat.provideSessions';
 // 附件正文按块进出：每块原始至多 48 KiB（base64 至多 64 KiB），请求与返回都远低于 128 KiB 的页面消息与 1 MiB 的 coda.self 返回上限。
 // 不用重复分组，免得长输入上回溯；长度另核是 4 的倍数。
@@ -65,13 +66,15 @@ export function createGroupViewBridge(coda, groups) {
     const entry = await coda.get(ACCORD), view = accordView(entry), certificate = entry?.status?.certificate ?? null;
     const root = view.selfRoot;
     checkRoot(root);
-    // 与私聊同一口径：个人根签名、证书 active（宿主按时间窗口算好的）。
-    const certActive = resolveAccordPeers(entry).canSign;
+    // 与会话投影同一口径：个人根签名、证书 active（宿主按时间窗口算好的）。
+    const peers = resolveAccordPeers(entry), certActive = peers.canSign;
     const listed = (await groups.membership.listGroups()).filter(info => info.active || info.history);
     const invites = await groups.membership.listPendingInvites();
     // 在籍群的加好友摘要（只读，引擎已不含私钥与邀请凭据）；下面逐字段取，不整体转交页面。
     const adds = new Map(await Promise.all(listed.filter(info => info.active).map(async info => [info.group, await groups.friendAdd.getFriendAddSummary(info.group)])));
     const friends = groups.membership.listInvitees(), blocked = entry?.status?.blocked ?? [];
+    // 群标题与成员名同会话投影用一套展示名，别的列表按页面上的所有人一起算。
+    const names = groupNames(root, peers.friends, listed);
     const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
       ...invites.map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
       ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.values(info.neighbors).flat()])])]);
@@ -83,16 +86,17 @@ export function createGroupViewBridge(coda, groups) {
       provideSessions,
       groups: listed.map(info => {
         const add = adds.get(info.group), statusOf = author => add?.members.find(one => one.author === author);
+        // title 是展示标题，name 是真正的群名，没有为空串。
         return {
-          group: info.group, title: info.title, active: info.active, size: info.size,
-          members: info.members.map(member => ({ author: member.author, name: titles.get(member.author),
+          group: info.group, title: groupTitle(info, root, names), name: info.title ?? '', active: info.active, size: info.size,
+          members: info.members.map(member => ({ author: member.author, name: names.get(member.author),
             self: member.author === root, link: member.author === root ? null : groups.membership.reachability(info.group, member.author), blocked: view.blocked.has(member.author),
             friend: friendState(statusOf(member.author)) })),
           neighbors: Object.fromEntries(Object.entries(info.neighbors).map(([author, peers]) => [author, peers.map(peer => ({ author: peer, name: titles.get(peer) }))])),
           incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
         };
       }),
-      pendingInvites: invites.map(one => ({ group: one.group, title: one.title, admitHash: one.admitHash,
+      pendingInvites: invites.map(one => ({ group: one.group, title: one.title ?? titles.get(one.from.author), admitHash: one.admitHash,
         inviter: { author: one.from.author, name: titles.get(one.from.author) } })),
       friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
       blocked: blocked.map(one => ({ author: one.author, since: one.since, name: titles.get(one.author) })),
@@ -101,7 +105,7 @@ export function createGroupViewBridge(coda, groups) {
 
   return {
     groupSnapshot,
-    groupCreate: personal((input, owner) => groups.membership.createGroup({ title: text(input?.title, '群名') }, owner)),
+    groupCreate: personal((input, owner) => groups.membership.createGroup({ title: input?.title }, owner)),
     // 只认人：须是这台此刻绑定了个人身份的直连未拉黑好友，走哪条通道由引擎定。
     groupInvite: personal(async (input, owner) => {
       const group = groupId(input), view = accordView(await coda.get(ACCORD));

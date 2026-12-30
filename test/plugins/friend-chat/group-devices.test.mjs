@@ -7,7 +7,6 @@ import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { ACCORD, groupNetwork, invite, until, signGroupEvent } from './group-network-host.mjs';
-import { over } from './interaction-fixtures.mjs';
 
 const names = async (node, group) => (await node.engine.membership.getGroup(group)).members.map(one => one.author).sort();
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -159,8 +158,8 @@ test('Air 建的群经搬运落盘到 mini；Air 离线、搬运记录清空后�
 });
 const groupDir = (node, group) => join(node.dir, 'roots', digest(node.root), 'groups-v2', digest(group));
 
-test('启动时有一个坏群目录：插件照常激活，健康群与单聊照常，坏群不投影，原目录整个移进旁路目录、文件原样', async t => {
-  const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
+test('启动时有一个坏群目录：插件照常激活，健康群照常，坏群不投影，原目录整个移进旁路目录、文件原样', async t => {
+  const { net, air, mini } = await people(t, { sessions: true });
   const { group: healthy } = await air.engine.membership.createGroup({ title: '健康' });
   await air.engine.messages.sendText(healthy, '健康群的话');
   await until(async () => (await mini.texts(healthy)).includes('健康群的话'), 'mini 经搬运收到');
@@ -192,8 +191,6 @@ test('启动时有一个坏群目录：插件照常激活，健康群与单聊�
   assert.equal(await published(broken), false, '坏群不投影');
   await mini.engine.messages.sendText(healthy, 'mini 照常发');
   await until(async () => (await air.texts(healthy)).includes('mini 照常发'), 'Air 收到');
-  await chat.say(bob, 'bob 单聊', mini);
-  await chat.say(mini, 'mini 单聊', bob);
 });
 
 test('坏群目录移走后，经本人另一台的搬运记录在原路径补回，照常投影', async t => {

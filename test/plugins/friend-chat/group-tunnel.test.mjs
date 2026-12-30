@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { duplexPair } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { test } from 'node:test';
 import { groupNetwork, invite, until } from './group-network-host.mjs';
 
@@ -140,4 +144,78 @@ test('附件被改写或不完整时不交付，恢复后可重新下载', async
   }
   net.wire = null;
   assert.ok((await fetch()).bytes.equals(bytes));
+});
+
+/** A 分享了一份附件给 B 在的群，B 取到约 40 万字节、都写下之后断了一次。 */
+async function cutHalfway(t) {
+  const net = groupNetwork(t), [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name))), bytes = randomBytes(1_000_000), size = bytes.length;
+  net.befriend(a, b);
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
+  await invite(a, b, group);
+  const { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes });
+  const fetch = () => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
+  const held = async () => (await stat(join(b.dir, 'group-attachments', 'partial', sha256)).catch(() => null))?.size ?? 0;
+  net.wire = async ({ from, offset, chunk }) => {
+    if (from !== 'target' || offset < 400_000) return chunk;
+    await until(async () => await held() > offset - 1024, '前面的都写下了');
+    return 'cut';
+  };
+  await assert.rejects(fetch(), { code: 'interrupted' });
+  net.wire = null;
+  return { net, a, b, group, bytes, sha256, size, fetch, left: await held() };
+}
+
+test('续传：断在半路留下已收的，下次从那里接着取；offset 不合法给 invalid_request，超过总长从 0 给；退群后本机照样读回', async t => {
+  const { net, a, b, group, bytes, sha256, size, fetch, left } = await cutHalfway(t);
+  assert.deepEqual(await fetch(), { sha256, size });
+  const sent = net.tunnels.at(-1).trace.filter(([from, kind]) => from === 'target' && kind === 'data').reduce((sum, [, , n]) => sum + n, 0);
+  assert.ok(left > 300_000 && sent < size - left + 1024, '第二次只补了剩下的');
+
+  const at = async offset => {
+    const stream = await b.dial({ route: [pinned(a)], endpoint: ENDPOINT, context: group });
+    stream.end(`${JSON.stringify({ v: 1, sha256, offset })}\n`);
+    const got = Buffer.concat(await stream.toArray()), cut = got.indexOf('\n');
+    return { head: JSON.parse(got.subarray(0, cut).toString('utf8')), body: got.subarray(cut + 1) };
+  };
+  assert.deepEqual(await at(999_990), { head: { ok: true, sha256, size, offset: 999_990 }, body: bytes.subarray(999_990) });
+  assert.deepEqual(await at(size), { head: { ok: true, sha256, size, offset: size }, body: Buffer.alloc(0) });
+  for (const offset of [size + 1, undefined]) assert.deepEqual((await at(offset)).head, { ok: true, sha256, size });
+  for (const bad of [-1, 1.5, '3', null]) assert.equal((await at(bad)).head.code, 'invalid_request');
+
+  await b.engine.membership.leaveGroup(group);
+  assert.deepEqual((await b.engine.attachments.readGroupAttachmentChunk({ group, sha256, offset: 10, length: 20 })).bytes, bytes.subarray(10, 30));
+});
+
+test('续传：对端忽略 offset、从 0 给完整正文，取件端照样收全、摘要一致', async t => {
+  const { a, b, group, bytes, sha256, size, fetch, left } = await cutHalfway(t), { attachment } = a.tunnel.endpoints, asked = [];
+  a.tunnel.endpoints.attachment = {
+    ...attachment,
+    // 把请求里的 offset 去掉再交给端点。
+    async handle(peer, stream, options) {
+      const [mine, theirs] = duplexPair(), chunks = [];
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) chunks.push(chunk);
+      const { offset, ...request } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      asked.push(offset);
+      const served = attachment.handle(peer, theirs, options);
+      mine.end(`${JSON.stringify(request)}\n`);
+      await pipeline(mine, stream);
+      await served;
+    },
+  };
+  assert.ok(left > 0);
+  assert.deepEqual(await fetch(), { sha256, size });
+  assert.deepEqual(asked, [left], '带着非零 offset 去要，只要了一次');
+  const { createReadStream } = await b.engine.attachments.openAttachment({ context: group, sha256 });
+  assert.ok(Buffer.concat(await createReadStream().toArray()).equals(bytes));
+});
+
+test('发带附件的消息：不收别的片段，群友照样读到代写文字', async t => {
+  const net = groupNetwork(t), [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name)));
+  net.befriend(a, b);
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
+  await invite(a, b, group);
+  const attachments = [{ type: 'image', name: 'a.jpg', ...await a.engine.attachments.registerGroupAttachment({ group, bytes: randomBytes(100) }) }];
+  await assert.rejects(a.engine.messages.sendText(group, 'x', [{ type: 'text', text: 'x' }], { attachments }), { code: 'invalid_input' });
+  await a.engine.messages.sendText(group, '[图片] a.jpg\n看这个', undefined, { attachments, caption: '看这个' });
+  await until(async () => (await b.texts(group)).includes('[图片] a.jpg\n看这个'), 'B 读到');
 });

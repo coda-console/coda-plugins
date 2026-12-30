@@ -1,135 +1,101 @@
 // 机器级会话投影开关 friend-chat.provideSessions，与空间好友会话的只读查询（self.handle：list-sessions、resolve-session）。
 import assert from 'node:assert/strict';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
-import { titleOf } from '../../helpers/accord-keys.mjs';
-import { ACTIVE, author, friend, network, SESSION, side, START } from './host.mjs';
+import { groupNetwork, until } from './group-network-host.mjs';
+import { talk } from './interaction-fixtures.mjs';
+import { author, manualClock, SESSION } from './host.mjs';
 
-const [A, B, C, D] = ['a', 'b', 'c', 'd'].map(author);
+const [A, C, D] = ['a', 'c', 'd'].map(author);
 const SETTING = 'friend-chat.provideSessions', MACHINE_KIND = 'coda/machine@1';
 const rejects = (promise, code) => assert.rejects(promise, error => error.code === code && error.effects === 'none');
 const ids = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-const files = async dir => (await readdir(join(dir, 'roots'), { recursive: true }).catch(() => [])).filter(name => name.endsWith('.json')).sort();
+const provide = async (node, on) => { await node.host.setSettings({ [SETTING]: on }); await node.service.settled(); };
 
-test('provideSessions=false 启动：不读 Accord、只撤下记录；self.handle 与 post 照常，打开后立即同步', async t => {
-  const net = network();
-  const bob = await side(t, net, { root: B, friends: [friend(A)] });
-  const alice = await side(t, net, { root: A, friends: [friend(B)], settings: { [SETTING]: false } });
-  await bob.post(A, { text: '你好' }, { id: 'c1' });
-  assert.deepEqual(alice.writes, [['replace', []]]);
-  assert.equal(alice.accord.queries.length, 0);
-  assert.deepEqual(Object.keys(await alice.sessions()), []);
-  assert.equal(alice.clock.timers.size, 0);
-  assert.deepEqual((await alice.self('list-sessions')).sessions, []);
-  // 关着也能代发（不投影）；账本里有这条，打开后与对端的消息一并投影。
-  await alice.post(B, { text: '在吗' }, { id: 'c2' });
-  assert.deepEqual(Object.keys(await alice.sessions()), []);
-  await alice.host.setSettings({ [SETTING]: true });
-  await alice.service.settled();
-  assert.deepEqual((await alice.read(B)).messages.map(message => message.text).sort(), ['你好', '在吗']);
-  assert.equal(alice.clock.timers.size, 1);
+test('provideSessions 关着启动：没有会话、不排定时器，代发照常；打开后立即投影出来', async t => {
+  const clock = manualClock(), node = await groupNetwork(t).node('A', { sessions: true, serviceClock: clock, settings: { [SETTING]: false } });
+  const { group } = await node.engine.membership.createGroup({ title: '小组' }), key = `${node.root}:${group}`;
+  await node.service.settled();
+  assert.deepEqual([await node.sessions(), clock.timers.size, (await node.self('list-sessions')).sessions], [{}, 0, []]);
+  const { message } = await node.post(key, { text: '在吗' });
+  assert.deepEqual(await node.sessions(), {});
+  await provide(node, true);
+  assert.deepEqual([(await node.sessions())[key].status.head, clock.timers.size], [message.cursor, 1]);
 });
 
-test('provideSessions 运行中 true -> false -> true：撤下记录与定时器，保留磁盘历史，self.handle 可用，重开后重新投影', async t => {
-  const net = network();
-  const alice = await side(t, net, { root: A, friends: [friend(B)] });
-  const bob = await side(t, net, { root: B, friends: [friend(A)] });
-  await bob.post(A, { text: '一' }, { id: 'c1' });
-  await alice.service.settled();
-  const history = await files(alice.dir);
-  assert.equal(history.length, 1);
-  assert.equal(alice.clock.timers.size, 1);
-
-  await alice.host.setSettings({ [SETTING]: false });
-  await alice.service.settled();
-  assert.deepEqual(Object.keys(await alice.sessions()), []);
-  assert.deepEqual(await files(alice.dir), history, '历史文件不删');
-  assert.equal(alice.clock.timers.size, 0);
-  assert.deepEqual((await alice.self('list-sessions')).sessions, []);
-  // 关着时对端的新消息不收，也不再写会话记录。
-  const before = alice.writes.length;
-  await bob.post(A, { text: '二' }, { id: 'c2' });
-  await alice.service.settled();
-  assert.deepEqual(alice.writes.slice(before), []);
-
-  await alice.host.setSettings({ [SETTING]: true });
-  await alice.service.settled();
-  assert.deepEqual((await alice.read(B)).messages.map(message => message.text), ['一', '二']);
-  assert.equal(alice.clock.timers.size, 1);
-  assert.equal((await alice.self('list-sessions')).sessions.length, 1);
+test('provideSessions 运行中关了再开：撤下记录、不再写，磁盘历史还在、消息照收；重开后重新投影', async t => {
+  const { a, b, group, say, key, head } = await talk(t), writes = [], { put, replace } = b.coda;
+  await say(a, '一');
+  b.coda.put = async (...args) => { if (args[0].kind === SESSION) writes.push('put'); return put(...args); };
+  b.coda.replace = async (...args) => { writes.push('replace'); return replace(...args); };
+  const [root] = await readdir(join(b.dir, 'roots')), groups = join(b.dir, 'roots', root, 'groups-v2'), [dir] = await readdir(groups), log = () => readFile(join(groups, dir, 'events.ndjson'), 'utf8'), history = await log();
+  await provide(b, false);
+  assert.deepEqual([await b.sessions(), (await b.self('list-sessions')).sessions, writes, await log()], [{}, [], ['replace'], history]);
+  const { message } = await a.post(key(a), { text: '二' });
+  await until(async () => (await b.texts(group)).length === 2, '关着也照收');
+  await b.service.settled();
+  assert.deepEqual(writes, ['replace']);
+  await provide(b, true);
+  assert.deepEqual([(await b.read(key(b))).messages.map(one => one.text), await head(b), (await b.self('list-sessions')).sessions.length], [['一', '二'], message.cursor, 1]);
 });
 
-test('provideSessions 关闭时在途同步不再收消息也不写投影：卡在读 Accord 时关掉，放行后只撤下记录', async t => {
-  const net = network();
-  const alice = await side(t, net, { root: A, friends: [friend(B)] });
-  const bob = await side(t, net, { root: B, friends: [friend(A)] });
-  const history = await files(alice.dir);
-  const reached = Promise.withResolvers(), gate = Promise.withResolvers();
-  alice.beforeQuery = () => { reached.resolve(); return gate.promise; };
-  const before = alice.writes.length;
-  await bob.post(A, { text: '在途' }, { id: 'c1' });
+test('provideSessions 在一轮投影算到一半时关掉：不写出投影，只撤下', async t => {
+  const { a, b, group, key } = await talk(t), { listGroups } = b.engine.membership, reached = Promise.withResolvers(), gate = Promise.withResolvers(), writes = [], { put } = b.coda;
+  b.engine.membership.listGroups = async () => { const list = await listGroups(); reached.resolve(); await gate.promise; return list; };
+  b.coda.put = async (...args) => { if (args[0].kind === SESSION) writes.push(args[0].key); return put(...args); };
+  await a.post(key(a), { text: '在途' });
+  await until(async () => (await b.texts(group)).length === 1, 'B 收到');
   await reached.promise;
-  await alice.host.setSettings({ [SETTING]: false });
+  await b.host.setSettings({ [SETTING]: false });
   gate.resolve();
-  await alice.service.settled();
-  assert.deepEqual(await files(alice.dir), history, '在途同步没把消息收进磁盘');
-  assert.deepEqual(alice.writes.slice(before), [['replace', []]], '只撤下，没有写出投影');
-  assert.deepEqual(Object.keys(await alice.sessions()), []);
-  alice.beforeQuery = null;
-  await alice.host.setSettings({ [SETTING]: true });
-  await alice.service.settled();
-  assert.deepEqual((await alice.read(B)).messages.map(message => message.text), ['在途']);
-});
-
-test('provideSessions 关闭时 post 不扫历史目录：目录里有损坏文件也照常代发', async t => {
-  const net = network();
-  const alice = await side(t, net, { root: A, friends: [friend(B)], settings: { [SETTING]: false } });
-  await mkdir(join(alice.dir, 'roots', 'bad'), { recursive: true });
-  await writeFile(join(alice.dir, 'roots', 'bad', `${'0'.repeat(24)}.json`), '{损坏');
-  await alice.post(B, { text: '在吗' }, { id: 'c1' });
-  assert.deepEqual(alice.writes, [['replace', []]]);
+  await b.service.settled();
+  assert.deepEqual([writes, await b.sessions()], [[], {}]);
 });
 
 test('没有 coda.settings 时默认投影', async t => {
-  const net = network();
-  const alice = await side(t, net, { root: A, friends: [friend(B)], start: false });
-  delete alice.coda.settings;
-  await alice.start();
-  assert.deepEqual(Object.keys(await alice.sessions()), [`${A}:${B}`]);
+  const node = await groupNetwork(t).node('A', { sessions: true }), { group } = await node.engine.membership.createGroup();
+  await node.stop();
+  delete node.coda.settings;
+  await node.start();
+  assert.deepEqual(Object.keys(await node.sessions()), [`${node.root}:${group}`]);
 });
 
 // 别的机器上的一条会话记录：目录条目不带 key，身份只在参与者里。
 const ME = { id: A, name: '甲', kind: 'person', self: true }, THEM = { id: C, name: '丙丙', kind: 'person' }, FOURTH = { id: D, name: '丁丁', kind: 'person' };
 const remote = (n, extra = {}) => ({
   kind: SESSION, id: ids(n), owner: 'm-mini', plugin: 'friend-chat',
-  spec: { title: `远端${n}`, container: { id: A, title: '好友对话' } },
+  spec: { title: `远端${n}`, container: { id: `${A}:groups`, title: '群聊' } },
   status: { participants: [ME, THEM], state: 'active' },
   ...extra,
 });
 const blocked = reason => ({ participants: [ME, THEM], state: 'unreachable', reason });
 
+/** 有一个自己的群「本机的群」、看得到 `records` 的一台；`reads` 数读过几次消息。 */
 async function listing(t, records, options = {}) {
-  const net = network();
-  return side(t, net, { root: A, friends: [friend(B)], records, ...options });
+  const node = await groupNetwork(t).node('A', { sessions: true, records, ...options }), { group } = await node.engine.membership.createGroup({ title: '本机的群' }), { readMessages } = node.engine.messages;
+  await node.service.settled();
+  node.reads = 0;
+  node.engine.messages.readMessages = (...args) => { node.reads++; return readMessages(...args); };
+  node.local = (await node.sessions())[`${node.root}:${group}`];
+  return node;
 }
 
-test('list-sessions：本插件的对话都列出，单聊、多人群、只有自己的群与已退群的同一种形状；别的插件的不列；只读元数据，不读消息', async t => {
+test('list-sessions：本插件的对话都列出，两人的、多人的、只有自己的与已退群的同一种形状；别的插件的不列；只读元数据，不读消息', async t => {
   const group = (title, participants, extra = {}) => ({ spec: { title, container: { id: `${A}:groups`, title: '群聊' } }, status: { participants, state: 'active', ...extra } });
   const alice = await listing(t, [
     { kind: MACHINE_KIND, id: 'm-mini', owner: 'm-mini', spec: { name: 'macmini' } },
-    { kind: MACHINE_KIND, id: TEST_OWNER, owner: TEST_OWNER, spec: { name: 'Studio' } },
     remote(1),
     remote(2, { plugin: 'coda' }),
     remote(3, { plugin: 'other-chat' }),
     remote(4, group('一家人', [FOURTH, ME, THEM])),
     remote(5, group('刚建的群', [ME])),
     remote(6, group('退了的群', [FOURTH, THEM], { state: 'unreachable', reason: '你已不在这个群里' })),
-    remote(7, { status: blocked('对方已不是你的好友') }),
+    remote(7, { status: blocked('本机签名证书已过期') }),
   ]);
   const { sessions } = await alice.self('list-sessions');
-  const local = await alice.session(B), found = id => sessions.find(one => one.recordId === id);
+  const { local } = alice, found = id => sessions.find(one => one.recordId === id);
   assert.deepEqual(sessions.map(one => one.recordId).toSorted(), [local.id, ...[1, 4, 5, 6, 7].map(ids)].toSorted());
   assert.deepEqual(sessions.slice(-2).map(one => one.recordId).toSorted(), [ids(6), ids(7)], 'unreachable 在 active 之后');
   const sender = { id: A, name: '甲' }, them = { id: C, name: '丙丙' }, fourth = { id: D, name: '丁丁' };
@@ -141,9 +107,9 @@ test('list-sessions：本插件的对话都列出，单聊、多人群、只有�
   assert.deepEqual(shape(found(ids(4))), { title: '一家人', sender, recipients: [them, fourth], state: 'active', reason: null }, '收件人按 id 排序');
   assert.deepEqual(shape(found(ids(5))), { title: '刚建的群', sender, recipients: [], state: 'active', reason: null });
   assert.deepEqual(shape(found(ids(6))), { title: '退了的群', sender: null, recipients: [them, fourth], state: 'unreachable', reason: '你已不在这个群里' });
-  assert.deepEqual([found(ids(7)).state, found(ids(7)).reason], ['unreachable', '对方已不是你的好友']);
+  assert.deepEqual([found(ids(7)).state, found(ids(7)).reason], ['unreachable', '本机签名证书已过期']);
   const mine = found(local.id);
-  assert.deepEqual([mine.machineId, mine.machineName, mine.recipients, mine.state], [TEST_OWNER, 'Studio', [{ id: B, name: titleOf(B) }], 'active']);
+  assert.deepEqual([mine.title, mine.machineId, mine.machineName, mine.sender.id, mine.recipients, mine.state], ['本机的群', TEST_OWNER, '本机', alice.root, [], 'active']);
   assert.deepEqual((await alice.self('list-sessions', { query: '丁丁' })).sessions.map(one => one.recordId).toSorted(), [ids(4), ids(6)], '按任一收件人的名字');
   assert.deepEqual((await alice.self('list-sessions', { query: D })).sessions.map(one => one.recordId).toSorted(), [ids(4), ids(6)], '按任一收件人的 ID');
   assert.equal(alice.reads, 0, '没有读过任何消息');
@@ -160,7 +126,7 @@ test('list-sessions：关键词不分大小写匹配标题、收件人名与 ID�
   ]);
   const titles = async query => (await alice.self('list-sessions', { query })).sessions.map(one => `${one.title}@${one.machineName}`);
   const all = await titles(undefined);
-  assert.deepEqual(all.toSpliced(all.indexOf(`${titleOf(B)}@本机`), 1),
+  assert.deepEqual(all.toSpliced(all.indexOf('本机的群@本机'), 1),
     ['alpha@MacMini', 'alpha@x-owner'.replace('x-owner', 'x-unknown'), 'beta@x-place', 'zeta@MacMini', 'aaa@MacMini'], 'active 在前，再按标题，同标题按机器名');
   assert.deepEqual(await titles('  MACMINI '), ['alpha@MacMini', 'zeta@MacMini', 'aaa@MacMini']);
   assert.deepEqual(await titles('ZETA'), ['zeta@MacMini']);

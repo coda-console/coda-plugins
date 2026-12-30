@@ -11,7 +11,7 @@ export function createMembership(coda, { accord, now, ledger, identity, transpor
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
 
   /**
-   * 群概况：`{ group, title, active, history（本地有过文本消息）, members: [{ author }], neighbors: { [author]: 他各台机器直连的群友[] }, size }`，邻居只列没被拉黑的；
+   * 群概况：`{ group, title（群名，没有为 null）, active, history（本地有过文本消息）, members: [{ author }], neighbors: { [author]: 他各台机器直连的群友[] }, size }`，邻居只列没被拉黑的；
    * size 是已入账的事件条数，同一个群在本人各台上条数多的较新。
    */
   async function getGroup(group) {
@@ -21,11 +21,11 @@ export function createMembership(coda, { accord, now, ledger, identity, transpor
   }
 
   return {
-    /** 建群：本机签 create，群 ID 由本人、本机机器钥匙与随机 nonce 派生。 */
+    /** 建群：本机签 create，群 ID 由本人、本机机器钥匙与随机 nonce 派生。群名可以不给，空白当没给。 */
     async createGroup({ title } = {}, expectedRoot) {
       const op = ledger.writer(expectedRoot);
-      const nonce = randomBytes(16).toString('hex'), group = deriveGroupId(op.owner, identity.machine, nonce);
-      await ledger.lock(group, () => ledger.signMembership(group, 'create', { nonce, title }, op));
+      const nonce = randomBytes(16).toString('hex'), group = deriveGroupId(op.owner, identity.machine, nonce), name = typeof title === 'string' ? title.trim() : title;
+      await ledger.lock(group, () => ledger.signMembership(group, 'create', { nonce, ...(name === undefined || name === '' ? {} : { title: name }) }, op));
       await op.from.setMeta(group, {});
       // 首张邻居快照（带收件公钥）随即签出，没有邻居也发。
       await transport.reconcileSoon();
@@ -156,6 +156,7 @@ export function createMembership(coda, { accord, now, ledger, identity, transpor
     },
     /** 本机该发布哪些群的会话，见 group-presence.mjs。 */
     claimSessions: (groups, publishes) => presence.claim({ root: identity.root, publishes, groups }),
+    /** 待处理邀请 `[{ group, admitHash, title（建群时的群名，没有为 null）, from: { author }, receivedAt }]`。 */
     async listPendingInvites() {
       if (!ledger.store) return [];
       const invites = [];

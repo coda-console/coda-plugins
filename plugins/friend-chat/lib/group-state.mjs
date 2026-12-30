@@ -10,7 +10,7 @@
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
 import { changeOf, cleanAttachments, digestsOf, invalidInput, linksOf } from './envelope.mjs';
 import { createInteractions } from './interactions.mjs';
-import { fitting } from './store.mjs';
+import { fitting } from './page-size.mjs';
 import { GROUP_NEIGHBORS_KIND, compareOrder, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, nodeKey, originalOf, signerOf } from './group-events.mjs';
 
 export const MAX_PENDING = 512, MAX_NODES = 16;
@@ -28,7 +28,7 @@ function eventOf({ author, version, body }, hash, attachments) {
   const event = { id: `${author}/${hash}`, author, order: [version, hash], at: version, text: body.text };
   if (!Object.hasOwn(body, 'about')) return { ...event, ...linksOf(body), files: digestsOf(attachments) };
   const about = MIXED.some(key => Object.hasOwn(body, key)) ? null : changeOf(body.about);
-  return about && about.change !== 'edit' ? { ...event, about } : null;
+  return about && { ...event, about };
 }
 
 function cursorOf(name, value) {
@@ -197,7 +197,7 @@ export function createGroupState(group) {
       return { status: 'accepted', appended: appended.map(one => ({ record: structuredClone(one.record), hash: one.hash })), neighbors: neighborsChanged };
     },
 
-    /** 当前群名：没作废的 profile 里签名时间最新者（同时间按哈希），没有就用 create 的；还没收到 create 为 null。 */
+    /** 当前群名：没作废的 profile 里签名时间最新者（同时间按哈希），没有就用 create 的；都没写，或还没收到 create，为 null。 */
     title() {
       const best = profiles.filter(entry => !entry.void).reduce((a, b) => (a && compareOrder(orderOf(a), orderOf(b)) > 0 ? a : b), null);
       return (best ?? created)?.record.body.title ?? null;
