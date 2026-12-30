@@ -63,6 +63,9 @@ test('清单：第一行说几条做到，按编号排，不是做到的写原�
   assert.ok(card.startsWith('3 条里 1 条做到，第 2 条没验到，第 3 条不在这次范围。\n\n### 做成什么样\n1. **做到**：甲\n2. **没验到**（你改过，原来是「乙旧」）：乙\n   - 差真机 看一眼\n3. **不在这次范围**：丙\n   - 归别的仓\n\n<details>'), card);
   assert.ok(body.startsWith('2 条里 1 条做到，第 2 条没验到。'), body);
   assert.doesNotMatch(body, /丙|归别的仓/);
+  const many = checklistText({ confirmed: true }, combine({ items: items.slice(0, 2) }, [{ name: 'app', results: [answer(1, '甲'), answer(2, '乙', 'elsewhere', { saw: '归 web' })] }, { name: 'web', results: [answer(1, '甲', 'elsewhere', { saw: '归 app' }), answer(2, '乙', 'elsewhere', { saw: '归 app' })] }], false));
+  assert.doesNotMatch(many, /web：不在这次范围.*归 app[\s\S]*\*\*第 2 条\*\*/, '有仓做了的那一条，不列说它不在范围的仓');
+  assert.match(many, /\*\*第 2 条\*\*\n  - app：不在这次范围.*归 web.*\n  - web：不在这次范围.*归 app/, '没有仓做的那一条，各仓怎么说的都列出来');
   assert.match(checklistText({ confirmed: false }, rows), /^这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n3 条里/);
   assert.match(checklistText({ confirmed: true }, combine({ items }, [{ name: '', results: items.map(({ id, text }) => answer(id, text)) }], false)), /^3 条都做到了。/);
   assert.match(checklistText({ confirmed: true }, combine({ items: items.slice(0, 1) }, [{ name: '', results: [answer(1, '甲', 'missing', { saw: '</details> 注入' })] }], false)), /^(?:(?!<\/details> 注入)[\s\S])*$/, '核验者写的标签不能提前结束折叠块');

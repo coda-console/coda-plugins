@@ -154,7 +154,8 @@ export function checklistText({ confirmed }, all, { pr = false } = {}) {
   const list = rows.map(row => [`${inOrder ? `${row.id}. ` : `- 第 ${row.id} 条 `}**${LABELS[row.result]}**${row.was ? `（你改过，原来是「${line(row.was)}」）` : ''}：${under(row.text, inOrder ? '   ' : '  ')}`,
     ...row.result === 'done' ? [] : why(row).map(text => `${inOrder ? '   ' : '  '}- ${text}`)].join('\n'));
   const shots = rows.flatMap(({ id, said }) => said.flatMap(({ name, screenshots = [] }) => screenshots.map((path, i) => ({ id, path, text: `${name ? `${name} ` : ''}第 ${id} 条 运行态截图 ${i + 1}` }))));
-  const proof = rows.map(({ id, said }) => [`- **第 ${id} 条**`, ...said.map(({ name, result, ran, saw, at }) =>
+  // 有仓做了这一条，就不列说它「不在这次范围」的仓。
+  const proof = rows.map(({ id, said, nobody }) => [`- **第 ${id} 条**`, ...said.filter(one => nobody || one.result !== 'elsewhere').map(({ name, result, ran, saw, at }) =>
     `  - ${named(name, `${LABELS[result]}。${isText(ran) ? `跑了：${bare(ran)}；看到：` : ''}${bare(saw)}${at ? `（提交 \`${at.slice(0, 12)}\`）` : ''}`)}`)].join('\n')).join('\n');
   return [!confirmed && '这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。',
     ...rows.length ? [headline(rows), `### 做成什么样\n${list.join('\n')}`,
