@@ -7,7 +7,8 @@ const TAIL = 100;
 const flat = text => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 // 能解的百分号编码解开，解不了的原样留着。
 const decoded = text => text.replace(/(%[\da-f]{2})+/gi, run => { try { return decodeURIComponent(run); } catch { return run; } });
-const token = value => value.length >= 16 && !/\s/.test(value) && /\d/.test(value);
+// 像令牌的参数值：连写 16 个以上可见 ASCII 字符。中文的长搜索词没有空格，但不算。
+const token = value => /^[!-~]{16,}$/.test(value);
 
 // 标题里有没有地址上要去掉的那部分（网页常把参数写进标题）：查询串或片段整段，或者其中某个像令牌的参数值。
 // 三个字以内的不比：#1、#/ 这样的到处都有，比了会丢掉正常的标题。
@@ -52,8 +53,8 @@ export class Teller {
   // 当前标签页现在的样子。
   see(page) {
     this.#beside();
-    // 是不是同一页按整个地址认：两个很长的地址截断后说法会一样。
-    const line = lineOf(page), place = line && line + new URL(page.url).pathname;
+    // 是不是同一页按整个地址认（不带查询串和 #，只在内存里比）：很长的地址截断后说法会一样。
+    const line = lineOf(page), at = line && new URL(page.url), place = line && line + at.origin + at.pathname;
     if (place === this.#place && page.loading === this.#loading) return;
     this.#line = line;
     this.#place = place;
@@ -70,10 +71,12 @@ export class Teller {
     if (this.#acted && this.#line && !this.#loading) this.#timer = setTimeout(() => this.#say(), SETTLED);
   }
   #say() {
-    const session = this.#beside(), text = this.#line;
-    if (!session || !this.#acted || this.#said.get(session) === this.#place) return;
-    this.#said.set(session, this.#place);
-    // 旧版 Coda 没有这个操作、好友打开的页面不给调：说不成就算了。
-    Promise.resolve(this.#coda.call({ kind: 'coda/thread@1', id: session }, 'tell', { text, key: 'page' })).catch(() => {});
+    const session = this.#beside(), text = this.#line, place = this.#place;
+    if (!session || !this.#acted || this.#said.get(session) === place) return;
+    // 发出去就记下：还没答时回到上一页也要说。
+    this.#said.set(session, place);
+    // 旧版 Coda 没有这个操作、好友打开的页面不给调：说不成就算了，不重试；那一页不算说过，下次停稳照说。
+    Promise.resolve(this.#coda.call({ kind: 'coda/thread@1', id: session }, 'tell', { text, key: 'page' }))
+      .catch(() => { if (this.#said.get(session) === place) this.#said.delete(session); });
   }
 }
