@@ -1,17 +1,35 @@
 // 告诉旁边会话的 Agent：用户在远程浏览器里打开着哪一页。只说当前标签页的标题与地址，停稳了才说；用户在这个会话旁边动手之前不说。
 export const SETTLED = 2000;
 const TITLE = 80;
+const ADDRESS = 300;
+
+const flat = text => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+// 能解的百分号编码解开，解不了的原样留着。
+const decoded = text => text.replace(/(%[\da-f]{2})+/gi, run => { try { return decodeURIComponent(run); } catch { return run; } });
+const token = value => value.length >= 16 && !/\s/.test(value) && /\d/.test(value);
+
+// 标题里有没有地址上要去掉的那部分（网页常把参数写进标题）：查询串或片段整段，或者其中某个像令牌的参数值。
+// 三个字以内的不比：#1、#/ 这样的到处都有，比了会丢掉正常的标题。
+function echoes(title, at) {
+  return [at.search.slice(1), at.hash.slice(1)].some(part => {
+    const values = part.split('&').map(pair => pair.slice(pair.indexOf('=') + 1)).filter(value => token(decoded(value)));
+    // 表单里的 + 是空格：整段照着换了再比一次；单个值不换，+ 连起来的长搜索词才不会当成令牌。
+    return [part, decoded(part.replaceAll('+', ' ')), ...values].some(piece => [piece, decoded(piece)].map(flat).some(form => form.length > 3 && title.includes(form)));
+  });
+}
 
 // 说的那一句；空白页与 http(s) 以外的没有。地址只留协议、主机和路径：用户名密码、查询串和 # 之后的部分常带令牌。
+// 地址超过 ADDRESS 字截断：整句超了 tell 的上限会被拒，Agent 那边就停在上一页。
 export function lineOf({ url, title }) {
   let at;
   try { at = new URL(url); } catch { return null; }
   if (!['http:', 'https:'].includes(at.protocol)) return null;
-  const text = [...title.replace(/[\s\p{Cc}]+/gu, ' ').trim()];
+  const text = [...flat(title)];
   // 网页没写标题时 Chrome 拿网址当标题（http 的省掉协议，查询串还解了码）：那不是标题，也不能照抄。
   const bare = text.join('').replace(/^https?:\/\//i, ''), address = bare === at.host || bare.startsWith(`${at.host}/`) || /^\S*[.:]\S*\/.*[?#]/.test(bare);
-  const name = address ? '' : text.length > TITLE ? `${text.slice(0, TITLE - 1).join('')}…` : text.join('');
-  return `用户在远程浏览器里打开着${name && `「${name}」`}：${at.protocol}//${at.host}${at.pathname}`;
+  const name = address || echoes(text.join(''), at) ? '' : text.length > TITLE ? `${text.slice(0, TITLE - 1).join('')}…` : text.join('');
+  const where = `${at.protocol}//${at.host}${at.pathname}`;
+  return `用户在远程浏览器里打开着${name && `「${name}」`}：${where.length > ADDRESS ? `${where.slice(0, ADDRESS - 1)}…` : where}`;
 }
 
 export class Teller {

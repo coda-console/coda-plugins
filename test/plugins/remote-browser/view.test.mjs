@@ -922,3 +922,42 @@ test('说不成就算了：旧版 Coda 没有这个操作，页面照常', async
   await settle();
   assert.equal(asked, 1);
 });
+
+test('标题里回显了地址上去掉的参数：整个不用标题，只说地址', () => {
+  const bare = path => `用户在远程浏览器里打开着：https://a.example${path}`;
+  const url = 'https://a.example/reflect?code=CANON_FAKE_CODE#CANON_FAKE_FRAGMENT';
+  assert.equal(line('继续登录：/reflect?code=CANON_FAKE_CODE#CANON_FAKE_FRAGMENT', url), bare('/reflect'));
+  assert.equal(line('只带了查询串 code=CANON_FAKE_CODE', url), bare('/reflect'));
+  assert.equal(line('只带了片段 CANON_FAKE_FRAGMENT', url), bare('/reflect'));
+  // 解码后的整段：百分号编码与表单里的加号。
+  assert.equal(line('跳转到 next=/账单', 'https://a.example/go?next=%2F%E8%B4%A6%E5%8D%95'), bare('/go'));
+  assert.equal(line('结果 name=Zhang San', 'https://a.example/r?name=Zhang+San'), bare('/r'));
+  assert.equal(line('小节 第 2 步', 'https://a.example/d#%E7%AC%AC%202%20%E6%AD%A5'), bare('/d'));
+  // 单个像令牌的参数值：查询串里的、片段里的，原样的和解码后的。
+  assert.equal(line('验证码 a1b2c3d4e5f6g7h8 已发送', 'https://a.example/v?lang=zh&token=a1b2c3d4e5f6g7h8'), bare('/v'));
+  assert.equal(line('欢迎 eyJhbGciOi.J9x8y7z6', 'https://a.example/cb#access_token=eyJhbGciOi.J9x8y7z6&state=1'), bare('/cb'));
+  assert.equal(line('密钥 k9+Qm2/Zr7pLx4Tn8w==', 'https://a.example/k?key=k9%2BQm2%2FZr7pLx4Tn8w%3D%3D'), bare('/k'));
+  assert.equal(line('密钥 k9%2BQm2%2FZr7pLx4Tn8w', 'https://a.example/k?a=1&key=k9%2BQm2%2FZr7pLx4Tn8w'), bare('/k'));
+});
+
+test('正常的标题照常保留：搜索词、带空白或不含数字的参数值出现在标题里不算', () => {
+  const kept = (title, url, address) => assert.equal(line(title, url), `用户在远程浏览器里打开着「${title}」：${address}`);
+  kept('天气 - 搜索', 'https://s.example/search?q=%E5%A4%A9%E6%B0%94&form=QBLH', 'https://s.example/search');
+  kept('how to bake sourdough in 2026 - Search', 'https://s.example/search?q=how+to+bake+sourdough+in+2026&hl=en', 'https://s.example/search');
+  kept('internationalization - 百科', 'https://w.example/s?term=internationalization&n=2', 'https://w.example/s');
+  kept('订单 20261230', 'https://shop.example/o?id=20261230&from=list#detail', 'https://shop.example/o');
+  kept('坏的编码也不出错', 'https://a.example/x?q=%E4%zz#%', 'https://a.example/x');
+  // 很短的片段到处都有。
+  kept('第 1 章 - 手册', 'https://d.example/book#1', 'https://d.example/book');
+  kept('组/仓 · 控制台', 'https://c.example/app/#/', 'https://c.example/app/');
+});
+
+test('很长的地址截到 300 字，整句说得出去；不超过的不截', () => {
+  const long = line('页', `https://a.example/${'p'.repeat(5000)}?q=1`);
+  const address = `https://a.example/${'p'.repeat(5000)}`.slice(0, 299);
+  assert.equal(long, `用户在远程浏览器里打开着「页」：${address}…`);
+  assert.ok(line('长'.repeat(500), `https://a.example/${'中'.repeat(2000)}`).length <= 4000);
+  const exact = `https://a.example/${'p'.repeat(300 - 'https://a.example/'.length)}`;
+  assert.equal(line('页', exact), `用户在远程浏览器里打开着「页」：${exact}`);
+  assert.equal(line('页', 'https://a.example/docs/guide/intro'), '用户在远程浏览器里打开着「页」：https://a.example/docs/guide/intro');
+});
