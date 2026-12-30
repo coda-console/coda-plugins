@@ -3,8 +3,8 @@
 // 没有它或更低的是旧版插件：不与它同步、不投邀请，页面提示对方升级；个人证书过期照常同步、受全局拉黑拦截）。
 // 拨好友前按它的机器钥匙读名片拿到记录 ID，缓存到 Accord 变化。
 import { ACCORD } from './group-accord.mjs';
+import { GROUP_SYNC, RETRY_FIRST, RETRY_MAX, SYNC_KEY } from './group-constants.mjs';
 import { EVENT_VERSION } from './group-events.mjs';
-import { GROUP_SYNC, RETRY_FIRST, RETRY_MAX, SYNC_KEY } from './group-sync.mjs';
 
 export const ENDPOINT_KIND = 'friend-chat/group-endpoint';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

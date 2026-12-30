@@ -5,10 +5,10 @@
 // 群身份、在籍、签发、群锁与传输都经 `host` 交回群引擎（group-engine.mjs）。
 import { createHash, randomUUID } from 'node:crypto';
 import { ACCORD, accordView, activeDirectFriend, knownDirectFriend } from './group-accord.mjs';
+import { RETRY_MAX } from './group-constants.mjs';
 import { compareOrder, eventHash, signerOf } from './group-events.mjs';
 import { CLOCK_SKEW_MS, REQUEST_KIND, REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, generateX25519KeyPair, openFriendInviteEnvelope, openFriendRequest, sealFriendRequest,
   validateFriendInviteRequestRecord } from './group-seal.mjs';
-import { RETRY_MAX } from './group-sync.mjs';
 
 // 加好友：申请有效期比 24 小时上限留 30 秒余量；还没结案的出站、入站申请状态；C 端接入通道用的 linkId 由对方个人公钥确定性派生。
 const REQUEST_MARGIN = 30_000, OPEN_OUT = new Set(['pending', 'connecting']), OPEN_IN = new Set(['pending', 'invited']);

@@ -7,14 +7,10 @@
 // 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，
 // 断了退避重连；本机签的新事件另向已连上的群友 push（pushOut）。拨号前经 group-endpoint.mjs 读好友的名片拿到同步记录 ID。
 import { ACCORD } from './group-accord.mjs';
+import { GROUP_SYNC, MAX_EVENTS, PAGE, RETRY_FIRST, RETRY_MAX } from './group-constants.mjs';
 import { isGroupId } from './group-events.mjs';
 import { runAll } from './teardown.mjs';
 
-export const GROUP_SYNC = 'friend-chat/group-sync@1';
-// 本机那条同步记录的 key，也是名片的记录 ID。
-export const SYNC_KEY = 'local';
-// 一次请求、一帧至多 MAX_EVENTS 条事件，分页 PAGE 条；断线、发不出名片按 RETRY_FIRST 起翻倍、封顶 RETRY_MAX 退避。
-export const MAX_EVENTS = 1000, PAGE = 100, RETRY_FIRST = 1000, RETRY_MAX = 60_000;
 // 长读一帧至多 PAGE 条事件，每条正文至多 group-events.mjs 的 MAX_BODY_BYTES，读帧的行上限按它放宽。
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024, MAX_FRAME_BYTES = 8 * 1024 * 1024, HEARTBEAT = 30_000, NO_ENDPOINT = 'no_endpoint';
 

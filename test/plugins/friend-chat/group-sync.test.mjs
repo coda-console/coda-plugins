@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
-import { GROUP_SYNC } from '../../../plugins/friend-chat/lib/group-engine.mjs';
+import { GROUP_SYNC } from '../../../plugins/friend-chat/lib/group-constants.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { SCOPE, groupNetwork, invite, until, pushGroupEvents, signGroupEvent } from './group-network-host.mjs';
 

@@ -18,13 +18,14 @@ import { createAttachments } from './attachments.mjs';
 import { createAttachmentMaintenance } from './group-attachment-maintenance.mjs';
 import { ACCORD, accordClient, accordView, carriers, directPeers, invitees, visitor } from './group-accord.mjs';
 import { createCarry } from './group-carry.mjs';
+import { GROUP_SYNC, MAX_EVENTS, PAGE, RETRY_MAX, SYNC_KEY } from './group-constants.mjs';
 import { createEndpoint } from './group-endpoint.mjs';
 import { EVENT_VERSION, GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, eventId, groupEventProblem, neighborsId, nodeKey, originalOf, qualification, signerOf } from './group-events.mjs';
 import { createFriendAdd } from './group-friend-add.mjs';
 import { createPresence } from './group-presence.mjs';
 import { createGroupState, messageCursor } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
-import { GROUP_SYNC, MAX_EVENTS, PAGE, RETRY_MAX, SYNC_KEY, createGroupSync } from './group-sync.mjs';
+import { createGroupSync } from './group-sync.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
 import { attachmentContent, changeText, linksOf } from './envelope.mjs';
@@ -32,7 +33,6 @@ import { dmConversationId } from './identity.mjs';
 import { createStore } from './store.mjs';
 import { runAll } from './teardown.mjs';
 
-export { GROUP_SYNC, SYNC_KEY } from './group-sync.mjs';
 export { ENDPOINT_KIND } from './group-endpoint.mjs';
 export { linkIdOf } from './group-friend-add.mjs';
 const MACHINE = 'coda/machine@1';
@@ -66,7 +66,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   let inbox = null, machineId = null;
   // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
-  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, now, setTimer, clearTimer,
+  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer,
     reclaim: (context, sha256) => upkeep.beforeGive(context, sha256) });
   // 附件维护（group-attachment-maintenance.mjs）：撤回、退群后的收回，没收回成的下次对齐再来。
   const upkeep = createAttachmentMaintenance(coda, { attachments, cut: (context, sha256) => tunnels.cutFile(context, sha256), ledger: () => store, owner: () => root, directStore,
@@ -839,9 +839,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     attachedMessages: group => requireStore().attached(group, { blocked: view.blocked }),
     /** 经群内隧道拨群友的端点：`{ group, targetAuthor, targetMachine?, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
-    /** 单聊的「正在输入」，见 group-tunnel.mjs。 */
-    openTyping: options => tunnels.openTyping(options),
-    receiveTyping: sink => tunnels.receiveTyping(sink),
 
     onChange(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; },
     stop,

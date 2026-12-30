@@ -411,7 +411,7 @@ function rebind() {
   Object.assign(blockInput, drafts.get(`block|${who}`) ?? { value: '', rev: 0 });
 }
 
-// ---- 输入框：只建一次，重画时原样放回，不丢正在输入的字；输入不触发重画（重画会让输入框失去焦点），校验在点按钮时做 ----
+// ---- 输入框：只建一次，重画时原样放回，不丢正在打的字；输入不触发重画（重画会让输入框失去焦点），校验在点按钮时做 ----
 const createInput = h('input', { type: 'text', placeholder: '群名', autocomplete: 'off', maxlength: '128' });
 const blockInput = h('input', { type: 'text', placeholder: 'ed25519:… 公钥', autocomplete: 'off', spellcheck: 'false' });
 for (const input of [createInput, blockInput]) {
