@@ -1,5 +1,6 @@
 // 环境交付（deliver.mjs）的纯函数：成员凭据核对、登记备注、开工范围、批准卡勾选项。不碰 git、gh、coda，测试直接引入。
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
+import { mountNamed, mountNames, obstacles, reasonsText } from './delivery-baseline.mjs';
 import { allFine, credentialProblems } from './intent.mjs';
 import { clip, isSha, parsePrUrl } from './shared.mjs';
 
@@ -7,25 +8,24 @@ const isText = value => typeof value === 'string' && value.trim() !== '';
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 // —— 开工范围 ——
-export const names = text => [...new Set(String(text ?? '').split(/[\s,，、]+/).filter(Boolean))];
-const scoped = m => ({ mount: m.mount, projectId: m.projectId, head: m.head });
+const scoped = m => ({ instanceId: m.instanceId, mount: m.mount, projectId: m.projectId, head: m.head });
 // 有改动的目录都在开工预计里、主 Agent 又没手动核对过，就直接算核对过；多出来的须它核对。
 export function autoScope(plan, members) {
-  const ready = members.filter(m => m.disposition === 'ready');
-  if (!plan.manual && plan.expected.length && ready.every(m => plan.expected.includes(m.mount))) plan.scope = ready.map(scoped);
+  const ready = members.filter(m => m.delivery.state === 'ready'), expected = plan.expected.map(name => mountNamed(members, name).member);
+  if (!plan.manual && expected.length && ready.every(m => expected.includes(m))) plan.scope = ready.map(scoped);
 }
 // 「核对本次范围」：备注是目录名。不通过返回原因。
 export function selectScope(plan, members, note) {
-  const mounts = names(note), chosen = mounts.map(mount => members.find(m => m.mount === mount)), missing = mounts.filter((_, i) => !chosen[i]);
-  if (!mounts.length) return '备注写本需求涉及的目录名，以空格分隔';
-  if (missing.length) return `环境里没有目录 ${missing.join('、')}`;
-  const bad = chosen.filter(m => m.disposition === 'blocked' || !['entry', 'unique'].includes(m.mapping));
-  if (bad.length) return `${bad.map(m => `${m.mount}（${m.reasons.join('、')}）`).join('、')} 现在不能交接：先处理工作树或项目映射，再选「重新扫描」`;
+  const found = mountNames(note, members).map(name => mountNamed(members, name)), wrong = found.flatMap(({ error }) => error ?? []), chosen = [...new Set(found.flatMap(({ member }) => member ?? []))];
+  if (!found.length) return '备注写本需求涉及的目录名，以空格分隔';
+  if (wrong.length) return wrong.join('；');
+  const bad = chosen.filter(m => obstacles(m).length);
+  if (bad.length) return `${bad.map(m => `${m.mount}（${reasonsText(obstacles(m))}）`).join('、')} 现在不能交接：先处理工作树、项目登记或远端仓库，再选「重新扫描」`;
   Object.assign(plan, { manual: true, scope: chosen.map(scoped) });
   return '';
 }
 // 这个目录现在的提交核对过没有。
-export const inScope = (plan, m) => plan.scope.some(s => s.mount === m.mount && s.projectId === m.projectId && s.head === m.head);
+export const inScope = (plan, m) => plan.scope.some(s => s.instanceId === m.instanceId && s.projectId === m.projectId && s.head === m.head);
 
 // —— 成员凭据 ——
 const DOUBT = '凭据里的这项信息读不懂';
@@ -36,7 +36,7 @@ export function needsOf({ head, checkedBase, checks, approvalNeeds: found }) {
   const { items, unknown } = found, guarded = Array.isArray(checks?.approvalRuns) && checks.approvalRuns.length > 0;
   return { items, unknown: [...unknown, ...found.head === head ? [] : ['凭据里的这项信息说的不是要合并的提交'], ...found.base === checkedBase ? [] : ['凭据里的这项信息不是对着它检查过的目标分支提交'], ...guarded || unknown.length ? [] : ['目标分支的保护检查（approval）没有成功跑过']] };
 }
-// coda self run 读到的成员运行 → { ready }：过了门禁成功结束，凭据是它公开的结束输出 result；或 { error }。只读结束输出，不看它的内部步骤。allowed 是冻结环境里能交付的项目，非环境会话为 null。
+// coda self run 读到的成员运行 → { ready }：过了门禁成功结束，凭据是它公开的结束输出 result；或 { error }。只读结束输出，不看它的内部步骤。allowed 是工作区里各仓登记的项目，非环境会话为 null。
 export function readyOf(found, { id, delivery, allowed = null }) {
   if (!found?.local || found.plugin !== 'canon' || found.workflow !== 'develop') return { error: `${id} 不是本机的 canon/develop 运行` };
   if (found.spec?.inputs?.delivery !== delivery) return { error: `${id} 的 inputs.delivery 不是本交付 ${delivery}` };
@@ -56,20 +56,22 @@ export function readyOf(found, { id, delivery, allowed = null }) {
     ...unread, (typeof ready.clean !== 'boolean' || !unread.length && ready.clean !== (allFine(ready, ready.results) && !open.length)) && 'clean',
   ].filter(Boolean);
   if (bad.length) return { error: `${id} 的合格凭据不合法：${bad.join('、')}` };
-  return allowed && !allowed.includes(ready.projectId) ? { error: `${id} 的项目 ${ready.projectId} 不在冻结环境能交付的项目里` } : { ready };
+  return allowed && !allowed.includes(ready.projectId) ? { error: `${id} 的项目 ${ready.projectId} 不在这个工作区的仓里` } : { ready };
 }
 
-// 登记的成员：裸运行 ID，或运行的引用；别的地址是 null。
+// 登记的成员：裸运行 ID，或运行的引用（旧别名 coda://workflow-runs/<UUID>、规范地址 coda://coda.workflow/run/<UUID>），都归一成运行 ID。
+// 地址须恰好是这两种：UUID 写全、不带 ? 参数、# 片段或多余的路径。别的都是 null。
+const RUN_ALIAS = /^coda:\/\/workflow-runs\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 function memberId(value) {
-  const text = String(value ?? '').trim(), id = text.replace(/^coda:\/\/workflow-runs\//, '');
-  if (!/[:?]/.test(id)) return id;
-  const address = parseAddress(text);
-  return address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@1')?.id ?? null : null;
+  const text = String(value ?? '').trim();
+  if (/^[\w-]+$/.test(text)) return text;
+  const alias = RUN_ALIAS.exec(text), address = alias ? null : parseAddress(text);
+  return alias?.[1] ?? (address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@2')?.id ?? null : null);
 }
 // 登记的备注：每行一个成员运行，按合并顺序。
 export function parseRegistration(note) {
   const members = String(note ?? '').split(/\r?\n/).filter(row => row.trim()).map(memberId);
-  if (!members.length || members.some(id => !id)) return { error: '备注每行写一个成员的运行 ID 或 coda://workflow-runs/<ID>，按合并顺序' };
+  if (!members.length || members.some(id => !id)) return { error: '备注每行写一个成员的运行 ID、coda://workflow-runs/<UUID> 或 coda://coda.workflow/run/<UUID>，UUID 写全，不带 ? 参数或 # 片段，按合并顺序' };
   return new Set(members).size === members.length ? { members } : { error: '同一个成员运行不能登记两次' };
 }
 

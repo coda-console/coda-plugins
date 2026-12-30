@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 环境交付（README「多仓交付」）：定下意图，读冻结环境各目录的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
+<!-- 环境交付（README「多仓交付」）：定下意图，读会话工作区各仓的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
      在每仓真实的合并提交上运行批准过的合并后流程，通知发起会话后结束。只合一批，不等发包；外部流程只读结束输出 outcome 与 result。
      意图在「准备交付」定下来，各仓的 develop 都对着它核验；中途要改哪一条，由机主在「改意图」卡上同意，批准卡上是同一张清单。
      台账是产物 deliver.json；接下来做什么都由「下一步」（hook-next）从台账推出来，中断后重跑任何一步都不会重复合并。 -->
@@ -8,7 +8,7 @@
   <process id="deliver" name="环境交付" isExecutable="true" coda:title='{{if inputs.title = "" then "环境交付" else "交付：" + inputs.title}}'>
     <extensionElements>
       <coda:join hook="environment-develop" />
-      <coda:input name="expected" label="预计目录" default="" description="这次会改哪些目录，用空格分隔。留空按实际改动核对" />
+      <coda:input name="expected" label="预计目录" default="" description="这次会改哪些目录，用空格分隔，名字里有空格的加引号。留空按实际改动核对" />
       <coda:input name="reviewer" label="核验者" type="agent" description="各成员的核验者。不选就依次用 /canon 模式的「调研／核验」角色、各项目设置里的「核验组合」、「角色模板」" />
       <coda:input name="title" label="需求名" default="" description="留空由主 Agent 在第一张任务里写" />
       <coda:input name="intent" label="意图确认" default="" description="一个需求分几棒交付时，填 canon 的 intent 运行 ID。各仓都对着它确认的意图核验，发起时写的是这次交付的分工。不影响谁来批准" />
@@ -52,7 +52,7 @@
     </scriptTask>
     <sequenceFlow id="init-discover" sourceRef="init" targetRef="discover" />
 
-    <!-- 读冻结环境的改动。宿主明说会话没有冻结环境时改为手动收集各仓的成员；别的失败只能重新扫描或放弃。 -->
+    <!-- 读工作区各仓的改动（清单只收 v2）。宿主明说会话没有工作区时改为手动收集各仓的成员；别的失败只能重新扫描或放弃。 -->
     <serviceTask id="discover" name="读取环境改动" coda:action="session-environment-changes" />
     <boundaryEvent id="discover-broke" attachedToRef="discover"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="discover-error" sourceRef="discover-broke" targetRef="plain" />
@@ -157,7 +157,7 @@
     <!-- 每一步做完都回到这里，由台账决定接下来做什么。 -->
     <scriptTask id="hook-next" name="下一步" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="route" /><coda:output name="member" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" /><coda:output name="hook" /><coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
+        <coda:output name="route" /><coda:output name="member" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" /><coda:output name="hook" /><coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-next</script>
     </scriptTask>
@@ -165,30 +165,38 @@
     <exclusiveGateway id="after-next" name="接下来做什么" default="next-done" />
     <sequenceFlow id="next-sign" sourceRef="after-next" targetRef="sign-next"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sign"</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-merge" sourceRef="after-next" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "merge"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="next-sync" sourceRef="after-next" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="next-run" sourceRef="after-next" targetRef="run-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="next-sync" sourceRef="after-next" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync" and hook-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="next-sync-instance" sourceRef="after-next" targetRef="sync-instance"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync" and hook-next.instance != ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="next-run" sourceRef="after-next" targetRef="run-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run" and hook-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="next-run-instance" sourceRef="after-next" targetRef="run-instance-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run" and hook-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="next-done" sourceRef="after-next" targetRef="summary" />
 
-    <!-- 签署：先列出每个成员的合并后流程。满足合并策略就自动签署，否则用户在一张卡上批准；超过 12 项时先分页勾选。 -->
+    <!-- 签署：先列出每个成员的合并后流程。满足合并策略就自动签署，否则用户在一张卡上批准；超过 12 项时先分页勾选。
+         交给宿主动作的仓：工作区里的按仓实例认（instance），没有工作区的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
     <scriptTask id="sign-next" name="下一个待列的成员" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="route" /><coda:output name="member" /><coda:output name="project" /><coda:output name="commit" />
+        <coda:output name="route" /><coda:output name="member" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="commit" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-next</script>
     </scriptTask>
     <sequenceFlow id="sign-next-how" sourceRef="sign-next" targetRef="after-sign-next" />
     <exclusiveGateway id="after-sign-next" name="都列出来了吗" default="sign-next-card" />
-    <sequenceFlow id="sign-next-joiners" sourceRef="after-sign-next" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="sign-next-joiners" sourceRef="after-sign-next" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners" and sign-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="sign-next-joiners-instance" sourceRef="after-sign-next" targetRef="joiners-instance"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners" and sign-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-next-card" sourceRef="after-sign-next" targetRef="sign" />
     <serviceTask id="joiners" name="成员的合并后流程" coda:action="hook-joiners">
       <extensionElements><coda:param name="project" value="=sign-next.project" /><coda:param name="commit" value="=sign-next.commit" /><coda:param name="hook" value="merged" /></extensionElements>
     </serviceTask>
     <sequenceFlow id="joiners-record" sourceRef="joiners" targetRef="sign-record" />
+    <serviceTask id="joiners-instance" name="仓实例的合并后流程" coda:action="hook-joiners">
+      <extensionElements><coda:param name="instance" value="=sign-next.instance" /><coda:param name="commit" value="=sign-next.commit" /><coda:param name="hook" value="merged" /></extensionElements>
+    </serviceTask>
+    <sequenceFlow id="joiners-instance-record" sourceRef="joiners-instance" targetRef="sign-record" />
     <scriptTask id="sign-record" name="记下候选项" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="MEMBER" value="=sign-next.member" />
-        <coda:env name="LIST" value="=joiners.list" />
-        <coda:env name="DIGEST" value="=joiners.optionsDigest" />
+        <coda:env name="LIST" value='=if sign-next.instance = "" then joiners.list else joiners-instance.list' />
+        <coda:env name="DIGEST" value='=if sign-next.instance = "" then joiners.optionsDigest else joiners-instance.optionsDigest' />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-record</script>
     </scriptTask>
@@ -288,11 +296,17 @@
     <boundaryEvent id="sync-broke" attachedToRef="sync-local"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="sync-error" sourceRef="sync-broke" targetRef="sync-failed" />
     <sequenceFlow id="sync-done" sourceRef="sync-local" targetRef="synced" />
+    <serviceTask id="sync-instance" name="同步仓实例的托管克隆" coda:action="fast-forward-repo">
+      <extensionElements><coda:param name="instance" value="=hook-next.instance" /><coda:param name="branch" value="=hook-next.branch" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="repo" value="=hook-next.repo" /></extensionElements>
+    </serviceTask>
+    <boundaryEvent id="sync-instance-broke" attachedToRef="sync-instance"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="sync-instance-error" sourceRef="sync-instance-broke" targetRef="sync-failed" />
+    <sequenceFlow id="sync-instance-done" sourceRef="sync-instance" targetRef="synced" />
     <scriptTask id="synced" name="记下同步结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="MEMBER" value="=hook-next.member" />
-        <coda:env name="RESULT" value="=sync-local.result" />
-        <coda:env name="REASON" value="=sync-local.reason" />
+        <coda:env name="RESULT" value='=if hook-next.instance = "" then sync-local.result else sync-instance.result' />
+        <coda:env name="REASON" value='=if hook-next.instance = "" then sync-local.reason else sync-instance.reason' />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" synced</script>
     </scriptTask>
@@ -310,6 +324,12 @@
     <boundaryEvent id="hook-broke" attachedToRef="run-hook"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="hook-failure" sourceRef="hook-broke" targetRef="hook-error" />
     <sequenceFlow id="hook-ran" sourceRef="run-hook" targetRef="hook-done" />
+    <serviceTask id="run-instance-hook" name="仓实例合并后的流程" coda:action="run-workflows" coda:status="运行合并后的流程">
+      <extensionElements><coda:param name="instance" value="=hook-next.instance" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="hook" value="merged" /><coda:param name="only" value="=hook-next.only" /><coda:param name="expectedOptions" value="=hook-next.expected" /><coda:param name="inputs" value="=hook-next.inputs" /></extensionElements>
+    </serviceTask>
+    <boundaryEvent id="instance-hook-broke" attachedToRef="run-instance-hook"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="instance-hook-failure" sourceRef="instance-hook-broke" targetRef="hook-error" />
+    <sequenceFlow id="instance-hook-ran" sourceRef="run-instance-hook" targetRef="hook-done" />
     <scriptTask id="hook-done" name="记下合并后流程" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="MEMBER" value="=hook-next.member" />
@@ -328,7 +348,8 @@
     </scriptTask>
     <sequenceFlow id="hook-error-how" sourceRef="hook-error" targetRef="after-hook-error" />
     <exclusiveGateway id="after-hook-error" name="候选变了吗" default="hook-error-stuck" />
-    <sequenceFlow id="hook-error-relist" sourceRef="after-hook-error" targetRef="relist"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "relist"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-error-relist" sourceRef="after-hook-error" targetRef="relist"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "relist" and hook-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-error-relist-instance" sourceRef="after-hook-error" targetRef="relist-instance"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "relist" and hook-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-error-stuck" sourceRef="after-hook-error" targetRef="hook-stuck" />
     <serviceTask id="relist" name="重列合并后流程" coda:action="hook-joiners">
       <extensionElements><coda:param name="project" value="=hook-next.project" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="hook" value="merged" /></extensionElements>
@@ -336,11 +357,17 @@
     <boundaryEvent id="relist-broke" attachedToRef="relist"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="relist-error" sourceRef="relist-broke" targetRef="hook-stuck" />
     <sequenceFlow id="relist-done" sourceRef="relist" targetRef="relisted" />
+    <serviceTask id="relist-instance" name="重列仓实例的合并后流程" coda:action="hook-joiners">
+      <extensionElements><coda:param name="instance" value="=hook-next.instance" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="hook" value="merged" /></extensionElements>
+    </serviceTask>
+    <boundaryEvent id="relist-instance-broke" attachedToRef="relist-instance"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="relist-instance-error" sourceRef="relist-instance-broke" targetRef="hook-stuck" />
+    <sequenceFlow id="relist-instance-done" sourceRef="relist-instance" targetRef="relisted" />
     <scriptTask id="relisted" name="比对候选" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="MEMBER" value="=hook-next.member" />
-        <coda:env name="LIST" value="=relist.list" />
-        <coda:env name="DIGEST" value="=relist.optionsDigest" />
+        <coda:env name="LIST" value='=if hook-next.instance = "" then relist.list else relist-instance.list' />
+        <coda:env name="DIGEST" value='=if hook-next.instance = "" then relist.optionsDigest else relist-instance.optionsDigest' />
         <coda:output name="route" /><coda:output name="body" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" relisted</script>
@@ -393,7 +420,7 @@
     <scriptTask id="summary" name="整理交付结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="TITLE" value="=init.title" />
-        <coda:output name="result" />
+        <coda:output name="result" /><coda:output name="left" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" summary</script>
     </scriptTask>
@@ -401,7 +428,7 @@
 
     <!-- 固定格式的短通知：各仓结果在运行输出里，免得超过消息的字数上限。 -->
     <serviceTask id="tell" name="告诉发起会话" coda:action="tell-session">
-      <extensionElements><coda:param name="key" value='=run.id + ":merged"' /><coda:param name="text" value='="需求「" + (if string length(init.title) > 40 then substring(init.title, 1, 40) + "…" else init.title) + "」已全部合并。\n各仓的合并提交见 coda://workflow-runs/" + run.id' /></extensionElements>
+      <extensionElements><coda:param name="key" value='=run.id + ":merged"' /><coda:param name="text" value='="需求「" + (if string length(init.title) > 40 then substring(init.title, 1, 40) + "…" else init.title) + "」已全部合并。\n各仓的合并提交见 coda://workflow-runs/" + run.id + summary.left' /></extensionElements>
     </serviceTask>
     <sequenceFlow id="tell-done" sourceRef="tell" targetRef="done" />
     <endEvent id="done" name="已交付" coda:status="已交付">

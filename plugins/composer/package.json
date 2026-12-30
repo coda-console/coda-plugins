@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令与 Ultra",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "16.3.0",
+  "version": "17.0.0",
   "categories": [
     "工作流程"
   ],
@@ -14,10 +14,7 @@
   "uses": {
     "coda/composer@1": ["read"],
     "coda/thread@1": ["read"],
-    "coda/workflow-run@1": ["read"]
-  },
-  "optionalUses": {
-    "coda/thread@1": ["workspace"]
+    "coda/workflow-run@2": ["read"]
   },
   "license": "MIT",
   "repository": {
@@ -36,11 +33,11 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "coda": 112
+    "coda": 114
   },
   "main": "main.mjs",
   "dependencies": {
-    "@coda-console/protocol": "6.107.0"
+    "@coda-console/protocol": "6.110.0"
   },
   "activationEvents": [
     "onStartupFinished"

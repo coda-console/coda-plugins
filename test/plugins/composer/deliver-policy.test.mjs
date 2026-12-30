@@ -20,7 +20,7 @@ const merges = f => f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').len
 // 两仓（simple 的 coda、develop 的 ui）登记好、列完候选，停在整理批准卡之前；plain 是没设策略、没出预授权卡时的批准卡。
 function toSign(t, { coda = passed, ui = passed, hooks = {}, options = checked } = {}) {
   const f = fixture(t);
-  f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
+  f.discover(snapshot(member('ui', { projectId: 'p-ui', head: sha('c') })));
   const a = f.add(coda(ready('simple-1'))), b = f.add(ui(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })));
   const note = `${a.runId}\n${b.runId}`;
   assert.equal(f.register(note, options).route, 'sign');

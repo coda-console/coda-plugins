@@ -1,7 +1,7 @@
-// 两件事：流程脚本经 `coda self <名字> <JSON>` 问宿主的只读桥（scripts/shared.mjs 的 self），只读 coda/workflow-run@1、coda/thread@1 与 coda/composer@1 的记录，不碰数据库；输入框模式 /canon 的说明何时给会话（mode.mjs）。
+// 两件事：流程脚本经 `coda self <名字> <JSON>` 问宿主的只读桥（scripts/shared.mjs 的 self），只读 coda/workflow-run@2、coda/thread@1 与 coda/composer@1 的记录，不碰数据库；输入框模式 /canon 的说明何时给会话（mode.mjs）。
 import { MODE, OFF, on, rolesOf } from './mode.mjs';
 
-const RUN = 'coda/workflow-run@1', THREAD = 'coda/thread@1', COMPOSER = 'coda/composer@1', ENDED = ['succeeded', 'failed', 'cancelled'], DEPTH = 16;
+const RUN = 'coda/workflow-run@2', THREAD = 'coda/thread@1', COMPOSER = 'coda/composer@1', ENDED = ['succeeded', 'failed', 'cancelled'], DEPTH = 16;
 const isId = value => typeof value === 'string' && value !== '';
 let handlers = [];
 
@@ -53,7 +53,7 @@ async function modeRolesOf(coda, path) {
 }
 const sameRoot = (a, b) => a.top && b.top && a.root === b.root;
 
-// 发起一条运行的会话（coda/workflow-run@1 的 spec.origin.session）；定时等没有会话的是 null。
+// 发起一条运行的会话（coda/workflow-run@2 的 spec.origin.session）；定时等没有会话的是 null。
 const sessionOf = found => found?.spec.origin?.session ?? null;
 // 多棒意图确认（canon/intent）里机主确认的原文。必须是成功结束的 canon/intent、由机主本人确认，且与 own（这次运行的根会话）同一根会话；不符就抛出原因。
 async function intentOf(coda, intent, own) {
@@ -78,7 +78,8 @@ async function priorDevelop(coda, { delivery, excludeRun, candidates = [] }) {
   if (!own || !parent) throw new Error(`读不到运行 ${own ? delivery : excludeRun}`);
   const sessions = relatedSessions(await coda.list(THREAD, { scope: 'local' }).catch(() => []), [parent, own]);
   const listed = [...await coda.list(RUN, { scope: 'local' }), ...(await batched(sessions, s => coda.list(RUN, { scope: 'local', labels: { [`session:${s}`]: 'true' } }))).flat()];
-  const isMember = ({ spec }) => spec.project === own.spec.project && spec.plugin === 'canon' && spec.workflow === 'develop';
+  // 没有仓的运行记录里没有 project：两边都没有不是同一个项目。
+  const isMember = ({ spec }) => isId(spec.project) && spec.project === own.spec.project && spec.plugin === 'canon' && spec.workflow === 'develop';
   // 成员都在交付开工之后才发起，更早的不用读。
   const since = Date.parse(parent.status.createdAt), old = ({ status }) => Date.parse(status.createdAt) < since;
   const ids = [...new Set([...listed.filter(run => isMember(run) && !old(run)).map(({ id }) => id), ...Array.isArray(candidates) ? candidates.filter(isId) : []])].filter(id => id !== excludeRun);
@@ -103,7 +104,7 @@ async function batched(items, ask, size = 16) {
 }
 // 可能发起过旧成员的会话。threads 是本机全部会话的记录，读不到时只剩两条运行自己的会话。
 function relatedSessions(threads, runs) {
-  const parents = new Map(threads.map(({ id, spec }) => [id, spec.parent?.id])), projects = runs.map(({ spec }) => spec.project), own = runs.map(sessionOf).filter(isId);
+  const parents = new Map(threads.map(({ id, spec }) => [id, spec.parent?.id])), projects = runs.map(({ spec }) => spec.project).filter(isId), own = runs.map(sessionOf).filter(isId);
   const top = id => { const seen = new Set(); while (parents.get(id) && !seen.has(id)) { seen.add(id); id = parents.get(id); } return id; };
   const roots = new Set(own.map(top));
   return [...new Set([...own, ...threads.filter(({ id, spec, status }) => roots.has(top(id)) || (spec.project ? projects.includes(spec.project) : !status?.archived)).map(({ id }) => id)])];
@@ -217,7 +218,7 @@ export async function activate(coda) {
       const found = await coda.get({ kind: RUN, id: run });
       if (!found) return { found: false };
       const { id, local, spec, status } = found;
-      return { found: true, id, local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
+      return { found: true, id, local, project: spec.project ?? null, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
     }),
     // 同一交付、同一项目以前的运行留下的核验状态，给替换运行接着用。
     coda.self.handle('prior-develop', async ({ delivery, excludeRun, candidates } = {}) => {

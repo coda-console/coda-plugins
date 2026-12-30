@@ -15,7 +15,7 @@ const released = r => ({ ...r, overrideReview: { head: r.head, kind: r.source ==
   reviewOverride: { by: 'agent', reworks: 2, reason: '只影响已淘汰的目录\n下一版删掉', openFindings: [{ level: 'must', title: '脚本读不到旧布局' }] } });
 // at 往前第 back 个月（YYYY-MM）。
 const month = (at, back = 0) => { const date = new Date(at); return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - back, 15)).toISOString().slice(0, 7); };
-const logDir = f => join(f.root, 'state', 'merge-log');
+const logDir = f => join(f.env.CODA_PLUGIN_STATE, 'merge-log');
 const linesIn = dir => existsSync(dir) ? readdirSync(dir).sort().flatMap(name => readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean)) : [];
 const entries = f => linesIn(logDir(f)).map(line => JSON.parse(line));
 const tempDir = t => { const dir = mkdtempSync(join(tmpdir(), 'composer-merge-log-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
@@ -23,7 +23,7 @@ const tempDir = t => { const dir = mkdtempSync(join(tmpdir(), 'composer-merge-lo
 // 两仓（coda、ui）登记并签署到「可以合并」：auto 是自动签署用的环境，不给就由 answer 那样的批准卡答复批准。
 function signed(t, { coda = passed, ui = passed, options = { noProtectedChanges: true }, auto, answer = { responder: { kind: 'user' } } } = {}) {
   const f = fixture(t);
-  f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
+  f.discover(snapshot(member('ui', { projectId: 'p-ui', head: sha('c') })));
   const a = f.add(coda(ready('simple-1'))), b = f.add(ui(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })));
   assert.equal(f.register(`${a.runId}\n${b.runId}`, options).route, 'sign');
   f.sign({});

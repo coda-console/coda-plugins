@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/composer">
-  <!-- 需求交付：统一的多仓开发交付协调器（README「需求交付」）。发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」交出的 memberReady v1），
+  <!-- 需求交付：统一的多仓开发交付协调器（README「需求交付」）。发现会话工作区各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」交出的 memberReady v1），
        单张批准卡签署本阶段，逐仓串行合并，在每仓真实的合并提交上运行它批准的合并后流程；台账是产物里的 deliver.json v2。
        成员的 memberReady 带可选字段 reviewOverride（评审要求修改、主 Agent 带问题放行）时，批准卡在该成员下写明未关闭的必须修与放行理由，它也是签署内容的一部分。BPMN 2.0，由 Coda 执行。 -->
   <message id="cancel" name="workflow.cancel" />
   <process id="deliver" name="需求交付" isExecutable="true" coda:enabled="=vars.composer.developmentWorkflows" coda:title='{{if inputs.continuous then (if inputs.title = "" then "长程交付" else "长程交付：" + inputs.title) else (if inputs.title = "" then "需求交付" else "交付：" + inputs.title)}}'>
     <extensionElements>
       <coda:join hook="environment-develop" />
-      <coda:input name="environmentMode" label="开发模式" default="" description="冻结环境用 simple 或 develop，留空沿用手动登记" />
-      <coda:input name="expected" label="预计目录" default="" description="用空格分隔，留空按实际改动发现" />
+      <coda:input name="environmentMode" label="开发模式" default="" description="多仓环境用 simple 或 develop，留空沿用手动登记" />
+      <coda:input name="expected" label="预计目录" default="" description="用空格分隔，名字里有空格的加引号，留空按实际改动发现" />
       <coda:input name="executor" label="执行者" type="agent" description="监督开发的成员执行者" />
       <coda:input name="reviewer" label="评审者" type="agent" description="成员评审者，留空沿用各项目设置" />
       <coda:input name="title" label="需求名" default="" description="留空时由主 Agent 在第一张任务里写" />
@@ -27,7 +27,7 @@
     <userTask id="brief" name="写需求" coda:wake="false" coda:noteLabel="第一行需求名，空一行后是目标与完成标准">
       <documentation>用户在这个会话里开启了需求交付：一个需求跨几个仓库，要一起验收、一起批准合并。你是主 Agent，协调各仓的成员流程，达标后统一交付。
 现在把和用户聊定的需求写下来：备注第一行是需求名，空一行后是目标与完成标准。
-答复后流程先读会话冻结环境的改动，在「登记成员」里告诉你每个仓怎样交接：小改动用 simple，复杂的用 develop，都传 delivery="{{run.id}}"；成员检查通过后停在「待交付」交出 memberReady，再回来登记。
+答复后流程先读会话工作区里各仓的改动，在「登记成员」里告诉你每个仓怎样交接：小改动用 simple，复杂的用 develop，都传 delivery="{{run.id}}"；成员检查通过后停在「待交付」交出 memberReady，再回来登记。
 {{if run.message = "" then "" else "发起时带的需求：\n" + run.message + "\n"}}设备验收：{{if inputs.devices then "开启，登记后统一验收一次" else "未开启"}}{{if inputs.device = "" then "" else "，验收设备 " + inputs.device}}。
 {{if brief-result.feedback = null then "" else brief-result.feedback}}</documentation>
       <extensionElements><coda:choice id="start" name="开始" primary="true" note="required" /></extensionElements>
@@ -104,7 +104,7 @@
     <sequenceFlow id="preauth-answered" sourceRef="preauthorization" targetRef="preauth-end" />
     <endEvent id="preauth-end" name="预授权已处理" />
 
-    <!-- 发现：环境会话读冻结环境的改动清单并严格校验；不是环境会话（动作失败，如 invalid_state）降级为多仓收集，仍只收 memberReady v1。 -->
+    <!-- 发现：环境会话读工作区的改动清单（只收 v2）并严格校验；宿主明说会话没有工作区才降级为多仓收集，仍只收 memberReady v1。 -->
     <serviceTask id="discover" name="读取环境改动" coda:action="session-environment-changes" />
     <boundaryEvent id="not-environment" attachedToRef="discover"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="not-environment-plain" sourceRef="not-environment" targetRef="plain" />
@@ -181,7 +181,7 @@
         <coda:choice id="stop" name="放弃" />
       </extensionElements>
     </userTask>
-    <!-- 开发期间仓库可能增加。登记或结束前再读盘，发现失败不沿用上次清单。手动登记的冻结环境，完成长程交付前也再读一次。 -->
+    <!-- 开发期间仓库可能增加。登记或结束前再读盘，发现失败不沿用上次清单。手动登记的环境会话，完成长程交付前也再读一次。 -->
     <sequenceFlow id="collect-check" sourceRef="collect" targetRef="check-scope" />
     <sequenceFlow id="collect-continuous-check" sourceRef="collect-continuous" targetRef="check-scope" />
     <exclusiveGateway id="check-scope" name="需要复核盘面" default="collect-register" />
@@ -350,14 +350,16 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <sequenceFlow id="acceptance-back" sourceRef="acceptance-route" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=acceptance.route = "return"</conditionExpression></sequenceFlow>
     <sequenceFlow id="acceptance-sign" sourceRef="acceptance-route" targetRef="sign-next" />
 
-    <!-- 签署：本阶段的待签成员按顺序在各自项目、head 上列出挂点 merged 的加入者，记下 optionsDigest 与候选项。 -->
+    <!-- 签署：本阶段的待签成员按顺序在各自的仓、head 上列出挂点 merged 的加入者，记下 optionsDigest 与候选项。
+         工作区里的仓按仓实例认（instance），没有工作区的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
     <scriptTask id="sign-next" name="下一个待签成员" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:output name="route" /><coda:output name="member" /><coda:output name="project" /><coda:output name="commit" /></extensionElements>
+      <extensionElements><coda:output name="route" /><coda:output name="member" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="commit" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-next</script>
     </scriptTask>
     <sequenceFlow id="sign-next-route" sourceRef="sign-next" targetRef="sign-gate" />
     <exclusiveGateway id="sign-gate" name="还有没列出合并后流程的成员吗" default="sign-card-flow" />
-    <sequenceFlow id="sign-joiners" sourceRef="sign-gate" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="sign-joiners" sourceRef="sign-gate" targetRef="joiners"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners" and sign-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="sign-joiners-instance" sourceRef="sign-gate" targetRef="joiners-instance"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "joiners" and sign-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-cleanup" sourceRef="sign-gate" targetRef="acceptance-cleanup"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "cleanup"</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-collect" sourceRef="sign-gate" targetRef="context"><conditionExpression xsi:type="tFormalExpression">=sign-next.route = "collect"</conditionExpression></sequenceFlow>
     <sequenceFlow id="sign-card-flow" sourceRef="sign-gate" targetRef="sign-card" />
@@ -367,8 +369,14 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
       </extensionElements>
     </serviceTask>
     <sequenceFlow id="joiners-record" sourceRef="joiners" targetRef="sign-record" />
+    <serviceTask id="joiners-instance" name="仓实例的合并后流程" coda:action="hook-joiners">
+      <extensionElements>
+        <coda:param name="instance" value="=sign-next.instance" /><coda:param name="commit" value="=sign-next.commit" /><coda:param name="hook" value="merged" />
+      </extensionElements>
+    </serviceTask>
+    <sequenceFlow id="joiners-instance-record" sourceRef="joiners-instance" targetRef="sign-record" />
     <scriptTask id="sign-record" name="记下候选项" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="MEMBER" value="=sign-next.member" /><coda:env name="LIST" value="=joiners.list" /><coda:env name="DIGEST" value="=joiners.optionsDigest" /></extensionElements>
+      <extensionElements><coda:env name="MEMBER" value="=sign-next.member" /><coda:env name="LIST" value='=if sign-next.instance = "" then joiners.list else joiners-instance.list' /><coda:env name="DIGEST" value='=if sign-next.instance = "" then joiners.optionsDigest else joiners-instance.optionsDigest' /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-record</script>
     </scriptTask>
     <sequenceFlow id="sign-record-next" sourceRef="sign-record" targetRef="sign-next" />
@@ -506,19 +514,21 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <scriptTask id="hook-next" name="下一个合并后流程" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
       <extensionElements>
         <coda:env name="DEVICES" value="=inputs.devices" /><coda:env name="CONTINUOUS" value="=inputs.continuous" />
-        <coda:output name="route" /><coda:output name="member" /><coda:output name="hook" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" />
+        <coda:output name="route" /><coda:output name="member" /><coda:output name="hook" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="branch" /><coda:output name="commit" /><coda:output name="repo" />
         <coda:output name="only" /><coda:output name="expected" /><coda:output name="inputs" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-next</script>
     </scriptTask>
     <sequenceFlow id="hook-next-route" sourceRef="hook-next" targetRef="hook-gate" />
     <exclusiveGateway id="hook-gate" name="接下来做什么" default="hook-run" />
-    <sequenceFlow id="hook-sync" sourceRef="hook-gate" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-sync" sourceRef="hook-gate" targetRef="sync-local"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync" and hook-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-sync-instance" sourceRef="hook-gate" targetRef="sync-instance"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sync" and hook-next.instance != ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-run-instance" sourceRef="hook-gate" targetRef="run-instance-hook"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "run" and hook-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-merge" sourceRef="hook-gate" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "merge"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-release" sourceRef="hook-gate" targetRef="release-ask"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "release"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-acceptance" sourceRef="hook-gate" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "acceptance"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-sign" sourceRef="hook-gate" targetRef="sign-next"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "sign"</conditionExpression></sequenceFlow>
-    <!-- 长程模式一波做完回到「读取环境改动」，刷新冻结环境的清单再登记下一波。 -->
+    <!-- 长程模式一波做完回到「读取环境改动」，刷新工作区的清单再登记下一波。 -->
     <sequenceFlow id="hook-discover" sourceRef="hook-gate" targetRef="discover"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "discover"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-done-all" sourceRef="hook-gate" targetRef="summary"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "done"</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-cleanup" sourceRef="hook-gate" targetRef="acceptance-cleanup"><conditionExpression xsi:type="tFormalExpression">=hook-next.route = "cleanup"</conditionExpression></sequenceFlow>
@@ -532,12 +542,21 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <boundaryEvent id="hook-broke" attachedToRef="run-hook"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="hook-broke-error" sourceRef="hook-broke" targetRef="hook-error" />
     <sequenceFlow id="run-hook-done" sourceRef="run-hook" targetRef="hook-done" />
+    <serviceTask id="run-instance-hook" name="仓实例合并后的流程" coda:action="run-workflows">
+      <extensionElements>
+        <coda:param name="instance" value="=hook-next.instance" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="hook" value="merged" />
+        <coda:param name="only" value="=hook-next.only" /><coda:param name="expectedOptions" value="=hook-next.expected" /><coda:param name="inputs" value="=hook-next.inputs" />
+      </extensionElements>
+    </serviceTask>
+    <boundaryEvent id="instance-hook-broke" attachedToRef="run-instance-hook"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="instance-hook-broke-error" sourceRef="instance-hook-broke" targetRef="hook-error" />
+    <sequenceFlow id="run-instance-hook-done" sourceRef="run-instance-hook" targetRef="hook-done" />
     <scriptTask id="hook-done" name="记下合并后流程" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="MEMBER" value="=hook-next.member" /><coda:env name="HOOK" value="=hook-next.hook" /><coda:env name="RUNS" value="=run-hook.runs" /></extensionElements>
+      <extensionElements><coda:env name="MEMBER" value="=hook-next.member" /><coda:env name="HOOK" value="=hook-next.hook" /><coda:env name="RUNS" value='=if hook-next.instance = "" then run-hook.runs else run-instance-hook.runs' /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-done</script>
     </scriptTask>
     <sequenceFlow id="hook-done-next" sourceRef="hook-done" targetRef="hook-next" />
-    <!-- 成员已合并（旧版运行遗留的暂停须先在确认卡放行）后、跑它的合并后流程之前，由宿主快进这个成员的本机 Coda 托管克隆（显式带成员的项目、目标分支、合并提交与仓库）。
+    <!-- 成员已合并（旧版运行遗留的暂停须先在确认卡放行）后、跑它的合并后流程之前，由宿主快进这个成员的本机 Coda 托管克隆（显式带成员的仓实例或项目、目标分支、合并提交与仓库）。
          只入队还没合并、或合并后与批准记录不符的成员到不了这里。跳过、失败乃至这一步出错都只记进台账与交付结果，回到 hook-next 照常往下走，不推翻合并。 -->
     <serviceTask id="sync-local" name="同步本机托管克隆" coda:action="fast-forward-repo">
       <extensionElements>
@@ -547,10 +566,18 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <boundaryEvent id="sync-local-broke" attachedToRef="sync-local"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="sync-local-error" sourceRef="sync-local-broke" targetRef="sync-broke" />
     <sequenceFlow id="sync-local-done" sourceRef="sync-local" targetRef="sync-done" />
+    <serviceTask id="sync-instance" name="同步仓实例的托管克隆" coda:action="fast-forward-repo">
+      <extensionElements>
+        <coda:param name="instance" value="=hook-next.instance" /><coda:param name="branch" value="=hook-next.branch" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="repo" value="=hook-next.repo" />
+      </extensionElements>
+    </serviceTask>
+    <boundaryEvent id="sync-instance-broke" attachedToRef="sync-instance"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="sync-instance-error" sourceRef="sync-instance-broke" targetRef="sync-broke" />
+    <sequenceFlow id="sync-instance-done" sourceRef="sync-instance" targetRef="sync-done" />
     <scriptTask id="sync-done" name="记下本机同步结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="MEMBER" value="=hook-next.member" /><coda:env name="RESULT" value="=sync-local.result" /><coda:env name="REASON" value="=sync-local.reason" />
-        <coda:env name="BEFORE" value="=sync-local.before" /><coda:env name="AFTER" value="=sync-local.after" />
+        <coda:env name="MEMBER" value="=hook-next.member" /><coda:env name="RESULT" value='=if hook-next.instance = "" then sync-local.result else sync-instance.result' /><coda:env name="REASON" value='=if hook-next.instance = "" then sync-local.reason else sync-instance.reason' />
+        <coda:env name="BEFORE" value='=if hook-next.instance = "" then sync-local.before else sync-instance.before' /><coda:env name="AFTER" value='=if hook-next.instance = "" then sync-local.after else sync-instance.after' />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sync-done</script>
     </scriptTask>
@@ -567,7 +594,8 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     </scriptTask>
     <sequenceFlow id="hook-error-route" sourceRef="hook-error" targetRef="hook-error-gate" />
     <exclusiveGateway id="hook-error-gate" name="是绑定冲突吗" default="hook-error-stuck" />
-    <sequenceFlow id="hook-error-rebind" sourceRef="hook-error-gate" targetRef="hook-check"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "rebind"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-error-rebind" sourceRef="hook-error-gate" targetRef="hook-check"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "rebind" and hook-next.instance = ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="hook-error-rebind-instance" sourceRef="hook-error-gate" targetRef="hook-check-instance"><conditionExpression xsi:type="tFormalExpression">=hook-error.route = "rebind" and hook-next.instance != ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="hook-error-stuck" sourceRef="hook-error-gate" targetRef="hook-stuck" />
     <serviceTask id="hook-check" name="重列合并后流程" coda:action="hook-joiners">
       <extensionElements>
@@ -577,9 +605,17 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <boundaryEvent id="hook-check-broke" attachedToRef="hook-check"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="hook-check-broke-stuck" sourceRef="hook-check-broke" targetRef="hook-stuck" />
     <sequenceFlow id="hook-check-failed" sourceRef="hook-check" targetRef="hook-failed" />
+    <serviceTask id="hook-check-instance" name="重列仓实例的合并后流程" coda:action="hook-joiners">
+      <extensionElements>
+        <coda:param name="instance" value="=hook-next.instance" /><coda:param name="commit" value="=hook-next.commit" /><coda:param name="hook" value="merged" />
+      </extensionElements>
+    </serviceTask>
+    <boundaryEvent id="hook-check-instance-broke" attachedToRef="hook-check-instance"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="hook-check-instance-broke-stuck" sourceRef="hook-check-instance-broke" targetRef="hook-stuck" />
+    <sequenceFlow id="hook-check-instance-failed" sourceRef="hook-check-instance" targetRef="hook-failed" />
     <scriptTask id="hook-failed" name="判断失败原因" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="LIST" value="=hook-check.list" /><coda:env name="DIGEST" value="=hook-check.optionsDigest" />
+        <coda:env name="LIST" value='=if hook-next.instance = "" then hook-check.list else hook-check-instance.list' /><coda:env name="DIGEST" value='=if hook-next.instance = "" then hook-check.optionsDigest else hook-check-instance.optionsDigest' />
         <coda:output name="route" /><coda:output name="body" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" hook-failed</script>

@@ -8,7 +8,7 @@ import { manifestProblem } from '@coda-console/protocol/validate';
 import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 
 const plugin = new URL('../../../plugins/composer/', import.meta.url), manifest = JSON.parse(readFileSync(new URL('package.json', plugin), 'utf8'));
-const TEXT = '合入默认分支前，每需求 workflow_run 带 confirm: true，message 写需求，开工再改。多仓环境均从入口开 deliver，inputs 给 title、environmentMode（小修 simple，监督 develop）、expected（目录空格分隔）；成员带 delivery 不再确认。单仓用 simple 或 develop（给 title）。\n';
+const TEXT = '合入默认分支前，每需求 workflow_run 带 confirm: true，message 写需求，开工再改。多仓环境在会话里开 deliver（仓不分主次），inputs 给 title、environmentMode（小修 simple，监督 develop）、expected（相对工作区根的挂载路径，空格分隔）；成员带 delivery 不再确认。单仓用 simple 或 develop（给 title）。\n';
 
 test('开场说明：没给、读不出、true 都照旧输出；false 一个字节都不写', () => {
   assert.equal(manifestProblem(manifest, fileURLToPath(plugin)), null);

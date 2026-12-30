@@ -4,7 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { controlUrl, down, prepare, projectCard, resolveCli, sweep, up } from '../../../plugins/composer/scripts/constructed-acceptance.mjs';
 
 const client = 'a'.repeat(40), backend = 'b'.repeat(40);
@@ -352,4 +354,40 @@ test('定时入口通过 coda self run 查询本机原运行，错位回执不�
   clean();
   assert.equal(existsSync(name), false);
   assert.equal(calls().at(-1).command, 'down');
+});
+
+// 定时清理不属于任何仓：宿主在这次运行自己的空目录里跑它，coda/workflow-run@2 的记录里没有 project。
+for (const plugin of ['composer', 'review']) test(`${plugin} 的定时清理在没有仓的机器根里照常认出托管 CLI、问到原运行并回收；该拒绝的位置照样拒绝`, async t => {
+  const { input, root, calls, file, clientDir } = fixture(t);
+  await up(await prepare(input));
+  const name = file(), state = join(root, 'plugins', plugin);
+  if (plugin === 'review') { mkdirSync(state); execFileSync('cp', ['-R', join(root, 'plugins/composer/constructed-acceptance'), state]); }
+  const ledger = join(state, 'constructed-acceptance', name.split('/').at(-1)), work = join(root, 'workflow-jobs', 'job-1', 'workspace-1');
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(root, 'coda'), '#!/usr/bin/env node\n' + String.raw`
+    const { run } = JSON.parse(process.argv[4]);
+    console.log(JSON.stringify({ id: run, local: true, project: null, plugin: 'composer', workflow: 'deliver', state: process.env.OWNER, spec: { workflow: 'deliver', plugin: 'composer' }, status: { state: process.env.OWNER } }));
+  `, { mode: 0o700 });
+  const script = new URL(`../../../plugins/${plugin}/scripts/constructed-acceptance.mjs`, import.meta.url);
+  const clean = (owner, cwd = work) => JSON.parse(execFileSync(process.execPath, [fileURLToPath(script), 'sweep'], { cwd, encoding: 'utf8',
+    env: { ...process.env, CODA_PLUGIN_STATE: state, OWNER: owner, PATH: `${root}:${process.env.PATH}` } }));
+  assert.deepEqual(clean('running'), []);
+  assert.deepEqual([calls().length, existsSync(ledger)], [1, true], '原运行还没结束就不动');
+  // 当前目录是托管仓或它的上级时，CLI 不可信：不回收，台账留着下次再来。
+  for (const cwd of [clientDir, join(root, 'repos'), root]) assert.deepEqual([clean('succeeded', cwd).length, calls().length, existsSync(ledger)], [1, 1, true], cwd);
+  const [{ complete }] = clean('succeeded');
+  assert.deepEqual([complete, calls().at(-1).command, existsSync(ledger)], [true, 'down', false]);
+});
+
+test('两条定时清理都是不带仓的运行：没有 coda:scope，周期不变，步骤不检出', async () => {
+  for (const [plugin, name] of [['composer', 'clean-acceptance'], ['review', 'review-clean-acceptance']]) {
+    const xml = readFileSync(new URL(`../../../plugins/${plugin}/.coda/workflows/${name}.bpmn`, import.meta.url), 'utf8');
+    assert.equal(await workflowProblem(xml, name), null, name);
+    assert.doesNotMatch(xml, /coda:scope/);
+    const nodes = (await readWorkflow(xml, name)).root.rootElements.find(e => e.$type === 'bpmn:Process').flowElements;
+    assert.equal(nodes.find(e => e.$type === 'bpmn:StartEvent').eventDefinitions[0].timeCycle.body, 'R/PT30M');
+    assert.deepEqual(nodes.filter(e => e.$type === 'bpmn:ScriptTask').map(e => e.checkout), ['false']);
+    // 加回去就过不了方言。
+    assert.match(await workflowProblem(xml.replace('<startEvent id="due" name="到点">', '<startEvent id="due" name="到点" coda:scope="machine">'), name), /scope/);
+  }
 });

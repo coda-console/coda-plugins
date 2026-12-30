@@ -1,4 +1,4 @@
-// What the plugin's module answers its processes through `coda self` (plugins/review/main.mjs): `coda/workflow-run@1` records, read only,
+// What the plugin's module answers its processes through `coda self` (plugins/review/main.mjs): `coda/workflow-run@2` records, read only,
 // against a coda that stands in for Coda's.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -21,13 +21,16 @@ const RECORDS = [
   run('pr-other-project', { workflow: 'pull-request', plugin: 'review', key: URL_.toLowerCase(), project: 'p2' }),
   run('review-only', { workflow: 'pull-request-review', plugin: 'review', key: URL_.toLowerCase() }),
   run('simple-1', { workflow: 'simple', plugin: 'review' }),
+  // Runs of no repository (the machine's root): `coda/workflow-run@2` leaves their project out.
+  run('no-repo', { workflow: 'review-clean-acceptance', plugin: 'review', project: undefined }),
+  run('no-repo-pr', { workflow: 'pull-request', plugin: 'review', project: undefined, key: URL_.toLowerCase() }),
 ];
 
 async function module(t) {
   const handlers = new Map(), reads = [];
   const coda = {
     self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose() { handlers.delete(name); } }; } },
-    get: async ref => { reads.push(['get', ref]); return RECORDS.find(record => record.id === ref.id && ref.kind === 'coda/workflow-run@1') ?? null; },
+    get: async ref => { reads.push(['get', ref]); return RECORDS.find(record => record.id === ref.id && ref.kind === 'coda/workflow-run@2') ?? null; },
     list: async (kind, filter) => { reads.push(['list', kind, filter]); return RECORDS; },
   };
   await activate(coda);
@@ -41,7 +44,8 @@ test('the module answers one run by its ID, with the project, the provider, whet
   assert.deepEqual(await ask('run', { run: 'pr-project' }), { id: 'pr-project', local: true, project: 'p1', plugin: null, workflow: 'pull-request', state: 'cancelling', commit: null, outputs: undefined });
   assert.deepEqual(await ask('run', { run: 'check-1' }), { id: 'check-1', local: true, project: 'p1', plugin: null, workflow: 'check', state: 'succeeded',
     commit: 'a'.repeat(40), outputs: { ownerDecisions: '["改了发布权限"]' } });
-  assert.deepEqual(reads, ['deliver-1', 'pr-project', 'check-1'].map(id => ['get', { kind: 'coda/workflow-run@1', id }]));
+  assert.deepEqual(reads, ['deliver-1', 'pr-project', 'check-1'].map(id => ['get', { kind: 'coda/workflow-run@2', id }]));
+  assert.deepEqual(await ask('run', { run: 'no-repo' }), { id: 'no-repo', local: true, project: null, plugin: 'review', workflow: 'review-clean-acceptance', state: 'running', commit: null, outputs: undefined });
   for (const input of [{ run: 'missing' }, { run: '' }, { run: 7 }, {}, undefined]) await assert.rejects(ask('run', input), /运行不存在/, JSON.stringify(input));
 });
 
@@ -49,7 +53,7 @@ test('the module lists the project\'s runs that follow a pull request and have n
   const { ask, reads } = await module(t);
   const { runs } = await ask('pull-request-runs', { project: 'p1', url: URL_ });
   assert.deepEqual(runs, [{ id: 'pr-plugin', plugin: 'review', state: 'waiting' }, { id: 'pr-project', plugin: null, state: 'cancelling' }, { id: 'pr-other-session', plugin: 'review', state: 'running' }]);
-  assert.deepEqual(reads, [['list', 'coda/workflow-run@1', { scope: 'local' }]]);
+  assert.deepEqual(reads, [['list', 'coda/workflow-run@2', { scope: 'local' }]]);
   assert.deepEqual((await ask('pull-request-runs', { project: 'p2', url: URL_.toLowerCase() })).runs.map(r => r.id), ['pr-other-project']);
   assert.deepEqual((await ask('pull-request-runs', { project: 'p1', url: 'https://github.com/acme/app/pull/9' })).runs, []);
   for (const input of [{ project: 'p1' }, { url: URL_ }, { project: '', url: URL_ }, undefined]) await assert.rejects(ask('pull-request-runs', input), /需要 project 与 url/, JSON.stringify(input));
@@ -60,6 +64,6 @@ test('deactivating stops answering; the manifest asks to read workflow run recor
   assert.deepEqual([...handlers.keys()].sort(), ['pull-request-runs', 'run']);
   await deactivate();
   assert.equal(handlers.size, 0);
-  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@1': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 100, '5.9.0']);
+  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@2': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 114, '5.10.0']);
   assert.ok(manifest.files.includes('main.mjs') && manifest.activationEvents.includes('onStartupFinished'));
 });

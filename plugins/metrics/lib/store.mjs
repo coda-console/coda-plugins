@@ -55,7 +55,8 @@ const BUILTIN_KINDS = {
 // 有别名的内置类型，别名与它的协议的转义短名并存，指同一个对象（同上表的 aliases 与 traits）。
 const ALIAS_KINDS = {
   threads: ['coda-1thread-21'], sessions: ['coda-1session-21'], agents: ['coda-1agent-21'], 'agent-gateways': ['coda-1agent-0gateway-21'], 'agent-sandboxes': ['coda-1agent-0sandbox-21'],
-  'workflow-runs': ['coda-1workflow-0run-21'], cards: ['coda-1card-21'], projects: ['coda-1project-21'], machines: ['coda-1machine-21', 'coda-1control-21', 'coda-1macos-21'], 'resource-types': ['coda-1resource-21'],
+  'coda-1workflow-21': ['coda-1workflow-22'],
+  'workflow-runs': ['coda-1workflow-0run-21', 'coda-1workflow-0run-22'], cards: ['coda-1card-21'], projects: ['coda-1project-21'], machines: ['coda-1machine-21', 'coda-1control-21', 'coda-1macos-21'], 'resource-types': ['coda-1resource-21'],
 };
 const SAME_KINDS = new Map(Object.entries(ALIAS_KINDS).flatMap(([alias, names]) => [alias, ...names].map(kind => [kind, [alias, ...names]])));
 const BUILTIN_ID = /^coda:\/\/coda\.([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;

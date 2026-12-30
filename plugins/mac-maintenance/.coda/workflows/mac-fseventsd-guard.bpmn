@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- macOS 27 的 fseventsd 清理游标用完后不再回收路径记录（coda#2448）：超过阈值就重启它。不占名额；Apple 修好后删掉。 -->
+<!-- macOS 27 的 fseventsd 清理游标用完后不再回收路径记录（coda#2448）：超过阈值就重启它。不占名额；Apple 修好后删掉。
+     开关写 coda:enabled：环境里挂的定时到点只看它，不看 coda:autoRun。timeCycle 只是挂定时时的建议周期。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="mac-fseventsd-guard-definitions" targetNamespace="https://coda.pub/plugins/mac-maintenance">
-  <process id="mac-fseventsd-guard" name="文件事件服务守护" isExecutable="true" coda:title="文件事件服务守护" coda:autoRun="=vars.mac-maintenance.fseventsdGuard">
-    <startEvent id="due" name="到点" coda:scope="machine">
+  <process id="mac-fseventsd-guard" name="文件事件服务守护" isExecutable="true" coda:title="文件事件服务守护" coda:enabled="=vars.mac-maintenance.fseventsdGuard">
+    <startEvent id="due" name="到点">
       <timerEventDefinition>
         <timeCycle xsi:type="tFormalExpression">=vars.mac-maintenance.fseventsdSchedule</timeCycle>
       </timerEventDefinition>

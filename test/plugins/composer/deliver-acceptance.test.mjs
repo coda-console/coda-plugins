@@ -18,9 +18,9 @@ const installed = (items, extra = {}, repo = BACKEND) => JSON.stringify({ instal
 // 开了设备验收的交付（后端仓 coda-console/coda 一个 simple 成员）：登记后到安装卡。withUi 再加一个 develop 成员 ui。
 function accepting(t, { withUi = false, repo = BACKEND, pass = r => r, noProtectedChanges = false } = {}) {
   const f = fixture(t);
-  const snap = withUi ? snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })) : snapshot();
-  Object.assign(snap.members[0], { projectId: uuid('b'), candidates: [{ id: uuid('b'), name: 'coda' }] });
-  f.discover({ ...snap, entryProjectId: uuid('b') });
+  const snap = withUi ? snapshot(member('ui', { projectId: 'p-ui', head: sha('c') })) : snapshot();
+  Object.assign(snap.members[0], { projectId: uuid('b') });
+  f.discover(snap);
   const coda = f.add(pass(ready('simple-1', { repo, project: uuid('b') })));
   const ui = withUi ? f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })) : null;
   const register = () => {
@@ -161,7 +161,7 @@ test('换 head 后旧的验收签署失效：全部跳过的那轮验收，成�
   assert.match(f.sign({}).body, /0 端实测/);
   assert.equal(f.answer('approval', { choice: 'stop' }, { MODE: 'options' }).route, 'collect');
   f.add(ready(coda.runId, { repo: BACKEND, head: sha('9'), attempt: 2 }));
-  f.discover({ ...snapshot(), members: [member('coda', { mapping: 'entry', head: sha('9') })] });
+  f.discover({ ...snapshot(), members: [member('coda', { head: sha('9') })] });
   assert.equal(f.register(coda.runId).route, 'sign');
   const signed = f.sign({});
   assert.doesNotMatch(signed.body, /\*\*设备验收\*\*|0 端实测/);

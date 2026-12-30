@@ -14,10 +14,10 @@ export const sha = seed => seed.repeat(40).slice(0, 40);
 export const DIGEST = seed => `sha256:${seed.repeat(64).slice(0, 64)}`;
 
 // —— 环境改动清单的成员 ——
-export const member = (mount, over = {}) => ({ mount, repo: `github.com/acme/${mount}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique',
-  projectId: `p-${mount}`, candidates: [{ id: `p-${mount}`, name: mount }], worktree: 'present', branch: 'work', head: sha('1'), dirty: false, descendsFromFrozen: true,
-  treeChanged: true, disposition: 'ready', reasons: [], ...over });
-export const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-coda', members: [member('coda', { mapping: 'entry', head: sha('a') }), ...members] });
+// 工作区的改动清单 v2：成员按仓实例认，state、reasons 是 delivery 里的两项。没有入口仓。
+export const member = (mount, { state = 'ready', reasons = [], ...over } = {}) => { const name = mount.split('/').at(-1); return { instanceId: `i-${mount.replaceAll('/', '-')}`, mount, repo: `github.com/acme/${name}`, projectId: `p-${name}`,
+  baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', worktree: 'present', branch: 'work', head: sha('1'), dirty: false, descendsFromFrozen: true, treeChanged: true, delivery: { state, reasons }, ...over }; };
+export const snapshot = (...members) => ({ version: 2, workspaceId: 'workspace-1', environmentId: 'environment-1', members: [member('coda', { head: sha('a') }), ...members] });
 
 // —— 成员运行与它的 PR ——
 // 凭据默认照现行成员流程带 ownerDecisions，确认没有留给用户决定的改动。
@@ -38,15 +38,13 @@ export function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
   for (const path of [bin, artifacts]) mkdirSync(path);
-  const files = { runs: {}, followers: {}, prs: {}, parents: {}, npm: {}, history: {}, actions: {} };
+  // 本次交付的运行记录：在哪个工作区、哪个环境里。工作区在宿主状态目录的 workspaces 下，与插件的状态目录（plugins/<插件>）同级。
+  const files = { runs: { [RUN]: { id: RUN, local: true, project: null, plugin: 'composer', workflow: 'deliver', state: 'running', spec: { workspace: 'workspace-1', environment: 'environment-1' }, status: {} } }, followers: {}, prs: {}, parents: {}, npm: {}, history: {}, actions: {} };
   const write = () => { for (const [name, value] of Object.entries(files)) writeFileSync(join(root, `${name}.json`), JSON.stringify(value)); };
   const read = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
   const tool = (name, body) => { writeFileSync(join(bin, name), `#!${process.execPath}\nconst { readFileSync, writeFileSync, appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst root = process.env.FIXTURE, args = process.argv.slice(2);\nconst load = n => JSON.parse(readFileSync(join(root, n + '.json'), 'utf8'));\nappendFileSync(join(root, 'calls'), JSON.stringify([${JSON.stringify(name)}, ...args, process.env.CODA_THREAD_ID ? 'with-thread' : 'no-thread']) + '\\n');\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   tool('coda', String.raw`
-if (args[0] === 'query') {
-  if (JSON.stringify(args) !== JSON.stringify(['query', 'coda/thread@1', 'thread-1', 'workspace'])) process.exit(2);
-  console.log(JSON.stringify(load('workspace'))); process.exit(0);
-}
+if (args[0] !== 'self') process.exit(2);
 const input = JSON.parse(args[2]);
 if (args[1] === 'node-history') { if (input.run !== process.env.GITHUB_RUN_ID) process.exit(1); console.log(JSON.stringify({ instances: load('history')[input.node] ?? [] })); }
 else if (args[1] === 'run') {
@@ -133,7 +131,7 @@ console.log(found);`);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root, GITHUB_RUN_ID: RUN,
     GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY,
     // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的插件设置与开工来历，落地台账写进自己的状态目录。
-    CODA_PLUGIN_SETTINGS: undefined, CODA_RUN_START: undefined, CODA_PLUGIN_STATE: join(root, 'state') };
+    CODA_PLUGIN_SETTINGS: undefined, CODA_RUN_START: undefined, CODA_PLUGIN_STATE: join(root, 'plugins', 'composer') };
   writeFileSync(join(root, 'calls'), '');
   // 照流程定义接线：sign-record 的 MEMBER 来自 sign-next，hook-done 的 MEMBER、HOOK 来自 hook-next 最近一次的输出；
   // 记录验收意见的 CARD 来自 device-card。
@@ -170,8 +168,10 @@ console.log(found);`);
     for (;;) {
       const next = run('sign-next').outputs;
       if (next.route !== 'joiners') { assert.equal(next.route, 'card'); break; }
-      const id = ledger().members.find(m => m.ready.projectId === next.project && m.ready.head === next.commit).id;
-      run('sign-record', { LIST: JSON.stringify(lists[id] ?? []), DIGEST: DIGEST('1') });
+      // project 与 instance 互斥：环境里的成员只带仓实例，其余只带项目。
+      const { ready: r, instanceId } = ledger().members.find(m => m.id === next.member);
+      assert.deepEqual([next.project, next.instance, next.commit], instanceId ? ['', instanceId, r.head] : [r.projectId, '', r.head]);
+      run('sign-record', { LIST: JSON.stringify(lists[next.member] ?? []), DIGEST: DIGEST('1') });
     }
     return run('sign-card').outputs;
   };

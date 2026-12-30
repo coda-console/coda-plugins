@@ -7,7 +7,7 @@
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "3.0.0",
+  "version": "4.0.0",
   "type": "module",
   "categories": [
     "工作流程"
@@ -22,13 +22,8 @@
     "coda/thread@1": [
       "read"
     ],
-    "coda/workflow-run@1": [
+    "coda/workflow-run@2": [
       "read"
-    ]
-  },
-  "optionalUses": {
-    "coda/thread@1": [
-      "workspace"
     ]
   },
   "license": "MIT",
@@ -48,11 +43,11 @@
     "prompts"
   ],
   "engines": {
-    "coda": 112
+    "coda": 114
   },
   "main": "main.mjs",
   "dependencies": {
-    "@coda-console/protocol": "6.107.0"
+    "@coda-console/protocol": "6.110.0"
   },
   "activationEvents": [
     "onStartupFinished"
@@ -235,6 +230,6 @@
         "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/target-branch.mjs\""
       }
     ],
-    "instructions": "合入目标分支走 Canon，自带核验门禁。workflow_run 带 confirm: true，message 写意图三段：为什么；做成什么样（编号，写在哪、看到什么）；不做不动。怎么做不写，变了重出卡。单仓 develop（title）；多仓入口 deliver（title、expected），成员照登记卡、不 confirm；多棒先开 intent，后续带它。有提交带 report"
+    "instructions": "合入目标分支走 Canon，自带核验门禁。workflow_run 带 confirm: true，message 写意图三段：为什么；做成什么样（编号，写在哪、看到什么）；不做不动。怎么做不写，变了重出卡。单仓 develop（title）；多仓环境 deliver（title、expected），成员照登记卡、不 confirm；多棒先开 intent，后续带它。有提交带 report"
   }
 }

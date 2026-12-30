@@ -7,9 +7,9 @@
     "symbol": "desktopcomputer",
     "color": "blue"
   },
-  "version": "1.0.1",
+  "version": "1.1.0",
   "engines": {
-    "coda": 6
+    "coda": 114
   },
   "categories": [
     "机器与资源"
@@ -23,14 +23,14 @@
           "type": "boolean",
           "order": 1,
           "default": false,
-          "description": "只在 macOS 上做：定时读 fseventsd 的内存占用，超过阈值就重启它（绕开 macOS 27 路径记录不再回收的问题）。重启需要本机免密 sudo killall fseventsd，没有时这次运行失败并写明要手动执行的命令。"
+          "description": "启用「文件事件服务守护」，关着时已挂的定时到点也不执行。只在 macOS 上做：定时读 fseventsd 的内存占用，超过阈值就重启它（绕开 macOS 27 路径记录不再回收的问题）。重启需要本机免密 sudo killall fseventsd，没有时这次运行失败并写明要手动执行的命令。"
         },
         "mac-maintenance.fseventsdSchedule": {
-          "title": "守护文件事件服务的周期",
+          "title": "守护文件事件服务的建议周期",
           "type": "string",
           "order": 2,
           "default": "R/PT10M",
-          "description": "多久检查一次 fseventsd 的占用：不占名额。ISO 8601 重复间隔，R/PT10M 是每 10 分钟一次，从 Coda 第一次登记这个周期起算；最短 5 分钟。"
+          "description": "给「文件事件服务守护」挂定时时的建议周期。ISO 8601 重复间隔，R/PT10M 是每 10 分钟一次，最短 5 分钟。已挂定时的周期在环境里那个「定时」实例上改，改这里不影响它。"
         },
         "mac-maintenance.fseventsdThresholdMB": {
           "title": "fseventsd 占用阈值（MB）",
