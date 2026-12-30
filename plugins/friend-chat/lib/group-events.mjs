@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { canonicalJson } from './canonical-json.mjs';
+import { invalidInput } from './envelope.mjs';
 import { REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, hasExactKeys, isExpiry, isRequestId, isX25519PublicKey, sealedRequestProblem } from './group-seal.mjs';
 
 export const GROUP_EVENT_KIND = 'friend-chat/group-event';
@@ -32,6 +33,7 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const isTime = value => Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE;
 const isTitle = value => typeof value === 'string' && value.length > 0 && value.isWellFormed()
   && (value.length <= MAX_TITLE || (value.length <= MAX_TITLE * 2 && [...value].length <= MAX_TITLE));
+const isMessageText = value => typeof value === 'string' && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= MAX_TEXT_BYTES;
 export const isGroupId = value => typeof value === 'string' && GROUP.test(value);
 
 export { canonicalJson };
@@ -85,8 +87,7 @@ export function groupEventProblem(record, group) {
     case 'profile': return isTitle(body.title) ? null : '群名不合法';
     case 'friend-request': return friendRequestProblem(record);
     case 'friend-invite': return friendInviteProblem(record);
-    default: return typeof body.text === 'string' && body.text.length > 0 && body.text.isWellFormed()
-      && Buffer.byteLength(body.text) <= MAX_TEXT_BYTES ? null : '正文不合法';
+    default: return isMessageText(body.text) ? null : '正文不合法';
   }
 }
 
@@ -110,6 +111,11 @@ function friendInviteProblem({ author, body }) {
   const { header } = body.envelope;
   return header.requestId === body.requestId && header.expectedAuthor === body.to && header.issuerAuthor === author && header.expires === body.expires
     ? null : '邀请封套的 header 与事件不符';
+}
+
+/** 代发前预检正文：与群消息的正文同一条规则，不合规抛 invalid_input。 */
+export function checkPlainText(text) {
+  if (!isMessageText(text)) throw invalidInput(`消息文本须为非空的合法 UTF-8 字符串，至多 ${MAX_TEXT_BYTES / 1024} KiB`);
 }
 
 /** 本机器的邻居快照记录 ID。 */

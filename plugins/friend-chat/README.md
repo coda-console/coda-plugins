@@ -19,9 +19,9 @@
 - **发**：`post` 的 `parts` 是按先后排好的文字与引用，写进签名消息。带引用时输入的 `text` 必须等于各段依次接起来的结果，引用写成 `@<title> · <machine>`（如 `@远程浏览器 · dickda1`，不含种类名）。对不上，或有不合格的引用（多余键、超长、写法不对），整条回 `invalid_input`，什么都不发。
 - **收**：合格的保留；不合格的丢掉，整条消息照收。原本带引用的消息，剩下的片段与 `text` 对不上时，`parts` 只给一段完整的 `text`。
 - **读**：`read` 带 `accept: ["reference"]` 才给引用片段；不带时，带引用的消息 `parts` 只给一段完整的 `text`（引用已写在里面）。不带引用的消息（含图片、语音等）照旧。
-- **群**：只能当提到。带 `target` 的引用发送回 `unsupported`。收到的引用先按完整格式校验，合格的去掉 `target`，不合格的丢掉；剩下的片段与 `text` 对不上时只给文字。
+- **群**：与单聊一样可以带 `target`，群友读到的就是发出时的样子。引用不带任何权限：谁能用，由持有那样东西的机器在使用时现查授权，本插件不判断也不提示。
 - **Agent 代发**（`friend-chat-send`）只有文字。
-- **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊与群里存的都是原件，升级后按新版重新解释：群里读得到原件带的引用（只当提到）；私聊里 0.6.x 收下时只存了文字的旧消息，升级后下一次同步从 Accord 账本补回原件，引用随之出现，补不回来的仍只有文字（见「本机投影」）。
+- **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊与群里存的都是原件，升级后按新版重新解释：群里读得到原件带的引用；私聊里 0.6.x 收下时只存了文字的旧消息，升级后下一次同步从 Accord 账本补回原件，引用随之出现，补不回来的仍只有文字（见「本机投影」）。
 
 ## 引用、@、撤回、回应（`lib/interactions.mjs`）
 
@@ -55,13 +55,15 @@
 
 ## Agent 代发（纯文本）
 
-两项能力给会话里的 Agent 用，不经客户端会话，也不读私聊正文：
+两项能力给会话里的 Agent 用，不经客户端会话，也不读消息正文。本插件发布的对话都能查、能发，两个人的和多人的走同一条路，不按人数区分：
 
-- `friend-chat-list`（`query` 可选）：经 `coda self list-sessions` 列出空间里各台机器上的好友对话（好友、机器、状态）。多条同名、同一好友在多台上或无匹配时，要先问用户，不要猜。
-- `friend-chat-send`（`record`、`text`；`record` 写记录 UUID、`coda://sessions/<UUID>` 或 `coda://coda.session/external/<UUID>`，不带参数）：先预检（目标须仍 `active`、文本合规），再发出。来源会话只认宿主给的 `CODA_THREAD_ID`，不在会话里运行一律拒绝。
-  - **默认弹确认卡**，逐字展示收件人、发件账号与机器和正文；用户可取消，取消不写授权、不发信。
-  - **免确认**只在勾选「本会话对该联系人免确认」后生效，按（会话、对话记录、发件身份、对端公钥）记在状态目录 `agent-send-grants.json`：换会话、换机器、换发件身份或对端公钥都回到弹卡。
-  - 发出前再核对一次目标仍可用、身份没变；用运行 ID 派生的稳定调用 ID 调 `post`，同一运行重来不会发两条。
+- `friend-chat-list`（`query` 可选）：经 `coda self list-sessions` 列出空间里各台机器上的好友对话。每条带标题、机器、状态、`sender`（发件身份 `{ id, name }`，已退群的记录里没有自己，为 `null`）与 `recipients`（其余的人 `[{ id, name }]`，按 `id` 排序）。`query` 匹配标题、任一收件人的名字与公钥、机器名、记录 ID。已退群、证书失效等不能发的照样列出并带原因。同名、同一段对话在多台机器上或无匹配时，要先问用户，不要猜。
+- `friend-chat-send`（`record`、`text`；`record` 写记录 UUID、`coda://sessions/<UUID>` 或 `coda://coda.session/external/<UUID>`，不带参数）：先预检（目标须仍 `active`；正文非空、合法 UTF-8、至多 16 KiB），再发出。来源会话只认宿主给的 `CODA_THREAD_ID`，不在会话里运行一律拒绝。
+  - **默认弹确认卡**，展示对话标题、发件账号与机器、逐行的全部收件人（名字与公钥）和正文；还没有别人的群写「暂时没有其他成员」，照样能发。用户可取消，取消不写授权、不发信。
+  - **标题是别人起的**：进卡片与提示文字前压成一行，换行、控制字符与双向文字控制符换成空格，反引号换成单引号；卡片上放在行内代码里，其中的 Markdown 不生效，也冒充不了别的字段。
+  - **放不进卡片就不发**：收件人名单超过 16384 个字，或正文全是空白，预检拒绝并说明原因；已有免确认授权的不弹卡，照发。
+  - **免确认**只在勾选「本会话对这个对话免确认」后生效，按（会话、对话记录、发件身份、全部收件人）记在状态目录 `agent-send-grants.json`：换会话、换机器、换发件身份，或收件人多一人、少一人都回到弹卡。
+  - 发出前再核对一次目标仍可用、发件身份与全部收件人都没变，变了就 `failed`，不发；用运行 ID 派生的稳定调用 ID 调 `post`，同一运行重来不会发两条。
   - 结果 `result`：`sent`（含 `messageId`、`cursor`）、`failed`（确定没发出，`effects=none`）、`cancelled`（用户取消）、`unknown`（失败信息没标明 `effects: none`、超时或回包异常，`effects=unknown`）。`unknown` 要先核对对话，不要换新请求重发。
 
 ## 消息：`friend-chat/event` 不可变信封
@@ -114,7 +116,7 @@
 - **群 ID**：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 JSON `{ author, machine, nonce }`) 的前 32 位 hex，`nonce` 是 16～64 位小写 hex；`machine` 只是建群那一刻的输入，之后不起作用。
 - **事件**：种类 `friend-chat/group-event`，记录 ID `<群 ID>/<哈希>`，哈希是规范化 JSON `{ author, kind, version, body }` 的 SHA-256（不含签名与证书），`version` 就是签名时间（毫秒），`body` 是 `{ v: 2, group, type, … }`。
 - **资格事件**，只有两种引用：`create`（`nonce`、`title`）；`admit`（`invitee`，只写人）；`join`（`admitHash`，引用邀请）；`leave`（`entryHash`，引用本人那次 `create` 或 `join`）。
-- **内容事件**：都带 `termHash`，引用本人这一期的 `create` 或 `join`。`text` 带 `text`（≤ 16 KiB），提到了东西时另带 `parts`（与私聊消息相同、有先后的片段，引用不带 `target`），可带 `replyTo`、`mentions`、`attachments`，撤回与回应带 `about`；`profile` 带 `title`。
+- **内容事件**：都带 `termHash`，引用本人这一期的 `create` 或 `join`。`text` 带 `text`（≤ 16 KiB），提到了东西时另带 `parts`（与私聊消息相同、有先后的片段，引用可带 `target`），可带 `replyTo`、`mentions`、`attachments`，撤回与回应带 `about`；`profile` 带 `title`。
 - **加好友事件**（`friend-request`、`friend-invite`）：同为内容事件，但不是聊天内容，不进会话消息与未读，只进只读索引。`friend-request` 恰带 `to`、`toMachineKey`、`requestId`（小写 UUIDv4）、`expires`（不晚于签发后 24 小时）、`sealedRequest`：申请人签的 `friend-chat/friend-invite-request` 原件，经 X25519 + HKDF-SHA256（`info` 为 `friend-chat/sealed-request/v1`）+ AES-256-GCM 封给目标的收件公钥，`{ v: 1, epk, salt, nonce, ciphertext, tag }`，附加认证数据绑定 `{ v: 1, group, termHash, requester, target, requestId, inboxPublicKey }`。`friend-invite` 恰带 `to`、`requestId`、`expires`、`envelope`：主仓的 EnvelopeV1 邀请封套，其 header 的 `requestId`、`expectedAuthor`、`issuerAuthor`、`expires` 须分别等于事件的 `requestId`、`to`、作者、`expires`。
 - **群籍**：一封邀请开出一期，本人任一台机器签 `join` 即入群（几台同时签也是同一期）；`leave` 只能本人签，结束本人开着的各期。每封邀请只用一次，所以退群前收到的另一封未用邀请退群后仍可用于重入。
 - **邀请的效力**：签发时须在籍（引擎把关）；验收时只要求邀请人有过有效入群，不看收到时他还在不在籍，所以各台收到的先后不同也得出同一份名单，他之后退群也不连坐。代价：退了群的人用改过的客户端仍签得出有效邀请，留到做「踢人」时一起处理。
@@ -206,9 +208,8 @@
 - **`status.state`**：在籍且本机个人证书有效为 `active`；已退群（原因「你已不在这个群里」）或证书过期暂不能签名为 `unreachable`，历史照读；已退群且本地没有过文本消息的不投影（有过就保留只读会话，不因历史发言此刻都被拉黑隐藏而撤下）。
 - **`status.head`** 取当前最后一条可见消息的游标，无可见消息时为 `null`。拉黑或退群封存使末条隐藏时，末尾随之改变。
 - **`read`**：消息游标是 `version/hash`。无游标取最新一页，`before` 取严格早于该位置的最新一页，`after` 取严格晚于该位置的最早一页。锚点被隐藏后仍能翻页。消息带 `sender`、`senderName`（退群者的历史发言也有名字）与 `parts`（带附件的见「收到的附件」），按当前拉黑名单过滤并跨空洞翻页；一页的字节预算（768 KiB）按最终返回的消息对象算，放不下时少给，至少一条，`more` 为 `true`。
-- **`post`**：与私聊一样收文字、引用与附件（引用不能带 `target`，见「引用片段」；附件见「发附件」）；同一个群的 `post` 一条接一条（落盘、发布 `head`、返回 `cursor` 做完下一条才开始），返回的 `cursor` 指向刚签出的消息。已退群或本机证书不能签名回 `invalid_state`（`effects: none`），不写入、不改 `head`。
+- **`post`**：与私聊一样收文字、引用与附件（引用可带 `target`，见「引用片段」；附件见「发附件」）；同一个群的 `post` 一条接一条（落盘、发布 `head`、返回 `cursor` 做完下一条才开始），返回的 `cursor` 指向刚签出的消息。已退群或本机证书不能签名回 `invalid_state`（`effects: none`），不写入、不改 `head`。
 - **`provideSessions` 关闭**：撤下私聊与群聊两类投影，群同步引擎与待处理邀请照常；重开后立即恢复。
-- **代发只服务私聊**：`friend-chat-list` / `friend-chat-send` 只认容器是本机个人身份、参与者恰好两人的记录，群容器（`…:groups`）、`grp:` key 与没有容器的记录一律不列、不可选，两人群也不例外。
 
 ## 群管理页（`view/`，视图 `groups`）
 

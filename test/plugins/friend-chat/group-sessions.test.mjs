@@ -45,7 +45,7 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
 });
 
 test('退群后：有历史的群会话转 unreachable 仍可读、不能发；没有历史的群会话撤下', async t => {
-  const { a, c, group } = await trio(t);
+  const { a, b, c, group } = await trio(t);
   const sent = await c.post(keyOf(c, group), { text: '我先说一句' });
   await until(has(a, group, '我先说一句'), 'A 收到');
   const { group: empty } = await a.engine.membership.createGroup({ title: '空群' });
@@ -60,6 +60,9 @@ test('退群后：有历史的群会话转 unreachable 仍可读、不能发；�
   assert.match(left.status.reason, /不在这个群/);
   assert.equal(left.status.head, sent.message.cursor);
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
+  const { id } = left, one = (await c.self('list-sessions')).sessions.find(session => session.recordId === id);
+  assert.deepEqual([one.title, one.sender, one.recipients.map(person => person.id), one.state], ['小组', null, [a.root, b.root].sort(), 'unreachable'], '代发查询列得出');
+  await rejects(c.self('resolve-session', { record: id, requireActive: true }), 'invalid_state');
   await rejects(c.post(keyOf(c, group), { text: '走了还说' }), 'invalid_state');
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
   assert.equal((await sessionOf(c, group)).status.head, sent.message.cursor, '拒发不改 head');

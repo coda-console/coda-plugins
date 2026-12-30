@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EVENT_KIND, MAX_ATTACHMENT_BYTES, attachmentContent, buildMessageEvent, checkPlainText, cleanAttachments, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
+import { EVENT_KIND, MAX_ATTACHMENT_BYTES, attachmentContent, buildMessageEvent, cleanAttachments, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { newAjv } from '@coda-console/protocol/validate';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
@@ -212,17 +212,6 @@ test('字符串长度上限按 Unicode 码点计，与 JSON Schema maxLength 一
   assert.equal(reaction(emoji(2049)), 'invalid');
   assert.equal(buildMessageEvent({ conv, id: 'm1', sentAt: 0, text: 'x', parts: [image({ name: emoji(1024) })] }).body.parts.length, 1);
   assert.throws(() => buildMessageEvent({ conv, id: 'm1', sentAt: 0, text: 'x', parts: [image({ name: emoji(1025) })] }), { code: 'invalid_input' });
-});
-
-test('checkPlainText 与 buildMessageEvent 同一套规则：空串、非法代理项、超 60,000 字节事件体', () => {
-  checkPlainText('你好', conv);
-  for (const text of ['', undefined, 5, 'a\ud800']) assert.throws(() => checkPlainText(text, conv), { code: 'invalid_input', effects: 'none' });
-  // 事件体含外壳，刚好超限与刚好不超限都与真实构造一致。
-  const fits = n => { try { buildMessageEvent({ conv, id: '00000000-0000-5000-8000-000000000000', sentAt: Date.now(), text: 'a'.repeat(n) }); return true; } catch { return false; } };
-  let n = 1000;
-  while (fits(n)) n++;
-  checkPlainText('a'.repeat(n - 1), conv);
-  assert.throws(() => checkPlainText('a'.repeat(n), conv), { code: 'invalid_input', effects: 'none' });
 });
 
 const attachment = extra => ({ type: 'image', name: 'IMG_0412.jpg', size: 3145728, sha256: 'a'.repeat(64), ...extra });

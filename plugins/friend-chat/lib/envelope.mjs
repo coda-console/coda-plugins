@@ -102,11 +102,8 @@ export function outgoingParts(text, parts) {
   return clean;
 }
 
-/** 群消息读给要引用的一方的片段：引用按完整格式校验后去掉 target，只当提到；剩下的与正文对不上就只给文字。 */
-export function groupParts(text, parts) {
-  const mentioned = cleanParts(parts).filter(part => part.type === 'text' || part.type === 'reference').map(({ target, ...part }) => part);
-  return matched(text, mentioned);
-}
+/** 群消息读给要引用的一方的片段：引用按完整格式校验，不合格的丢掉；剩下的与正文对不上就只给文字。 */
+export const groupParts = (text, parts) => matched(text, cleanParts(parts).filter(part => part.type === 'text' || part.type === 'reference'));
 
 // ---- 互动：引用、提及随普通消息签名；撤回、回应各签一条，单聊、群聊只在装法上不同（读的时候怎么解释见 interactions.mjs）----
 /** 允许的表情。 */
@@ -236,12 +233,6 @@ function event({ conv, id, sentAt }, type, content) {
   const body = { v: 1, conv, id, type, sentAt, ...content };
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalidInput('消息太大');
   return { recordId: `${conv}/${id}`, body };
-}
-
-// 发送前预检纯文本（与 post 一致：非空、合法 UTF-8、事件体积上限）；占位事件 ID 与真实的等长，不合规抛 invalid_input。
-const SAMPLE_ID = '00000000-0000-5000-8000-000000000000';
-export function checkPlainText(text, conv, sentAt = Date.now()) {
-  buildMessageEvent({ conv, id: SAMPLE_ID, sentAt, text });
 }
 
 // 变更目标写成 `<作者>/<eventId>`；不含 `/` 的裸 eventId 指作者自己的消息。

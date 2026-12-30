@@ -53,7 +53,7 @@
         "frame": "document"
       }
     ],
-    "instructions": "代发好友纯文本私信：先 workflow_run friend-chat-list（query 可选）找目标，同名、多条或无匹配先问用户；再 friend-chat-send，给 record 与 text，默认弹确认卡。result 为 unknown 时先请用户核对对话，勿盲目重发。",
+    "instructions": "代用户在好友对话里发纯文本消息：先 workflow_run friend-chat-list（query 可选）找目标对话，同名、多条或无匹配先问用户；再 friend-chat-send，给 record 与 text，默认弹确认卡。result 为 unknown 时先请用户核对对话，勿盲目重发。",
     "configuration": {
       "title": "好友对话",
       "properties": {

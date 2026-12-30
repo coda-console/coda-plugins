@@ -69,22 +69,6 @@ function eventIdOf(callId) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-// 一条会话记录是不是好友单聊：远端条目没有 key，身份只能从随记录共享的参与者与容器元数据里读。
-function dmOf(entry) {
-  if (entry.plugin !== PLUGIN) return null;
-  const people = (entry.status?.participants ?? []).filter(one => one?.kind === 'person');
-  const [sender, peer] = [people.find(one => one.self === true), people.find(one => one.self !== true)];
-  if (people.length !== 2 || !sender || !peer || !isAuthor(sender.id) || !isAuthor(peer.id) || sender.id === peer.id) return null;
-  // 单聊的容器就是本机身份；群容器（`${root}:groups`）与没有容器的记录都不是单聊，两人群也不例外。
-  if (entry.spec?.container?.id !== sender.id) return null;
-  if (entry.key !== undefined) {
-    const parsed = parseKey(entry.key);
-    if (parsed?.root !== sender.id || parsed.peer !== peer.id) return null;
-  }
-  const person = one => ({ id: one.id, name: one.name ?? one.id });
-  return { sender: person(sender), peer: person(peer) };
-}
-
 /** `coda`：插件宿主；`clock`：`{ now, setTimer, clearTimer }`，测试注入；`groups`：群引擎（group-engine.mjs），群会话与单聊由这里统一投影。 */
 export async function startService(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, groups = null } = {}) {
   const stateDir = coda.plugin.state;
@@ -442,13 +426,12 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     return storeOf(parsed.root).readMessages(conv, input, pointerIn(parsed.root, conv));
   }
 
-  // 群里发文字、附件（`media`，见 outgoingMedia）、只当提到的引用（不带 target）与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
+  // 群里发文字、附件（`media`，见 outgoingMedia）、引用与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
   // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
     const call = eventIdOf(ctx.id), before = await groups.messages.postedMessage(group, call);
     if (before) return { message: before };
     const parts = media ? [] : outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
-    if (parts.some(part => part.target)) throw coda.error('unsupported', '群里还不能把东西给大家用，只能提到', { effects: 'none' });
     const { active } = await groups.membership.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
@@ -545,26 +528,26 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       'content-type': 'image/png', 'content-length': String(png.length), 'cache-control': 'private, max-age=31536000, immutable' } });
   }
 
-  // 空间里的好友对话记录（只看记录元数据，不读私聊正文）：本插件发布、key 合法的单聊。
+  // 空间里本插件发布的对话记录（只看记录元数据，不读消息正文）。已退群的记录里没有自己，sender 为 null。
   async function sessionViews() {
     const [entries, machines] = await Promise.all([coda.list(SESSION, { scope: 'available' }), coda.list(MACHINE).catch(() => [])]);
     const names = new Map(machines.map(machine => [machine.owner, machine.spec?.name]));
-    return entries.flatMap(entry => {
-      const dm = dmOf(entry);
-      if (!dm) return [];
-      return [{
-        recordId: entry.id, address: `coda://sessions/${entry.id}`, title: entry.spec?.title ?? '',
+    return entries.filter(entry => entry.plugin === PLUGIN).map(entry => {
+      const { participants, state, reason = null } = entry.status, person = ({ id, name }) => ({ id, name }), self = participants.find(one => one.self);
+      return {
+        recordId: entry.id, address: `coda://sessions/${entry.id}`, title: entry.spec.title,
         machineId: entry.owner, machineName: names.get(entry.owner) || (entry.local ? '本机' : entry.location || entry.owner),
-        sender: dm.sender, peer: dm.peer,
-        state: entry.status?.state, reason: entry.status?.reason ?? null,
-      }];
+        sender: self ? person(self) : null,
+        recipients: participants.filter(one => !one.self).map(person).sort((a, b) => (a.id < b.id ? -1 : 1)),
+        state, reason,
+      };
     });
   }
 
   async function listSessions(input) {
     const query = typeof input?.query === 'string' ? input.query.trim().toLowerCase() : '';
     const sessions = (await sessionViews())
-      .filter(one => !query || [one.title, one.peer.name, one.peer.id, one.machineName, one.recordId].some(text => text.toLowerCase().includes(query)))
+      .filter(one => !query || [one.title, ...one.recipients.flatMap(({ id, name }) => [name, id]), one.machineName, one.recordId].some(text => text.toLowerCase().includes(query)))
       .sort((a, b) => (b.state === 'active') - (a.state === 'active') || a.title.localeCompare(b.title) || a.machineName.localeCompare(b.machineName));
     return { sessions };
   }

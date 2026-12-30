@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { eventHash, eventId, groupEventProblem, neighborsProblem, qualification } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { checkPlainText, eventHash, eventId, groupEventProblem, MAX_TEXT_BYTES, neighborsProblem, qualification } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { generateX25519KeyPair, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { GROUP, KA, KB, KC, MA, MB, NONCE, T0, actor, chain } from './group-fixtures.mjs';
 
@@ -19,6 +19,15 @@ test('同一份事件换证书或字段顺序仍指向同一记录，改正文�
   assert.equal(eventId({ ...text, body: reordered, sig: '另签', cert: { key: MB } }), text.id);
   assert.notEqual(eventId({ ...text, version: text.version + 1 }), text.id);
   assert.notEqual(eventId(changeBody(text, { text: '改了正文' })), text.id);
+});
+
+test('checkPlainText 与群消息正文同一条规则：非空、合法 UTF-8、至多 16 KiB（按字节）', () => {
+  const most = '字'.repeat(Math.floor(MAX_TEXT_BYTES / 3)) + 'a'.repeat(MAX_TEXT_BYTES % 3);
+  for (const [value, ok] of [['你好', true], [most, true], [most + 'a', false], ['', false], [undefined, false], [5, false], ['a\ud800', false]]) {
+    assert.equal(groupEventProblem(changeBody(text, { text: value }), GROUP), ok ? null : '正文不合法');
+    if (ok) checkPlainText(value);
+    else assert.throws(() => checkPlainText(value), { code: 'invalid_input', effects: 'none' });
+  }
 });
 
 const requestId = 'aaaaaaaa-2222-4333-8444-555555555555';

@@ -1,8 +1,8 @@
 // 真正发出：先复核目标没变，再用稳定的调用 ID 调跨机 post。只有明确未发出才报 failed，其余不确定一律 unknown。
 import { createHash } from 'node:crypto';
-import { failureOf, resolveSession, runCoda, writeOutputs } from '../lib/step.mjs';
+import { failureOf, recipientIdsOf, resolveSession, runCoda, writeOutputs } from '../lib/step.mjs';
 
-const { CODA_THREAD_ID: threadId, EXPECTED_THREAD_ID: expectedThreadId, RECORD_ID: recordId = '', SENDER_ID: senderId, PEER_ID: peerId, TITLE: title = '', MACHINE: machine = '', GITHUB_RUN_ID: runId } = process.env;
+const { CODA_THREAD_ID: threadId, EXPECTED_THREAD_ID: expectedThreadId, RECORD_ID: recordId = '', SENDER_ID: senderId, RECIPIENT_IDS: recipientIds = '', TITLE: title = '', MACHINE: machine = '', GITHUB_RUN_ID: runId } = process.env;
 // 正文经 FEEL 对象的 JSON 传入，不被环境变量截断。
 const text = JSON.parse(process.env.PAYLOAD).text ?? '';
 const base = { recordId, title, machine, messageId: '', cursor: '' };
@@ -25,7 +25,7 @@ function main() {
   if (!runId) return failed('缺少运行 ID（GITHUB_RUN_ID），无法保证不重复发送');
   const { session, error } = resolveSession({ record: recordId, requireActive: true });
   if (error) return failed(`发送前复核失败：${error}`);
-  if (session.state !== 'active' || session.sender.id !== senderId || session.peer.id !== peerId) return failed('发送前复核失败：这段对话已不可用，或发件身份、收件人已变化，请重新查找并确认');
+  if (session.state !== 'active' || session.sender.id !== senderId || recipientIdsOf(session) !== recipientIds) return failed('发送前复核失败：这段对话已不可用，或发件身份、收件人已变化，请重新查找并确认');
 
   const ended = runCoda(['call', 'coda/session@1', recordId, 'post', JSON.stringify({ text }), '--id', callId()], 120_000);
   if (ended.code === 0) {

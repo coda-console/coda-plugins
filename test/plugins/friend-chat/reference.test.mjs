@@ -136,7 +136,7 @@ test('0.6.2 只存下文字的消息：升级后从账本补回原件，读得�
   assert.equal((await stat(file)).ino, ino);
 });
 
-test('群：带 target 的引用发送被拒；只当提到的引用群友收得到，带 accept 才给片段', async t => {
+test('群：引用可以带 target，群友读得到原样，带 accept 才给片段；不合格的丢掉', async t => {
   const net = groupNetwork(t);
   const [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true })));
   net.befriend(a, b);
@@ -145,9 +145,8 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   const key = node => `${node.root}:${group}`;
   for (const node of [a, b]) await until(async () => (await node.sessions())[key(node)]?.status.participants.length === 2, `${node.name} 投影出群会话`);
 
-  const written = `${WRITTEN}，试试`, parts = [text('给你用 '), BROWSER, text('，试试')];
-  await assert.rejects(a.post(key(a), { text: WRITTEN, parts: [text('给你用 '), GIVEN] }), { code: 'unsupported', effects: 'none' });
-  await assert.rejects(a.post(key(a), { text: WRITTEN, parts: [text('给你用 '), { ...BROWSER, grant: 'g1' }] }), { code: 'invalid_input', effects: 'none' });
+  const written = `${WRITTEN}，试试`, parts = [text('给你用 '), GIVEN, text('，试试')];
+  await assert.rejects(a.post(key(a), { text: WRITTEN, parts: [text('给你用 '), { ...GIVEN, grant: 'g1' }] }), { code: 'invalid_input', effects: 'none' });
   await assert.rejects(a.post(key(a), { text: WRITTEN, parts }), { code: 'invalid_input', effects: 'none' });
   assert.deepEqual(await a.engine.messages.readMessages(group), { messages: [], cursor: null, more: false });
 
@@ -158,12 +157,12 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   assert.deepEqual(shown(plain), [[written, [text(written)]]]);
   oldReadable(plain);
 
-  // 绕过发送检查的签名原件：好 target 去掉后当提到；坏 target 的那段丢掉、与正文对不上只给文字；
+  // 绕过发送检查的签名原件：不带 target 的照给；坏 target 的那段丢掉、与正文对不上只给文字；
   // 丢掉后仍对得上的照给；对不上的、parts 不是数组的只给文字。
   const forged = [
-    [WRITTEN, [text('给你用 '), GIVEN]],
+    [WRITTEN, [text('给你用 '), BROWSER]],
     [WRITTEN, [text('给你用 '), { ...GIVEN, target: { ...TARGET, kind: '不是协议名' } }]],
-    [WRITTEN, [null, text('给你用 '), BROWSER, { ...BROWSER, grant: 'g1' }]],
+    [WRITTEN, [null, text('给你用 '), GIVEN, { ...BROWSER, grant: 'g1' }]],
     ['乱写', [text('给你用 '), BROWSER]],
     ['不是数组', { type: 'reference' }],
   ];
@@ -172,7 +171,7 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   assert.deepEqual(shown(await b.read(key(b), { after: plain.cursor, ...ACCEPT })), [
     [WRITTEN, [text('给你用 '), BROWSER]],
     [WRITTEN, [text(WRITTEN)]],
-    [WRITTEN, [text('给你用 '), BROWSER]],
+    [WRITTEN, [text('给你用 '), GIVEN]],
     ['乱写', [text('乱写')]],
     ['不是数组', [text('不是数组')]],
   ]);
