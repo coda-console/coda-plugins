@@ -2,7 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const INSTRUCTIONS = '合入默认分支前，每需求 workflow_run 带 confirm: true，message 写需求，开工再改。多仓环境均从入口开 deliver，inputs 给 title、environmentMode（小修 simple，监督 develop）、expected（目录空格分隔）；成员带 delivery 不再确认。单仓用 simple 或 develop（给 title）。';
+export const INSTRUCTIONS = '合入默认分支前，每需求 workflow_run 带 confirm: true，message 写需求，开工再改。多仓环境在会话里开 deliver（仓不分主次），inputs 给 title、environmentMode（小修 simple，监督 develop）、expected（相对工作区根的挂载路径，空格分隔）；成员带 delivery 不再确认。单仓用 simple 或 develop（给 title）。';
 
 // 设置没给或读不出都按默认启用。
 export function instructions(raw = '') {

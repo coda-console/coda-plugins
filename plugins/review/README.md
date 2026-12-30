@@ -103,6 +103,8 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 5.5.3 简易开发（`simple`）交出的 `memberReady` v1 去掉了需求交付未使用的 `lane` 字段。推送和开 PR 仍使用原分支。
 
+5.10.0 改用流程协议 `coda/workflow@2` 与 `coda/workflow-run@2`。「清理人用验收实例」（`review-clean-acceptance`）不再属于某个仓，每台机器一条，周期不变；`coda self run` 对不带仓的运行答 `project: null`。本版起需要插件 API Level 114，更早的 Coda 不会装上这一版。
+
 5.9.0 简易开发向需求交付另报当前提交的放行评审凭据。需 composer 15.5.0 起的交付流程才能使用「预授权（允许主 Agent 带问题放行）」。已开工的流程继续使用原插件副本。
 
 5.8.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增字段 `ownerDecisions`，带上各项目检查报出的留给用户本人决定的改动和说不清的原因（见「memberReady」）。`coda self run` 的回答另带运行检查的提交 `commit` 与结束输出 `outputs`。需求交付怎么用它见 composer 插件 README 的「需求交付流程」。
@@ -330,7 +332,7 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 
 - `prepare` 接收 `ownerRunId`、`runAttempt`、可选 `stageId`、`heads: [{repo, sha}]` 和 `targets`。每个目标填写 `itemId`、`platform`（mac 或 ios）、`slug`、`name`、`targetLabel`、`build.artifact` 绝对路径和 `guidePlan: {landing, action}`。可提供 `build.templateApp`，省略时由 CLI 构建。验收客户端时 Mac 模板还须提供产物的 `build.clientCommit`。iOS 指定 `udid`，可传 `lanHost`。远端 Mac 指定 `sshHost`，可传 `remoteNode`。`deviceGroup` 可选，省略或为 `null` 时不取物理设备锁。同一运行、同一阶段的相同计划复用活跃台账，重试时保留首次建账的 `runAttempt` 和实例 ID。返回 `needsReclaim` 时先对 `previous` 执行 `down`。
 - `up`、`projectCard` 和 `down` 都用上一步返回的 `ownerRunId`、`stageId`（如有）和 `roundId` 定位。脚本从本机托管的 coda-client 和 coda 调用 CLI。仅可信配置可用 `CODA_ACCEPTANCE_CLIENT_DIR`、`CODA_ACCEPTANCE_BACKEND_DIR` 指定仓根。默认关闭出口。可在计划里声明私网 HTTP 地址 `egress.allowControl`，或用 `network: {host, targetIds}` 启用临时控制面（省略 targetIds 时供全部目标使用）。`egress.modelEnvConfigured` 为真时由本机 `CODA_ACCEPTANCE_MODEL_ENV_FILE` 指向模型环境文件，禁止在计划中传密钥。
-- `review-clean-acceptance` 每台机器每 30 分钟运行一次 `sweep`。只清理本插件 `CODA_PLUGIN_STATE/constructed-acceptance/` 下已开始回收或宿主确认运行已结束的实例。iOS 待卸载会保留台账和重试参数，重连原设备后自动补卸载。调用 `sweep({ acquireDeviceLock })` 时可传入 `(deviceGroup, run) => …`，在锁内执行并返回 `run()` 的结果。
+- `review-clean-acceptance` 不属于任何仓，每台机器每 30 分钟运行一次 `sweep`。只清理本插件 `CODA_PLUGIN_STATE/constructed-acceptance/` 下已开始回收或宿主确认运行已结束的实例。iOS 待卸载会保留台账和重试参数，重连原设备后自动补卸载。调用 `sweep({ acquireDeviceLock })` 时可传入 `(deviceGroup, run) => …`，在锁内执行并返回 `run()` 的结果。
 
 ## 反思开发
 

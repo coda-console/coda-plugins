@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixture, member, ready, snapshot, sha, NO_ENVIRONMENT } from './deliver-harness.mjs';
 
-const clean = (name, overrides) => member(name, { disposition: 'unchanged', treeChanged: false, head: sha('f'), ...overrides });
-const workspace = (...members) => ({ ...snapshot(), members: [clean('coda', { mapping: 'entry' }), ...members] });
+const clean = (name, overrides) => member(name, { state: 'unchanged', treeChanged: false, head: sha('f'), ...overrides });
+const workspace = (...members) => ({ ...snapshot(), members: [clean('coda'), ...members] });
 const setup = (t, mode = 'simple', extra = {}) => {
   const f = fixture(t);
   f.run('init', { MODE: mode, TITLE: '桌宠', GOAL: '优化', EXPECTED: 'plugins', ...extra });
@@ -15,9 +15,9 @@ const setup = (t, mode = 'simple', extra = {}) => {
 const pr = (name, head, other) => ready('run-' + name, { project: 'p-' + name, repo: 'github.com/acme/' + name, head, ...other });
 
 // 同一工作区的上一单：工作分支还在原提交，目标分支 squash 后又前进了一次。
-function previousDelivery(f) {
-  const cwd = join(f.root, 'plugins');
-  mkdirSync(cwd);
+function previousDelivery(f, mount = 'plugins') {
+  const cwd = join(f.root, 'workspaces', 'workspace-1', mount);
+  mkdirSync(cwd, { recursive: true });
   const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
@@ -33,10 +33,9 @@ function previousDelivery(f) {
   git('switch', '-qc', 'main', squash);
   git('update-ref', 'refs/remotes/origin/main', commit('later'));
   git('switch', '-q', 'work');
-  f.files.workspace = { state: 'ready', path: f.root, project: { id: 'p-coda', name: 'coda' }, members: ['coda', 'plugins', 'backend'] };
   f.files.mergedPulls = {};
   f.files.comparisons = { [`repos/acme/plugins/compare/${squash}...refs%2Fheads%2Fmain?per_page=1`]: squash };
-  return { old: member('plugins', { frozenCommit, head }), git, commit, squash };
+  return { old: member(mount, { repo: 'github.com/acme/plugins', projectId: 'p-plugins', frozenCommit, head }), git, commit, squash, cwd };
 }
 
 test('上一单 plugins 已合入，下一单只交 backend，不需回退或重新登记 plugins', t => {
@@ -83,7 +82,7 @@ test('开工后另有新提交，必须重新核对并覆盖它，即使刚好�
   f.scope('backend');
   assert.equal(f.register(backend.runId).route, 'collect');
   assert.ok(f.context().includes('plugins ' + next.head));
-  const reverted = { ...old, head: commit('frozen'), treeChanged: false, disposition: 'no-net-change' };
+  const reverted = { ...old, head: commit('frozen'), treeChanged: false, delivery: { state: 'no-net-change', reasons: [] } };
   f.discover(workspace(reverted, member('backend')));
   assert.equal(f.register(backend.runId).route, 'collect');
   f.scope('backend plugins');
@@ -95,10 +94,11 @@ test('阻塞、改映射、换分支均不能沿用旧提交的核实结果', t 
   const f = setup(t), { old } = previousDelivery(f);
   f.discover(workspace(old));
   for (const change of [
-    { dirty: true, reasons: ['DIRTY'], disposition: 'blocked' },
-    { branch: 'other', reasons: ['WRONG_BRANCH'], disposition: 'blocked' },
-    { mapping: 'missing', projectId: null, candidates: [], reasons: ['NO_PROJECT'], disposition: 'blocked' },
-    { projectId: 'new-id', candidates: [{ id: 'new-id', name: 'plugins' }] },
+    { dirty: true, delivery: { reasons: ['DIRTY'], state: 'blocked' } },
+    { branch: 'other', delivery: { reasons: ['WRONG_BRANCH'], state: 'blocked' } },
+    { projectId: null, delivery: { reasons: ['NO_PROJECT'], state: 'blocked' } },
+    { repo: null, delivery: { reasons: ['NO_REMOTE'], state: 'blocked' } },
+    { projectId: 'new-id' },
     { baseRef: 'release' },
     {},
   ]) {
@@ -179,7 +179,7 @@ test('简易开发只交接已核对的准确提交，入口仓也能单独交�
   f.discover(snapshot());
   f.scope('coda');
   const a = f.add(ready('simple-1'));
-  f.discover({ ...snapshot(), members: [member('coda', { mapping: 'entry', head: sha('2') })] });
+  f.discover({ ...snapshot(), members: [member('coda', { head: sha('2') })] });
   assert.equal(f.register(a.runId).route, 'collect');
   f.discover(snapshot());
   assert.equal(f.register(a.runId).route, 'sign');
@@ -204,7 +204,7 @@ test('环境缺失不降级，脏目录不交接，未确认的预存改动不�
   f.files.history.discover = NO_ENVIRONMENT;
   f.run('plain');
   assert.equal(f.answer('register',{ choice:'none' }).route,'collect');
-  f.discover(workspace(member('plugins',{ dirty:true, disposition:'blocked',reasons:['DIRTY'] }),member('other')));
+  f.discover(workspace(member('plugins',{ dirty:true, state:'blocked',reasons:['DIRTY'] }),member('other')));
   f.scope('plugins');
   assert.match(f.context(),/首次扫描已有改动或阻塞：plugins、other/);
   assert.match(f.context(),/无法交接/);
@@ -279,7 +279,7 @@ test('从干净起点开工：第 2 波把内容撤回到冻结时的样子，�
   f.discover(workspace(member('plugins')));
   deliver(pr('plugins', sha('1')));
 
-  const reverted = member('plugins', { head: sha('2'), treeChanged: false, disposition: 'no-net-change' });
+  const reverted = member('plugins', { head: sha('2'), treeChanged: false, state: 'no-net-change' });
   f.discover(workspace(reverted));
   assert.equal(complete(), 'collect');
   assert.ok(f.context().includes(`环境里还有待交付或被阻塞的改动：plugins ${sha('2')}`));
@@ -295,7 +295,7 @@ test('从干净起点开工：第 2 波把内容撤回到冻结时的样子，�
 for (const mode of ['develop', '']) for (const via of ['C', 'H1']) test(`${mode ? '监督开发' : '手动交付'}：冻结工作树停在原有的同树提交 C，独立分支合并后不算待交付；从 ${via} 再提交撤回才算`, t => {
   const C = sha('c'), H1 = sha('1'), H2 = sha('2'), M1 = sha('6');
   const f = setup(t, mode, { CONTINUOUS: 'true' }), ledgerPath = join(f.artifacts, 'deliver.json');
-  const at = (head, over = { treeChanged: false, disposition: 'no-net-change' }) => f.discover(workspace(member('plugins', { head, ...over }), clean('backend')));
+  const at = (head, over = { treeChanged: false, state: 'no-net-change' }) => f.discover(workspace(member('plugins', { head, ...over }), clean('backend')));
   const complete = () => f.answer('register', { choice: 'complete' }).route;
   const pending = head => {
     assert.equal(complete(), 'collect');
@@ -326,7 +326,7 @@ for (const mode of ['develop', '']) for (const via of ['C', 'H1']) test(`${mode 
 
   if (via === 'H1') {
     at(H1, {});
-    assert.match(f.context(), mode ? /本交付已合并且没有新改动：plugins/ : /冻结环境里没有待交付的改动/);
+    assert.match(f.context(), mode ? /本交付已合并且没有新改动：plugins/ : /工作区里没有待交付的改动/);
   }
   at(H2);
   pending(H2);

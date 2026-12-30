@@ -61,14 +61,21 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
   assert.equal(route('acceptance-route', { acceptance: { route: 'passed' } }), 'sign-next');
 });
 
-test('签署按成员逐个调用 hook-joiners（项目、head、merged），不超过 12 项进单张批准卡，超过先逐仓配置', async () => {
+test('签署按成员逐个调用 hook-joiners（仓实例或项目、head、merged），不超过 12 项进单张批准卡，超过先逐仓配置', async () => {
   const { nodes, params, route } = await load();
-  assert.equal(route('sign-gate', { 'sign-next': { route: 'joiners' } }), 'joiners');
-  assert.equal(route('sign-gate', { 'sign-next': { route: 'card' } }), 'sign-card');
-  assert.equal(route('sign-gate', { 'sign-next': { route: 'collect' } }), 'context');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'joiners', instance: '', project: 'p-coda' } }), 'joiners');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'joiners', instance: 'i-coda', project: '' } }), 'joiners-instance');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'card', instance: '' } }), 'sign-card');
+  assert.equal(route('sign-gate', { 'sign-next': { route: 'collect', instance: '' } }), 'context');
   assert.equal(nodes.joiners.action, 'hook-joiners');
   assert.deepEqual(params('joiners'), { project: '=sign-next.project', commit: '=sign-next.commit', hook: 'merged' });
-  assert.equal(route('joiners'), 'sign-record');
+  assert.equal(nodes['joiners-instance'].action, 'hook-joiners');
+  assert.deepEqual(params('joiners-instance'), { instance: '=sign-next.instance', commit: '=sign-next.commit', hook: 'merged' });
+  for (const id of ['joiners', 'joiners-instance']) assert.equal(route(id), 'sign-record');
+  // 记的是刚跑过的那一个节点的结果：另一个可能还留着上一个成员的。
+  const recorded = instance => ['LIST', 'DIGEST'].map(name => evaluateTyped(envOf(nodes, 'sign-record')[name].slice(1), { 'sign-next': { instance },
+    joiners: { list: 'p', optionsDigest: 'p1' }, 'joiners-instance': { list: 'i', optionsDigest: 'i1' } }));
+  assert.deepEqual([recorded(''), recorded('i-coda')], [['p', 'p1'], ['i', 'i1']]);
   assert.equal(route('sign-record'), 'sign-next');
   assert.equal(route('card-gate', { 'sign-card': { route: 'approve' } }), 'approve');
   assert.equal(route('card-gate', { 'sign-card': { route: 'configure' } }), 'configure-next');
@@ -94,19 +101,29 @@ test('签署按成员逐个调用 hook-joiners（项目、head、merged），不
   assert.ok(!xml.includes('fill'), '没有批准后补字');
 });
 
-test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提交、only、expectedOptions、inputs；失败经重列选项判断 binding_conflict', async () => {
+test('逐仓合并与合并后流程：run-workflows 带仓实例或项目、真实合并提交、only、expectedOptions、inputs；失败经重列选项判断 binding_conflict', async () => {
   const { nodes, params, route, boundary } = await load();
   for (const [value, target] of [['hooks', 'hook-next'], ['collect', 'context'], ['cleanup', 'acceptance-cleanup'], ['reconcile', 'reconcile'], ['release', 'release-ask']]) assert.equal(route('after-merge', { merge: { route: value } }), target);
-  for (const [value, target] of [['run', 'run-hook'], ['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['cleanup', 'acceptance-cleanup']]) assert.equal(route('hook-gate', { 'hook-next': { route: value } }), target);
+  for (const [value, target] of [['merge', 'merge'], ['release', 'release-ask'], ['sign', 'sign-next'], ['acceptance', 'acceptance-heads'], ['done', 'summary'], ['cleanup', 'acceptance-cleanup']]) assert.equal(route('hook-gate', { 'hook-next': { route: value, instance: '' } }), target);
+  for (const [instance, target] of [['', 'run-hook'], ['i-coda', 'run-instance-hook']]) assert.equal(route('hook-gate', { 'hook-next': { route: 'run', instance } }), target);
   assert.equal(nodes['run-hook'].action, 'run-workflows');
   assert.deepEqual(params('run-hook'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged', only: '=hook-next.only', expectedOptions: '=hook-next.expected', inputs: '=hook-next.inputs' });
-  assert.equal(route('run-hook'), 'hook-done');
+  const { project, ...same } = params('run-hook');
+  assert.equal(nodes['run-instance-hook'].action, 'run-workflows');
+  assert.deepEqual(params('run-instance-hook'), { instance: '=hook-next.instance', ...same });
+  for (const id of ['run-hook', 'run-instance-hook']) assert.equal(route(id), 'hook-done');
+  const picked = (id, name, instance, context) => evaluateTyped(envOf(nodes, id)[name].slice(1), { 'hook-next': { instance }, ...context });
+  const runs = { 'run-hook': { runs: 'p' }, 'run-instance-hook': { runs: 'i' } };
+  assert.deepEqual([picked('hook-done', 'RUNS', '', runs), picked('hook-done', 'RUNS', 'i-coda', runs)], ['p', 'i']);
   // 失败先记下原始错误与子运行，只有 binding_conflict 才重列选项；重列失败也交回主 Agent。
-  assert.equal(route(boundary('run-hook').id), 'hook-error');
-  assert.equal(route('hook-error-gate', { 'hook-error': { route: 'rebind' } }), 'hook-check');
-  assert.equal(route('hook-error-gate', { 'hook-error': { route: 'failed' } }), 'hook-stuck');
+  for (const id of ['run-hook', 'run-instance-hook']) assert.equal(route(boundary(id).id), 'hook-error');
+  for (const [instance, target] of [['', 'hook-check'], ['i-coda', 'hook-check-instance']]) assert.equal(route('hook-error-gate', { 'hook-error': { route: 'rebind' }, 'hook-next': { instance } }), target);
+  assert.equal(route('hook-error-gate', { 'hook-error': { route: 'failed' }, 'hook-next': { instance: 'i-coda' } }), 'hook-stuck');
   assert.deepEqual(params('hook-check'), { project: '=hook-next.project', commit: '=hook-next.commit', hook: 'merged' });
-  assert.equal(route(boundary('hook-check').id), 'hook-stuck');
+  assert.deepEqual(params('hook-check-instance'), { instance: '=hook-next.instance', commit: '=hook-next.commit', hook: 'merged' });
+  for (const id of ['hook-check', 'hook-check-instance']) assert.deepEqual([route(id), route(boundary(id).id)], ['hook-failed', 'hook-stuck']);
+  const lists = { 'hook-check': { list: 'p', optionsDigest: 'p1' }, 'hook-check-instance': { list: 'i', optionsDigest: 'i1' } };
+  for (const [instance, want] of [['', ['p', 'p1']], ['i-coda', ['i', 'i1']]]) assert.deepEqual(['LIST', 'DIGEST'].map(name => picked('hook-failed', name, instance, lists)), want);
   assert.equal(route('hook-failed-gate', { 'hook-failed': { route: 'reapprove' } }), 'rebind-next');
   assert.equal(route('rebind-next-gate', { 'rebind-next': { route: 'page' } }), 'hooks-approval');
   assert.equal(route('rebind-next-gate', { 'rebind-next': { route: 'card' } }), 'hooks-final');
@@ -154,23 +171,38 @@ test('逐仓合并与合并后流程：run-workflows 带项目、真实合并提
   for (const old of ['integrate', 'release-merged', '放行合并', '最后一个合并提交']) assert.ok(!xml.includes(old), old);
 });
 
-test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 fast-forward-repo，显式带项目、目标分支、合并提交与仓库；正常结束与出错边界都记下结果后回到 hook-next', async () => {
+test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 fast-forward-repo，显式带仓实例或项目、目标分支、合并提交与仓库；正常结束与出错边界都记下结果后回到 hook-next', async () => {
   const { nodes, params, route, boundary, elements } = await load();
-  assert.equal(route('hook-gate', { 'hook-next': { route: 'sync' } }), 'sync-local');
+  for (const [instance, target] of [['', 'sync-local'], ['i-coda', 'sync-instance']]) assert.equal(route('hook-gate', { 'hook-next': { route: 'sync', instance } }), target);
   assert.equal(nodes['sync-local'].action, 'fast-forward-repo');
   assert.deepEqual(params('sync-local'), { project: '=hook-next.project', branch: '=hook-next.branch', commit: '=hook-next.commit', repo: '=hook-next.repo' });
+  assert.equal(nodes['sync-instance'].action, 'fast-forward-repo');
+  assert.deepEqual(params('sync-instance'), { instance: '=hook-next.instance', branch: '=hook-next.branch', commit: '=hook-next.commit', repo: '=hook-next.repo' });
   const outputs = nodes['hook-next'].extensionElements.values.filter(v => v.$type === 'coda:Output').map(v => v.name);
-  for (const name of ['member', 'project', 'branch', 'commit', 'repo']) assert.ok(outputs.includes(name), name);
-  assert.deepEqual(elements.filter(e => e.targetRef === nodes['sync-local']).map(e => e.sourceRef.id), ['hook-gate'], '只从 hook-next 进来');
-  assert.equal(route('sync-local'), 'sync-done');
-  assert.equal(route(boundary('sync-local').id), 'sync-broke');
+  for (const name of ['member', 'instance', 'project', 'branch', 'commit', 'repo']) assert.ok(outputs.includes(name), name);
+  for (const id of ['sync-local', 'sync-instance']) {
+    assert.deepEqual(elements.filter(e => e.targetRef === nodes[id]).map(e => e.sourceRef.id), ['hook-gate'], '只从 hook-next 进来');
+    assert.deepEqual([route(id), route(boundary(id).id)], ['sync-done', 'sync-broke']);
+  }
   const env = id => Object.fromEntries(nodes[id].extensionElements.values.filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
-  assert.deepEqual(env('sync-done'), { MEMBER: '=hook-next.member', RESULT: '=sync-local.result', REASON: '=sync-local.reason', BEFORE: '=sync-local.before', AFTER: '=sync-local.after' });
+  const results = kind => Object.fromEntries(['result', 'reason', 'before', 'after'].map(name => [name, `${kind}-${name}`]));
+  for (const [instance, kind] of [['', 'p'], ['i-coda', 'i']]) assert.deepEqual(Object.fromEntries(Object.entries(env('sync-done')).map(([name, value]) => [name, evaluateTyped(value.slice(1), {
+    'hook-next': { instance, member: 'run-1' }, 'sync-local': results('p'), 'sync-instance': results('i') })])),
+  { MEMBER: 'run-1', RESULT: `${kind}-result`, REASON: `${kind}-reason`, BEFORE: `${kind}-before`, AFTER: `${kind}-after` });
   assert.deepEqual(env('sync-broke'), { MEMBER: '=hook-next.member' }, '出错边界不读 sync-local 留下的旧结果');
   for (const id of ['sync-done', 'sync-broke']) {
     assert.match(nodes[id].script, /deliver\.mjs" sync-done$/);
     assert.equal(route(id), 'hook-next');
   }
+});
+
+test('仓实例与项目两个参数互斥：没有哪个节点两个都写，每个 project 节点都有同一动作、其余参数相同的 instance 节点', async () => {
+  const { params, elements } = await load();
+  const services = elements.filter(e => ['hook-joiners', 'run-workflows', 'fast-forward-repo'].includes(e.action)).map(e => ({ action: e.action, ...params(e.id) }));
+  const [byInstance, byProject] = [services.filter(p => 'instance' in p), services.filter(p => 'project' in p)];
+  assert.equal(byInstance.length + byProject.length, services.length, '每个节点恰好写一个');
+  assert.deepEqual(byInstance.map(({ instance, ...rest }) => rest), byProject.map(({ project, ...rest }) => rest));
+  assert.equal(services.length, 8);
 });
 
 const values = (nodes, id) => nodes[id].extensionElements?.values ?? [];
@@ -228,7 +260,7 @@ test('长程模式：开关默认关并传给记台账与收尾的步骤；一�
   const { $parent: process } = elements[0], input = process.extensionElements.values.find(v => v.name === 'continuous');
   assert.deepEqual([input.type, input.default, input.label], ['boolean', 'false', '长程模式']);
   for (const id of ['init', 'context', 'register', 'hook-next', 'release-result']) assert.equal(envOf(nodes, id).CONTINUOUS, '=inputs.continuous', id);
-  for (const [gate, step] of [['hook-gate', 'hook-next'], ['after-release', 'release-result'], ['after-cleanup', 'acceptance-cleanup']]) assert.equal(route(gate, { [step]: { route: 'discover' } }), 'discover', gate);
+  for (const [gate, step] of [['hook-gate', 'hook-next'], ['after-release', 'release-result'], ['after-cleanup', 'acceptance-cleanup']]) assert.equal(route(gate, { [step]: { route: 'discover', instance: '' } }), 'discover', gate);
   const title = process.title.slice(2, -2);
   for (const [continuous, name, expected] of [[true, '', '长程交付'], [true, '甲', '长程交付：甲'], [false, '', '需求交付'], [false, '甲', '交付：甲']]) assert.equal(evaluateTyped(title, { inputs: { continuous, title: name } }), expected);
 });

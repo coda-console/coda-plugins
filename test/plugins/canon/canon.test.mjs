@@ -22,8 +22,8 @@ const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 
 test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明三条流程怎么开', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '2.1.0', 112, '6.107.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['2.1.0', '2.1.0', '6.107.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '3.0.0', 114, '6.110.0']);
+  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['3.0.0', '3.0.0', '6.110.0']);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
   for (const part of ['合入目标分支', '跑相关单测', 'report', 'confirm: true', 'message', 'deliver', 'develop', 'title', 'expected', 'intent', 'canon-target-branch']) assert.ok(instructions.includes(part), part);
@@ -60,7 +60,7 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
     ...quiet,
     get: async ({ kind, id }) => { if (kind !== 'coda/composer@1') reads.push(id); const found = ({ 'coda/thread@1': threads, 'coda/composer@1': composers }[kind] ?? runs)[id]; if (found instanceof Error) throw found; return found ?? null; },
     query: async ({ id }, name) => { if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
-    list: async (kind, filter) => { assert.deepEqual([kind, filter], ['coda/workflow-run@1', { scope: 'local' }]); return listed; },
+    list: async (kind, filter) => { assert.deepEqual([kind, filter], ['coda/workflow-run@2', { scope: 'local' }]); return listed; },
   });
   let listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
   t.after(deactivate);

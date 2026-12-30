@@ -1,5 +1,5 @@
-// 需求交付（deliver.mjs）的纯函数：环境改动清单与勾选项的校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
-// 不碰 gh、coda，测试直接引入；环境改动清单与勾选项的校验用协议包 @coda-console/protocol/workflow 的 environmentChangesProblem、optionsProblem（插件运行时依赖）。
+// 需求交付（deliver.mjs）的纯函数：勾选项的校验、成员凭据核对、单卡短 ID、规范化摘要与台账的原子写。
+// 不碰 gh、coda，测试直接引入；勾选项的校验用协议包 @coda-console/protocol/workflow 的 optionsProblem（插件运行时依赖）；环境改动清单的校验在 delivery-baseline.mjs。
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -11,7 +11,7 @@ const isObject = value => typeof value === 'object' && value !== null && !Array.
 const length = value => [...value].length;
 const unique = list => new Set(list).size === list.length;
 
-// 每个流程步骤都起新进程。只在校验环境清单或勾选项时加载协议包，避免连只用 canonical 的开发步骤也初始化 BPMN 和 AJV。
+// 每个流程步骤都起新进程。只在校验勾选项时加载协议包，避免连只用 canonical 的开发步骤也初始化 BPMN 和 AJV。
 export const workflowValidators = () => import('@coda-console/protocol/workflow');
 
 // 按字符截到 max 个（Unicode 码点），超了末尾换成「…」。
@@ -193,7 +193,7 @@ export const startProblem = ({ CODA_RUN_START }) => CODA_RUN_START === 'user' ? 
 // 带了形状合法的 reviewPass 才多这个键，带了 ownerDecisions 才多这个键（规范形式，就是批准卡列出的）：没带的成员，签署内容与摘要不变。
 export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
-    run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
+    run: member.id, source: member.ready.source, ...member.instanceId && { instanceId: member.instanceId, mount: member.mount }, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
     acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
     reviewOverride: member.ready.reviewOverride ?? null, ...reviewPassOf(member.ready) && { reviewPass: reviewPassOf(member.ready) },
@@ -234,7 +234,7 @@ const finishedJob = (status, id) => {
 const OVERRIDE_KEYS = ['by', 'reworks', 'reason', 'openFindings'];
 const overrideProblem = o => o !== undefined && !(isObject(o) && Object.keys(o).every(key => OVERRIDE_KEYS.includes(key)) && o.by === 'agent' && isText(o.reason)
   && Array.isArray(o.openFindings) && o.openFindings.every(f => isObject(f) && isText(f.title)) && (o.reworks === undefined || Number.isInteger(o.reworks)));
-// coda self run 读到的成员运行（受信任的 coda/workflow-run@1）：返回 { ready, finishedAt }（交出它的「核对版本」作业完成的时刻）或 { error }。环境模式下 allowed 是冻结环境里 entry、unique 映射的项目。
+// coda self run 读到的成员运行（受信任的 coda/workflow-run@2）：返回 { ready, finishedAt }（交出它的「核对版本」作业完成的时刻）或 { error }。环境模式下 allowed 是工作区里各仓登记的项目。
 export function readyOf(found, { runId, deliveryId, allowed = null }) {
   const flow = MEMBER_FLOWS[`${found?.plugin}/${found?.workflow}`];
   if (!found?.local || !flow) return { error: `${runId} 不是本机的 review/simple 或 composer/develop 运行` };
@@ -254,7 +254,7 @@ export function readyOf(found, { runId, deliveryId, allowed = null }) {
     overrideProblem(ready.reviewOverride) && 'reviewOverride',
   ].filter(Boolean);
   if (bad.length) return { error: `${runId} 的 memberReady 不合法：${bad.join('、')}` };
-  if (allowed && !allowed.includes(ready.projectId)) return { error: `${runId} 的项目 ${ready.projectId} 不在冻结环境的 entry、unique 映射里` };
+  if (allowed && !allowed.includes(ready.projectId)) return { error: `${runId} 的项目 ${ready.projectId} 不在这个工作区的仓里` };
   return { ready, finishedAt: job.finishedAt ?? null };
 }
 // 读实时 PR 的 GraphQL：gh pr view --json 不支持 mergeQueueEntry。字段与 gh pr view 的同名（mergeCommit 只取 oid），另加合并队列与自动合并。
@@ -271,12 +271,14 @@ export function prDrift(now, ready) {
 export const mergedDrift = (now, ready) => [now.state !== 'MERGED' && `状态 ${now.state}`,
   ...prDrift({ ...now, state: 'OPEN' }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
 
-// 登记的成员：裸运行 ID，或运行的引用（coda://workflow-runs/<ID>、新址 coda://coda.workflow/run/<UUID>），都归一成运行 ID；别的地址给 null。
+// 登记的成员：裸运行 ID，或运行的引用（旧别名 coda://workflow-runs/<UUID>、规范地址 coda://coda.workflow/run/<UUID>），都归一成运行 ID。
+// 地址须恰好是这两种：UUID 写全、不带 ? 参数、# 片段或多余的路径。别的都是 null。
+const RUN_ALIAS = /^coda:\/\/workflow-runs\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 function memberId(value) {
-  const text = String(value).trim(), id = text.replace(/^coda:\/\/workflow-runs\//, '');
-  if (!id.includes(':') && !id.includes('?')) return id;
-  const address = parseAddress(text);
-  return address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@1')?.id ?? null : null;
+  const text = String(value ?? '').trim();
+  if (/^[\w-]+$/.test(text)) return text;
+  const alias = RUN_ALIAS.exec(text), address = alias ? null : parseAddress(text);
+  return alias?.[1] ?? (address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@2')?.id ?? null : null);
 }
 // 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }], protected?: [类别] }。返回 { stages, reported }（reported 是报备的受保护类别）或 { error }。
 export function parseRegistration(note) {
@@ -291,7 +293,7 @@ export function parseRegistration(note) {
     if (!Array.isArray(reported) || !reported.every(id => PROTECTED_CATEGORIES.includes(id))) return { error: `protected 须为数组，每项只能是 ${PROTECTED_CATEGORIES.join('、')}` };
   } else stages = [{ members: text.split(/\r?\n/).filter(line => line.trim()).map(memberId), after: [] }];
   const all = stages.flatMap(stage => stage.members);
-  if (all.includes(null)) return { error: '成员须写运行 ID、coda://workflow-runs/<UUID> 或 coda://coda.workflow/run/<UUID>，不带 ? 参数' };
+  if (all.includes(null)) return { error: '成员须写运行 ID、coda://workflow-runs/<UUID> 或 coda://coda.workflow/run/<UUID>，UUID 写全，不带 ? 参数或 # 片段' };
   if (stages.some(stage => !stage.members.length || stage.members.some(m => !m))) return { error: '每个阶段至少一个成员运行 ID' };
   if (!unique(all)) return { error: '同一个成员运行不能登记两次' };
   for (const stage of stages) {
@@ -303,7 +305,8 @@ export function parseRegistration(note) {
 }
 
 // —— 台账 ——
-export const newLedger = (deliveryId, entryProjectId = null, checkoutId = null) => ({ v: 2, deliveryId, checkoutId, entryProjectId, revision: 0, cursor: 0,
+// workspaceId、environmentId 是清单说的工作区与环境；ownProjectId 只在没有工作区的会话里记：这次运行自己的项目。
+export const newLedger = deliveryId => ({ v: 2, deliveryId, workspaceId: null, environmentId: null, ownProjectId: null, revision: 0, cursor: 0,
   state: 'collecting', stages: [], members: [], optionMap: {}, inputMap: {}, approvals: [] });
 // 同目录临时文件写满全部字节（writeSync 可能短写，按返回的字节数接着写）、fsync、rename，再 fsync 目录：崩溃后要么是旧台账、要么是新台账。
 // 写入、fsync、关闭、rename 任一步失败都关掉文件、删掉临时文件再抛出原错，原台账不动。

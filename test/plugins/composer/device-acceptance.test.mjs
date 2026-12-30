@@ -49,8 +49,8 @@ for (const name of ['develop', 'deliver']) {
       assert.equal(route('acceptance-choice', { inputs: { devices: true, delivery: '' } }), 'acceptance');
     } else {
       for (const [gate, id] of [['after-register', 'register'], ['hook-gate', 'hook-next']]) {
-        assert.equal(route(gate, { [id]: { route: 'sign' } }), 'sign-next');
-        assert.equal(route(gate, { [id]: { route: 'acceptance' } }), 'acceptance-heads');
+        assert.equal(route(gate, { [id]: { route: 'sign', instance: '' } }), 'sign-next');
+        assert.equal(route(gate, { [id]: { route: 'acceptance', instance: '' } }), 'acceptance-heads');
       }
     }
     assert.equal(route('after-preview', { 'preview-result': { route: 'prepare' } }), 'acceptance-prepare');

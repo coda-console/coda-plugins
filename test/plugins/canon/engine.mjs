@@ -42,7 +42,7 @@ const bridge = () => import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(asy
       const found = labels ? all.filter(run => labels['session:' + run.spec.origin?.session] === 'true') : all.filter(run => !ended(run) || run === all.filter(other => ended(other) && other.spec.project === run.spec.project).at(-1));
       return found.map(({ id, spec: { inputs, ...spec }, status: { state } }) => ({ id, spec, status: { state } }));
     },
-    get: async ({ kind, id }) => (kind === 'coda/workflow-run@1' ? record(world.runs[id]) : (kind === 'coda/thread@1' ? world.threads : world.composers)?.[id]) ?? null,
+    get: async ({ kind, id }) => (kind === 'coda/workflow-run@2' ? record(world.runs[id]) : (kind === 'coda/thread@1' ? world.threads : world.composers)?.[id]) ?? null,
     query: async ({ id }) => { if (!Object.hasOwn(world.requirements, id)) throw new Error('读不到'); return { message: world.requirements[id] }; } });
   say(await handlers[args[1]](input));
 }).catch(error => no(error.message));
@@ -147,7 +147,9 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
   const process_ = root.rootElements.find(e => e.$type === 'bpmn:Process'), of = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`);
   const defaults = Object.fromEntries(of(process_, 'Input').map(({ name, type, default: value }) => [name, type === 'agent' ? null : typedValue(value ?? '')]));
   assert.deepEqual(Object.keys(inputs).filter(key => !Object.hasOwn(defaults, key)), [], '宿主拒收流程没声明的输入');
-  const context = { inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'writer', model: 'opus', effort: 'high' }, sessionAgentImpl: 'writer' } } } };
+  // 与宿主一样：每个节点的名字一开始就认得，还没有结果时是 null（joiners-instance 不会被读成 joiners 减 instance）。
+  const everyone = list => list.flatMap(node => [node.id, ...everyone(node.flowElements ?? [])]);
+  const context = { ...Object.fromEntries(everyone(process_.flowElements).map(id => [id, null])), inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'writer', model: 'opus', effort: 'high' }, sessionAgentImpl: 'writer' } } } };
   const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluateTyped(raw.slice(1), { ...context, ...local }) : raw;
   const render = (raw, local = {}) => String(raw ?? '').replace(/\{\{([\s\S]*?)\}\}/g, (_, expression) => text(value(`=${expression}`, local)));
   const interrupted = [...replay], unwritten = [...unwritable], asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
@@ -172,7 +174,8 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     const found = Object.fromEntries([...readFileSync(w.env.GITHUB_OUTPUT, 'utf8').matchAll(/^([\w-]+)(?:<<([^\n]+)\n([\s\S]*?)\n\2|=(.*))$/gm)].map(([, key, , block, line]) => [key, typedValue(block ?? line)]));
     const declared = of(node, 'Output').map(output => output.name);
     assert.deepEqual(Object.keys(found).filter(key => !declared.includes(key)), [], `${node.id} 写了没声明的输出`);
-    return found;
+    // 与宿主一样：声明了没写的输出是空串。
+    return Object.fromEntries(declared.map(key => [key, found[key] ?? '']));
   };
   const act = node => {
     const params = Object.fromEntries(of(node, 'Param').map(({ name, value: raw }) => [name, value(raw)])), handle = actions[node.id] ?? actions[node.action ?? node.calledElement];

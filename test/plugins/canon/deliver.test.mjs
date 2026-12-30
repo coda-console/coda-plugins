@@ -1,12 +1,22 @@
 // 环境交付（deliver.bpmn）：照流程定义真跑脚本，登记、签署、逐仓合并、合并后流程与结束输出。
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { readWorkflow } from '@coda-console/protocol/workflow';
 import { cardOptions, needsOf, parseRegistration } from '../../../plugins/canon/scripts/deliver-lib.mjs';
-import { agent, digest, later, RUN, sha, walk, world } from './engine.mjs';
+import { agent, digest, later, PLUGIN, RUN, sha, walk, world } from './engine.mjs';
 
-const mount = (name, over = {}) => ({ mount: name, repo: `github.com/acme/${name}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique', projectId: `p-${name}`, candidates: [{ id: `p-${name}`, name }],
-  worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, disposition: 'ready', reasons: [], ...over });
-const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [mount('self', { projectId: 'p-env', candidates: [{ id: 'p-env', name: 'env' }], mapping: 'entry', head: sha('9'), treeChanged: false, disposition: 'no-net-change' }), ...members] });
+// 工作区的改动清单 v2：成员按仓实例认，没有入口仓。state、reasons 是 delivery 里的两项。
+const mount = (path, { state = 'ready', reasons = [], ...over } = {}) => { const name = path.split('/').at(-1); return { instanceId: `i-${name}`, mount: path, repo: `github.com/acme/${name}`, projectId: `p-${name}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work',
+  worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, delivery: { state, reasons }, ...over }; };
+const snapshot = (...members) => ({ version: 2, workspaceId: 'workspace-1', environmentId: 'environment-1', members: [mount('self', { projectId: 'p-env', head: sha('9'), treeChanged: false, state: 'no-net-change' }), ...members] });
+// 要动哪个仓：仓实例与项目两个参数互斥，写了空值也算写了，提交号总要写。返回这个仓在用例里的项目名。
+const target = params => {
+  const named = ['instance', 'project'].filter(key => Object.hasOwn(params, key));
+  assert.ok(named.length === 1 && params[named[0]] && params.commit, JSON.stringify(params));
+  return params.project ?? params.instance.replace(/^i-/, 'p-');
+};
 const ready = (name, over = {}) => ({ v: 2, delivery: RUN, source: 'canon', runId: `run-${name}`, attempt: 1, projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', checkedBase: sha('b'), head: sha('a'), method: 'squash',
   checks: { approvalRuns: [{ workflow: 'guard', runId: 'guard', state: 'succeeded' }], checkRuns: [], premergeRuns: [], githubHead: sha('a') }, approvalNeeds: { base: sha('b'), head: over.head ?? sha('a'), items: [], unknown: [] }, cleanVerify: true, mainPath: { status: 'verified', summary: '跑通了', screenshots: [] }, openDeviations: [], openCounterexamples: [], declinedReason: '', ...over });
 // 成员运行只给结束输出：交付不看它的内部步骤。
@@ -24,9 +34,9 @@ function setup(t, { members = [ready('api'), ready('app')], mounts = members.map
   if (policy) w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
   const actions = {
     'session-environment-changes': () => ({ snapshot: board.value }),
-    'hook-joiners': ({ project, hook }) => { assert.equal(hook, 'merged'); const list = joiners[project] ?? []; return { list, count: list.length, optionsDigest: digest('1') }; },
-    'run-workflows': params => { ran.push(params); return { runs: [] }; },
-    'fast-forward-repo': () => ({ result: 'updated', reason: '' }),
+    'hook-joiners': params => { assert.equal(params.hook, 'merged'); const list = joiners[target(params)] ?? []; return { list, count: list.length, optionsDigest: digest('1') }; },
+    'run-workflows': params => { target(params); ran.push(params); return { runs: [] }; },
+    'fast-forward-repo': params => { target(params); return { result: 'updated', reason: '' }; },
     'tell-session': params => { told.push(params); },
   };
   const go = (answers, options = {}) => walk(w, 'deliver', { inputs: { title: '跨仓需求', expected: 'api app' }, message: '两个仓一起改', ...options, actions: { ...actions, ...options.actions },
@@ -41,7 +51,7 @@ const wide = { inputs: { title: '跨仓需求', expected: 'api app docs' } };
 describe('环境交付', { concurrency: 6 }, () => {
 test('两个仓：给出交接命令，一张卡批准，串行合并并逐项跑挂点，结束输出只有 outcome 与 result，发一条短通知', async t => {
   const f = setup(t, { joiners: { 'p-api': [{ id: 'deploy', name: '部署', default: false, inputs: [{ id: 'notes', label: '更新说明' }] }], 'p-app': [{ id: 'preview', name: '预览', default: false }] } });
-  const result = await f.go({ collect: [register('run-api\ncoda://workflow-runs/run-app')], approve: [{ choice: 'approve', options: { o_0_0: true } }, { choice: 'approve', options: { o_0_0: true, o_1_0: true }, inputs: { i_0_0_0: '新接口' } }] });
+  const result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve', options: { o_0_0: true } }, { choice: 'approve', options: { o_0_0: true, o_1_0: true }, inputs: { i_0_0_0: '新接口' } }] });
   assert.equal(result.end, 'done');
   const [collect] = result.cards('collect'), ref = `refs/heads/delivery/${RUN}/${sha('a')}`;
   for (const part of [`push --force-with-lease=${ref}: origin ${sha('a')}:${ref}`, 'workflow="develop"', 'message="<本仓分工：', `"handoffRef":"${ref}"`, `"handoffHead":"${sha('a')}"`, `"delivery":"${RUN}"`, '"base":"main"', '"title":"跨仓需求"']) assert.ok(collect.text.includes(part), part);
@@ -49,11 +59,11 @@ test('两个仓：给出交接命令，一张卡批准，串行合并并逐项�
   assert.match(result.cards('approve')[1].text, /还缺文字（\[1\] api: 部署 的「更新说明」）/);
   assert.deepEqual(result.cards('approve')[0].choices.approve.map(o => [o.id, o.name]), [['o_0_0', '[1] api: 部署'], ['o_1_0', '[2] app: 预览']]);
   assert.deepEqual(f.merges(), ['api', 'app']);
-  assert.deepEqual(f.ran.map(run => [run.project, run.only, run.expectedOptions, run.inputs]), [['p-api', '["deploy"]', digest('1'), '{"notes":"新接口"}'], ['p-app', '["preview"]', digest('1'), '{}']]);
-  assert.ok(result.path.indexOf('run-hook') < result.path.lastIndexOf('merge'), '前一个仓的挂点做完才合并下一个');
+  assert.deepEqual(f.ran.map(run => [run.instance, run.only, run.expectedOptions, run.inputs]), [['i-api', '["deploy"]', digest('1'), '{"notes":"新接口"}'], ['i-app', '["preview"]', digest('1'), '{}']]);
+  assert.ok(result.path.indexOf('run-instance-hook') < result.path.lastIndexOf('merge'), '前一个仓的挂点做完才合并下一个');
   const { end, outcome, result: json, asked, path, context, cards, times, ...rest } = result, { summary, ...done } = JSON.parse(json), oid = '1e'.repeat(20);
   assert.deepEqual([outcome, rest], ['merged', {}]);
-  assert.deepEqual(done, { v: 2, title: '跨仓需求', members: ['api', 'app'].map((name, i) => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: oid, runId: `run-${name}`, localSync: 'updated', afterMerge: ['deploy：已运行', 'preview：已运行'][i] })) });
+  assert.deepEqual(done, { v: 2, title: '跨仓需求', members: ['api', 'app'].map((name, i) => ({ projectId: `p-${name}`, instanceId: `i-${name}`, mount: name, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: oid, runId: `run-${name}`, localSync: 'updated', afterMerge: ['deploy：已运行', 'preview：已运行'][i] })) });
   assert.match(summary, /api.*pull\/1 → 1e1e[\s\S]*deploy：已运行[\s\S]*app/);
   assert.deepEqual(f.told, [{ key: `${RUN}:merged`, text: `需求「跨仓需求」已全部合并。\n各仓的合并提交见 coda://workflow-runs/${RUN}` }]);
 });
@@ -88,14 +98,14 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
     bad(() => { f.put(api); f.w.change(now => { now.prs[api.pr.url].autoMergeRequest = { enabledAt: 'x' }; }); }, /开了自动合并/),
     bad(() => { f.put(api); f.w.change(now => { now.followers[api.pr.url] = [{ id: 'other' }]; }); }, /已被进行中的 pull-request 运行接管/),
     bad(() => f.w.change(now => { now.followers = {}; }), /备注每行写一个成员的运行 ID/, '{"stages":[{"members":["run-api"]}]}'),
-    bad(() => { f.board.value = snapshot(mount('api'), mount('app', { disposition: 'blocked', dirty: true, reasons: ['DIRTY'] })); }, /被阻塞的目录：app（DIRTY）/),
+    bad(() => { f.board.value = snapshot(mount('api'), mount('app', { state: 'blocked', dirty: true, reasons: ['DIRTY'] })); }, /被阻塞的目录：app（DIRTY）/),
   ];
   const result = await f.go({ collect: [...cases.map(([answer]) => answer), () => { f.board.value = snapshot(mount('api'), mount('app')); return register('run-api\nrun-app'); }, { choice: 'stop' }], approve: [{ choice: 'stop', note: '再等等' }] });
   const texts = result.cards('collect').map(card => card.text);
   cases.forEach(([, why], i) => assert.match(texts[i + 1], why));
   assert.match(texts.at(-1), /用户选了暂不合并。\n再等等/);
   assert.deepEqual([result.end, f.merges(), result.outcome], ['stopped', [], 'stopped']);
-  assert.deepEqual(JSON.parse(result.result), { v: 2, title: '跨仓需求', members: ['api', 'app'].map(name => ({ projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: '', runId: `run-${name}`, localSync: '', afterMerge: '', state: 'registered' })) });
+  assert.deepEqual(JSON.parse(result.result), { v: 2, title: '跨仓需求', members: ['api', 'app'].map(name => ({ projectId: `p-${name}`, instanceId: `i-${name}`, mount: name, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: '', runId: `run-${name}`, localSync: '', afterMerge: '', state: 'registered' })) });
 });
 
 test('多出预计的目录须先核对范围；没有改动也没有成员才能按无成员结束；放弃不合并', async t => {
@@ -106,13 +116,73 @@ test('多出预计的目录须先核对范围；没有改动也没有成员才�
   assert.match(texts[0], /先核对范围[\s\S]*- app/);
   assert.match(texts[1], /还没核对过/);
   assert.match(texts[2], /还有没交付的改动（api、app）/);
-  assert.match(texts[3], /环境里没有目录 nope/);
+  assert.match(texts[3], /工作区里没有目录 nope/);
   assert.match(texts[4], /范围已核对[\s\S]*/);
   assert.match(texts[4], /\*\*app\*\*/);
   assert.deepEqual([result.end, f.merges()], ['stopped', []]);
   const empty = setup(t, { members: [] });
   const nothing = await empty.go({ collect: [{ choice: 'none' }] });
   assert.deepEqual([nothing.end, nothing.outcome, nothing.result], ['nothing', 'empty', '{"v":2,"members":[]}']);
+});
+
+test('没有入口仓的工作区：多级目录写全、短名上卡，范围可以只写末尾几段；没有远端的仓没改动不挡、有改动才阻断', async t => {
+  const f = setup(t, { members: [ready('api')], joiners: { 'p-api': [{ id: 'deploy', name: '部署', default: false }] } });
+  const quiet = [mount('notes', { repo: null, head: sha('f'), treeChanged: false, state: 'unchanged' }), mount('桌面 端/drafts', { repo: null, head: sha('7'), treeChanged: false, state: 'no-net-change' })];
+  f.board.value = { ...snapshot(), members: [...quiet, mount('services/api')] };
+  const result = await f.go({ collect: [{ choice: 'scope', note: 'api' }, register('run-api')], approve: [{ choice: 'approve', options: { o_0_0: true } }] }, { inputs: { title: '接口', expected: '' } });
+  const [, card] = result.cards('collect');
+  assert.match(card.text, /工作区 workspace-1，环境 environment-1。目录名都是相对工作区根的路径，仓之间没有主次。/);
+  // 本机没有这棵工作树：写明是相对路径，不冒充找到了。
+  assert.match(card.text, /推送（目录相对工作区根）：`git -C "services\/api" push/);
+  assert.deepEqual([result.end, f.merges(), f.ran.map(run => [run.instance, 'project' in run])], ['done', ['api'], [['i-api', false]]]);
+  assert.deepEqual(f.w.artifact('deliver').members.map(({ instanceId, mount, name }) => [instanceId, mount, name]), [['i-api', 'services/api', 'api']]);
+
+  const g = setup(t, { members: [ready('api')] });
+  g.board.value = { ...snapshot(), members: [mount('services/api'), mount('notes', { repo: null, state: 'blocked', reasons: ['NO_REMOTE'] }), mount('misc', { projectId: null, state: 'blocked', reasons: ['NO_PROJECT'] })] };
+  const stopped = await g.go({ collect: [{ choice: 'scope', note: 'services/api' }, register('run-api'), { choice: 'none' }, { choice: 'stop' }] });
+  assert.match(stopped.cards('collect')[0].text, /- notes（没有远端仓库）：NO_REMOTE（没有远端仓库，推不出去）\n- misc（github\.com\/acme\/misc）：NO_PROJECT（没有登记成项目）/);
+  assert.match(stopped.cards('collect')[2].text, /被阻塞的目录：notes（NO_REMOTE.*）、misc（NO_PROJECT/);
+  assert.deepEqual([stopped.end, g.merges()], ['stopped', []]);
+});
+
+test('改动清单不是 v2 就不登记：写明要 v2 与实际收到的版本，不按旧格式猜，也不降级成手动收集', async t => {
+  const legacy = { version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [] }, { version, ...missing } = snapshot(mount('api'));
+  for (const [value, why] of [[legacy, /须是 v2，实际收到的是 1。这是旧冻结环境会话的清单/], [missing, /须是 v2，实际收到的没有写版本/], [{ ...snapshot(mount('api')), version: 3 }, /须是 v2，实际收到的是 3/],
+    [{ ...snapshot(mount('api')), entryProjectId: 'p-env' }, /环境改动清单不合规范/]]) {
+    const f = setup(t, { members: [ready('api')] });
+    f.board.value = value;
+    await assert.rejects(f.go({ collect: [{ choice: 'stop' }] }), why);
+    assert.deepEqual(f.merges(), []);
+  }
+  // 读到过一次，重扫换了工作区或环境也不接着用。
+  for (const other of [{ workspaceId: 'workspace-2' }, { environmentId: 'environment-2' }]) {
+    const f = setup(t, { members: [ready('api')] });
+    await assert.rejects(f.go({ collect: [() => { f.board.value = { ...f.board.value, ...other }; return { choice: 'rescan' }; }] }), /工作区变了/);
+  }
+});
+
+test('同一个项目放进来几份：交出的提交认得出是哪一份才登记，认不出就拒绝；另一份的改动先并过来', async t => {
+  const f = setup(t, { members: [ready('api')] }), twin = over => mount('v2/api', { instanceId: 'i-api-2', ...over }), still = { head: sha('f'), treeChanged: false, state: 'unchanged' };
+  const board = (...members) => { f.board.value = { ...snapshot(), members }; };
+  board(mount('v1/api', still), twin(still));
+  const result = await f.go({ collect: [register('run-api'), () => { board(mount('v1/api'), twin()); return { choice: 'scope', note: 'v1/api v2/api' }; }, register('run-api'),
+    () => { board(mount('v1/api'), twin({ head: sha('c') })); return { choice: 'rescan' }; }, { choice: 'scope', note: 'v1/api v2/api' }, register('run-api'), () => { board(mount('v1/api', still), twin()); return { choice: 'rescan' }; }, { choice: 'scope', note: 'v2/api' }, register('run-api')],
+  approve: [{ choice: 'approve' }] }, { limit: 800 });
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[1], /项目 p-api 在工作区里有 2 份（v1\/api、v2\/api），交出的提交与哪一份工作树都对不上/);
+  assert.match(texts[3], /交出的提交对得上不止一份/);
+  assert.match(texts[6], /有改动的目录没有登记：v2\/api。v2\/api 与登记的成员是同一个项目，一次交付里一个项目只合一个 PR：先把改动并到一份工作树里/);
+  assert.equal(result.end, 'done');
+  assert.deepEqual(f.w.artifact('deliver').members.map(({ instanceId, name }) => [instanceId, name]), [['i-api-2', 'v2/api']]);
+});
+
+test('没有哪个节点把 instance 与 project 都写上：每个按项目认的动作，都有参数相同、按仓实例认的那一个', async () => {
+  const { root } = await readWorkflow(readFileSync(join(PLUGIN, '.coda/workflows/deliver.bpmn'), 'utf8'), 'deliver');
+  const nodes = root.rootElements.find(e => e.$type === 'bpmn:Process').flowElements.filter(e => ['hook-joiners', 'run-workflows', 'fast-forward-repo'].includes(e.action))
+    .map(node => ({ action: node.action, ...Object.fromEntries(node.extensionElements.values.map(({ name, value }) => [name, value])) }));
+  const [byInstance, byProject] = [nodes.filter(node => 'instance' in node), nodes.filter(node => 'project' in node)];
+  assert.deepEqual([nodes.length, byInstance.length, byProject.length], [8, 4, 4]);
+  assert.deepEqual(byInstance.map(({ instance, ...rest }) => rest), byProject.map(({ project, ...rest }) => rest));
 });
 
 test('不是环境会话时手动收集，别的项目只合并；读环境的其他失败不能登记', async t => {
@@ -165,8 +235,8 @@ test('合并策略：本人开工、各仓都干净且保护检查没有理由�
 
 test('自动签署后合并前再看一次策略与检查：不成立就改出批准卡，已合并的保留', async t => {
   const f = setup(t, { policy: true });
-  const result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { actions: { 'fast-forward-repo': ({ project }) => {
-    if (project === 'p-api') f.w.change(now => { now.checks['https://github.com/acme/app/pull/1'] = [{ name: 'CI', bucket: 'fail' }]; });
+  const result = await f.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { actions: { 'fast-forward-repo': params => {
+    if (target(params) === 'p-api') f.w.change(now => { now.checks['https://github.com/acme/app/pull/1'] = [{ name: 'CI', bucket: 'fail' }]; });
     return { result: 'updated' };
   } } });
   assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app']]);
@@ -176,7 +246,7 @@ test('自动签署后合并前再看一次策略与检查：不成立就改出�
 
 test('目标分支前进了：自动签署的改出批准卡写明原因，本人批准的照常合并', async t => {
   // 前一个仓合完、轮到下一个时，下一个的目标分支已经前进。
-  const move = f => ({ 'fast-forward-repo': ({ project }) => { if (project === 'p-api') f.w.change(now => { now.prs['https://github.com/acme/app/pull/1'].baseTip = sha('c'); }); return { result: 'updated' }; } });
+  const move = f => ({ 'fast-forward-repo': params => { if (target(params) === 'p-api') f.w.change(now => { now.prs['https://github.com/acme/app/pull/1'].baseTip = sha('c'); }); return { result: 'updated' }; } });
   const auto = setup(t, { policy: true }), signed = await auto.go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve' }] }, { actions: move(auto) });
   assert.deepEqual([signed.end, signed.times('approve'), signed.times('collect'), auto.merges()], ['done', 1, 1, ['api', 'app']]);
   assert.match(signed.cards('approve')[0].text, /合并 app 前再看：目标分支 main 在保护检查之后又前进了/);
@@ -191,7 +261,7 @@ test('PR 在交付之外被合并：停在对账卡写明，不记成这次签�
   await Promise.all([{}, { policy: true }].map(async over => {
     const f = setup(t, { joiners, ...over }), result = await f.go({ collect: [register('run-api\nrun-app'), { choice: 'stop' }], ...!over.policy && { approve: [{ choice: 'approve', options: { o_0_0: true, o_1_0: true } }] }, reconcile: [{ choice: 'retry' }, { choice: 'collect' }] },
       { actions: { 'fast-forward-repo': () => { outside(f); return { result: 'updated' }; } } });
-    assert.deepEqual([result.end, f.merges(), f.ran.map(run => run.project)], ['stopped', ['api'], ['p-api']]);
+    assert.deepEqual([result.end, f.merges(), f.ran.map(run => run.instance)], ['stopped', ['api'], ['i-api']]);
     for (const card of result.cards('reconcile')) assert.match(card.text, /app 的 PR .*已在流程之外合并，这次交付没有发起过它的合并/);
     assert.deepEqual(JSON.parse(result.result).members.map(m => [m.runId, m.state, m.commit]), [['run-api', 'merged', '1e'.repeat(20)], ['run-app', 'stale', '']]);
   }));
@@ -209,9 +279,66 @@ test('一个项目合并之后又有新改动：不能再登记它的第二个 P
   }, register('run-app-2')], approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }] });
   const texts = result.cards('collect').map(card => card.text);
   assert.match(texts[2], /同一个项目登记了两个 PR：一次交付里一个项目只合一个，另一个留到下一次交付/);
-  assert.match(texts[2], /合并之后又有了新改动：api。一次交付里一个项目只合一个 PR/);
+  assert.match(texts[2], /### 没有纳入本批\n一次交付里一个项目只合一个 PR。.*\n- api c+：合并之后又有了新改动\n/);
   assert.doesNotMatch(texts[2], /git -C "api"/);
   assert.deepEqual([result.end, f.merges(), JSON.parse(result.result).members.map(m => m.runId)], ['done', ['api', 'app'], ['run-api', 'run-app-2']]);
+  assert.deepEqual(JSON.parse(result.result).notIncluded, [{ instanceId: 'i-api', mount: 'api', projectId: 'p-api', head: sha('c'), reason: 'changed-after-merge' }]);
+});
+
+test('同一个项目的两份按仓实例分别核对：v1 合并后重扫，v2 的改动不当作已覆盖，也不说成合并之后的新改动，写明没有纳入本批', async t => {
+  const f = setup(t, { members: [ready('api'), ready('app')] }), url = ready('app').pr.url, still = { head: sha('f'), treeChanged: false, state: 'unchanged' };
+  const v1 = over => mount('v1/api', { instanceId: 'i-v1', ...over }), v2 = over => mount('v2/api', { instanceId: 'i-v2', ...over }), board = (...members) => { f.board.value = { ...snapshot(), members }; };
+  board(v1(), v2(still), mount('app'));
+  const result = await f.go({ collect: [{ choice: 'scope', note: 'v1/api app' }, register('run-api\nrun-app'), () => {
+    // v2 这时才有改动；app 冲突，要交新版本。
+    board(v1(), v2({ head: sha('c') }), mount('app', { head: sha('d') }));
+    f.put(ready('app', { runId: 'run-app-2', head: sha('d') }));
+    f.put(ready('api', { runId: 'run-v2', head: sha('c'), pr: { number: 2, url: 'https://github.com/acme/api/pull/2' } }));
+    return { choice: 'rescan' };
+  }, { choice: 'scope', note: 'app' }, register('run-v2\nrun-app-2'), register('run-app-2')],
+  approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }] }, { limit: 800 });
+  const texts = result.cards('collect').map(card => card.text), left = /### 没有纳入本批\n.*要在这次之后另外发起一次交付。\n- v2\/api c+：与已合并的 v1\/api 是同一个项目的两份，这一份的改动没有合并/;
+  assert.match(texts[3], left);
+  assert.match(texts[3], /已合入、不用再登记：v1\/api/);
+  assert.doesNotMatch(texts[3], /合并之后又有了新改动|git -C "v2\/api"/);
+  // 登记它：写明是哪两份，不收。
+  assert.match(texts[5], /同一个项目登记了两个 PR.*。v2\/api 与已合并的 v1\/api 是同一个项目的两份/);
+  assert.match(result.cards('approve')[1].text, left);
+  const done = JSON.parse(result.result);
+  assert.deepEqual([result.end, f.merges(), done.members.map(m => [m.runId, m.instanceId, m.mount])], ['done', ['api', 'app'], [['run-api', 'i-v1', 'v1/api'], ['run-app-2', 'i-app', 'app']]]);
+  assert.deepEqual(done.notIncluded, [{ instanceId: 'i-v2', mount: 'v2/api', projectId: 'p-api', head: sha('c'), reason: 'same-project-merged' }]);
+  assert.match(done.summary, left);
+  assert.match(f.told[0].text, /已全部合并。[\s\S]*另有 1 个目录的改动没有纳入本批，要另外交付。$/);
+});
+
+test('作废的那一份只由它自己、或同一个 PR 的新运行换掉：同项目另一份的新 PR 不算它的', async t => {
+  const f = setup(t, { members: [ready('api')] }), url = ready('api').pr.url, still = { head: sha('f'), treeChanged: false, state: 'unchanged' };
+  const board = (...members) => { f.board.value = { ...snapshot(), members }; };
+  const v1 = over => mount('v1/api', { instanceId: 'i-v1', ...over }), v2 = over => mount('v2/api', { instanceId: 'i-v2', ...over });
+  board(v1(), v2(still));
+  const result = await f.go({ collect: [{ choice: 'scope', note: 'v1/api' }, register('run-api'), () => {
+    board(v1(still), v2({ head: sha('c') }));
+    f.put(ready('api', { runId: 'run-other', head: sha('c'), pr: { number: 2, url: 'https://github.com/acme/api/pull/2' } }));
+    return { choice: 'rescan' };
+  }, { choice: 'scope', note: 'v2/api' }, register('run-other'), () => { f.put(ready('api', { runId: 'run-same', head: sha('c') })); return register('run-same'); }],
+  approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }] }, { limit: 800 });
+  assert.match(result.cards('collect')[5].text, /须重新登记剩余的成员，缺 v1\/api 的新运行（原来是 run-api）/);
+  assert.deepEqual([result.end, JSON.parse(result.result).members.map(m => [m.runId, m.instanceId])], ['done', [['run-same', 'i-v2']]]);
+});
+
+test('台账里的清单坏了或是旧版：写明原因并要求重新扫描，不抛异常、不降级成手动收集；重扫后接着用', async t => {
+  for (const [name, change, why] of [['旧版', s => ({ ...s, version: 1 }), /环境改动清单须是 v2，实际收到的是 1/], ['缺版本', ({ version, ...s }) => s, /实际收到的没有写版本/],
+    ['成员没了', ({ members, ...s }) => s, /环境改动清单不合规范/], ['成员不是列表', s => ({ ...s, members: 'x' }), /环境改动清单不合规范/], ['空的', () => null, /实际收到的没有写版本/]]) {
+    const f = setup(t, { members: [ready('api')] }), path = f.w.at('artifacts/deliver.json');
+    // 扫描落盘之后、整理登记任务之前坏掉，只坏一次。
+    let spoilt = false;
+    const spoil = () => { if (spoilt) return; spoilt = true; const ledger = f.w.artifact('deliver'); writeFileSync(path, JSON.stringify({ ...ledger, snapshot: change(ledger.snapshot) })); };
+    const result = await f.go({ collect: [register('run-api'), { choice: 'none' }, { choice: 'rescan' }, register('run-api')], approve: [{ choice: 'approve' }] }, { inputs: { title: '接口', expected: 'api' }, before: { context: spoil } });
+    const texts = result.cards('collect').map(card => card.text);
+    for (const text of texts.slice(0, 3)) { assert.match(text, /上次扫描留下的清单不能接着用，请选「重新扫描」/, name); assert.match(text, why, name); assert.doesNotMatch(text, /不是多仓环境的会话|没有待交付的改动/, name); }
+    assert.match(texts[3], /工作区 workspace-1/, name);
+    assert.deepEqual([result.end, f.merges()], ['done', ['api']], name);
+  }
 });
 
 test('合并冲突只作废这个成员：先合的保留，它由新运行换掉、沿用同一个 PR，没作废的原样登记', async t => {
@@ -277,7 +404,7 @@ test('合并后流程失败可重跑或写原因跳过；候选变了只有用�
       if (runs === 3) throw new Error('挂点 merged 的加入者已经变了（binding_conflict）');
       return { runs: [] };
     },
-    relist: () => ({ list: [{ id: 'site', name: '网站', default: false }, { id: 'extra', name: '新来的', default: true }], optionsDigest: digest('2') }) } });
+    'relist-instance': () => ({ list: [{ id: 'site', name: '网站', default: false }, { id: 'extra', name: '新来的', default: true }], optionsDigest: digest('2') }) } });
   assert.equal(result.end, 'done');
   assert.match(result.cards('hook-stuck')[0].text, /部署失败[\s\S]*child-1/);
   assert.match(result.cards('hook-stuck')[1].text, /跳过要在备注写原因/);
@@ -314,8 +441,13 @@ test('签署落盘后中断、重跑「记下签署」：照原来的签署去�
 });
 
 test('登记备注、要不要本人批准的汇总与勾选项的边界', () => {
-  assert.deepEqual(parseRegistration('a\n\n coda://workflow-runs/b '), { members: ['a', 'b'] });
-  for (const [note, why] of [['', /每行写一个成员/], [undefined, /每行写一个成员/], ['a\na', /不能登记两次/], ['a\ncoda://workflow-runs/a', /不能登记两次/], ['coda://threads/x', /每行写一个成员/], ['{"stages":[]}', /每行写一个成员/]]) assert.match(parseRegistration(note).error, why, note);
+  assert.deepEqual(parseRegistration('a\n\n b '), { members: ['a', 'b'] });
+  const id = '0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b', other = '1f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b';
+  assert.deepEqual(parseRegistration(`${id}\ncoda://coda.workflow/run/${other}`), { members: [id, other] });
+  assert.deepEqual(parseRegistration(`coda://workflow-runs/${id}\n${other}`), { members: [id, other] });
+  assert.match(parseRegistration(`${id}\ncoda://coda.workflow/run/${id}`).error, /不能登记两次/);
+  for (const bad of [`coda://coda.workflow/run/${id}?attempt=1`, `coda://workflow-runs/${id}?attempt=1`, `coda://coda.workflow/run/${id}#x`, `coda://workflow-runs/${id}#tail`, `coda://workflow-runs/${id}/x`, `coda://workflow-runs/${id.slice(0, 8)}`, `coda://workflow-runs/${id.toUpperCase()}`, 'coda://workflow-runs/run-api', `${id}#tail`, `coda://coda.workflow/workflow/${id}`, `coda://alice.workflow/run/${id}`]) assert.match(parseRegistration(bad).error, /每行写一个/, bad);
+  for (const [note, why] of [['', /每行写一个成员/], [undefined, /每行写一个成员/], ['a\na', /不能登记两次/], [`${id}\ncoda://workflow-runs/${id}`, /不能登记两次/], ['coda://threads/x', /每行写一个成员/], ['{"stages":[]}', /每行写一个成员/]]) assert.match(parseRegistration(note).error, why, note);
   const head = sha('a'), checks = { approvalRuns: [{}] }, needs = { base: sha('b'), head, items: [], unknown: [] }, checkedBase = sha('b');
   assert.deepEqual(needsOf({ head, checkedBase, checks, approvalNeeds: needs }), { items: [], unknown: [] });
   for (const approvalNeeds of [undefined, null, [], { head, items: [] }, { head, items: [''], unknown: [] }, { head, items: ['两\n行'], unknown: [] }, { head, items: [], unknown: [1] }]) assert.deepEqual(needsOf({ head, checks, approvalNeeds }), { items: [], unknown: ['凭据里的这项信息读不懂'] });

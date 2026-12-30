@@ -98,7 +98,7 @@ test('默认去向创建新会话时，已有 Ultra 计数不省略完整说明'
   assert.deepEqual(await plugin().get('ultra')(object), { tell: [on(subagents)] });
 });
 
-// 流程脚本经 `coda self` 问宿主的两件事（plugins/composer/main.mjs）：只读 coda/workflow-run@1 记录，对着一个假的 Coda。
+// 流程脚本经 `coda self` 问宿主的两件事（plugins/composer/main.mjs）：只读 coda/workflow-run@2 记录，对着一个假的 Coda。
 const RUN_URL = 'https://github.com/Acme/App/pull/7';
 const record = (id, spec, state = 'running', local = true, status = {}) => ({ id, local, plugin: 'coda', spec: { project: 'p1', name: spec.workflow, commit: null, ref: null, inputs: {}, origin: { by: 'user' }, ...spec }, status: { state, ...status } });
 const RECORDS = [
@@ -113,6 +113,9 @@ const RECORDS = [
   record('pr-other-project', { workflow: 'pull-request', plugin: 'review', key: RUN_URL.toLowerCase(), project: 'p2' }),
   record('review-only', { workflow: 'pull-request-review', plugin: 'review', key: RUN_URL.toLowerCase() }),
   record('develop-1', { workflow: 'develop', plugin: 'composer' }),
+  // 不带仓的运行（机器根）：spec 里没有 project。
+  record('no-repo', { workflow: 'clean-acceptance', plugin: 'composer', project: undefined }),
+  record('no-repo-pr', { workflow: 'pull-request', plugin: 'review', project: undefined, key: RUN_URL.toLowerCase() }),
 ];
 async function peer() {
   const handlers = new Map(), reads = [], disposed = [];
@@ -122,22 +125,23 @@ async function peer() {
     get: async ref => {
       reads.push(['get', ref]);
       if (ref.id === 'unavailable') throw Object.assign(new Error('宿主暂不可用（service_unavailable）'), { code: 'service_unavailable' });
-      return RECORDS.find(found => found.id === ref.id && ref.kind === 'coda/workflow-run@1') ?? null;
+      return RECORDS.find(found => found.id === ref.id && ref.kind === 'coda/workflow-run@2') ?? null;
     },
     list: async (kind, filter) => { reads.push(['list', kind, filter]); return RECORDS; },
     // 宿主把 history 声明为 safe 查询：用 coda.call 调会被拒。
-    call: async (ref, operation) => { reads.push(['call', ref, operation]); throw Object.assign(new Error(`invalid_input: coda/workflow-run@1/${operation} 是查询，用 coda.query`), { code: 'invalid_input' }); },
+    call: async (ref, operation) => { reads.push(['call', ref, operation]); throw Object.assign(new Error(`invalid_input: coda/workflow-run@2/${operation} 是查询，用 coda.query`), { code: 'invalid_input' }); },
     query: async (ref, operation, input) => { reads.push(['query', ref, operation, input]); return { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }], retainedInstances: 1, historyPruned: false, next: null }; },
   };
   const handle = await activate(coda);
   return { ask: (name, input) => handlers.get(name)(input), handlers, reads, handle, disposed };
 }
 
-test('self run：按运行 ID 读一条 coda/workflow-run@1，带项目、提供者、是不是本机的，以及原样的 spec 与 status（已完成作业的输出、当前节点）', async () => {
+test('self run：按运行 ID 读一条 coda/workflow-run@2，带项目、提供者、是不是本机的，以及原样的 spec 与 status（已完成作业的输出、当前节点）', async () => {
   const { ask, reads } = await peer(), deliver = RECORDS[0];
   assert.deepEqual(await ask('run', { run: 'deliver-1' }), { id: 'deliver-1', local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'waiting', spec: deliver.spec, status: deliver.status });
   assert.deepEqual((await ask('run', { run: 'pr-project' })).plugin, null, '项目自己的流程没有提供者');
-  assert.deepEqual(reads, [['get', { kind: 'coda/workflow-run@1', id: 'deliver-1' }], ['get', { kind: 'coda/workflow-run@1', id: 'pr-project' }]]);
+  assert.deepEqual(reads, [['get', { kind: 'coda/workflow-run@2', id: 'deliver-1' }], ['get', { kind: 'coda/workflow-run@2', id: 'pr-project' }]]);
+  assert.deepEqual([(await ask('run', { run: 'no-repo' })).project, (await ask('run', { run: 'no-repo' })).workflow], [null, 'clean-acceptance'], '不带仓的运行 project 是 null');
   // 运行不存在是答案（登记输错 ID 回到收集卡更正）；宿主暂不可用照样抛错，让步骤失败、可重试。
   assert.deepEqual(await ask('run', { run: 'missing' }), { found: false });
   await assert.rejects(ask('run', { run: 'unavailable' }), /service_unavailable/);
@@ -148,29 +152,29 @@ test('self pull-request-runs：项目里还没结束、跟着这个 PR 的运行
   const { ask, reads } = await peer();
   const { runs } = await ask('pull-request-runs', { project: 'p1', url: RUN_URL });
   assert.deepEqual(runs, [{ id: 'pr-plugin', plugin: 'review', state: 'waiting' }, { id: 'pr-project', plugin: null, state: 'cancelling' }, { id: 'pr-other-session', plugin: 'review', state: 'running' }]);
-  assert.deepEqual(reads, [['list', 'coda/workflow-run@1', { scope: 'local' }]]);
+  assert.deepEqual(reads, [['list', 'coda/workflow-run@2', { scope: 'local' }]]);
   assert.deepEqual((await ask('pull-request-runs', { project: 'p2', url: RUN_URL.toLowerCase() })).runs.map(r => r.id), ['pr-other-project']);
   assert.deepEqual((await ask('pull-request-runs', { project: 'p1', url: 'https://github.com/acme/app/pull/9' })).runs, []);
   for (const input of [{ project: 'p1' }, { url: RUN_URL }, { project: '', url: RUN_URL }, undefined]) await assert.rejects(ask('pull-request-runs', input), /需要 project 与 url/, JSON.stringify(input));
 });
 
-test('self node-history：经 coda/workflow-run@1 的 history 查询（coda.query）读一个节点的实例（含 error 与 called）', async () => {
+test('self node-history：经 coda/workflow-run@2 的 history 查询（coda.query）读一个节点的实例（含 error 与 called）', async () => {
   const { ask, reads } = await peer();
   assert.deepEqual(await ask('node-history', { run: 'deliver-1', node: 'discover' }),
     { instances: [{ executionId: 'e1', state: 'failed', error: '「读取环境改动」失败：运行所属的会话没有冻结的环境', called: [] }] });
-  assert.deepEqual(reads, [['query', { kind: 'coda/workflow-run@1', id: 'deliver-1' }, 'history', { node: 'discover' }]], 'history 是查询，走 coda.query 不走 coda.call');
+  assert.deepEqual(reads, [['query', { kind: 'coda/workflow-run@2', id: 'deliver-1' }, 'history', { node: 'discover' }]], 'history 是查询，走 coda.query 不走 coda.call');
   for (const input of [{ run: 'deliver-1' }, { node: 'discover' }, { run: '', node: 'x' }, undefined]) await assert.rejects(ask('node-history', input), /需要 run 与 node/, JSON.stringify(input));
 });
 
-test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 coda/workflow-run@1、插件 API Level 112 与主版本 16，版本与锁文件一致', async () => {
+test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 coda/workflow-run@2、插件 API Level 114 与主版本 17，版本与锁文件一致', async () => {
   const { handlers, handle, disposed } = await peer();
   assert.deepEqual([...handlers.keys()].sort(), ['node-history', 'pull-request-runs', 'run']);
   handle.dispose();
   assert.deepEqual(disposed.sort(), ['node-history', 'pull-request-runs', 'run']);
-  assert.deepEqual(manifest.uses, { 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@1': ['read'] });
-  assert.deepEqual(manifest.optionalUses, { 'coda/thread@1': ['workspace'] });
-  assert.deepEqual([manifest.engines.coda, manifest.main], [112, 'main.mjs']);
-  assert.match(manifest.version, /^16\.\d+\.\d+$/);
+  assert.deepEqual(manifest.uses, { 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@2': ['read'] });
+  assert.equal(manifest.optionalUses, undefined);
+  assert.deepEqual([manifest.engines.coda, manifest.main], [114, 'main.mjs']);
+  assert.match(manifest.version, /^17\.\d+\.\d+$/);
   const lock = JSON.parse(readFileSync(new URL('../../../plugins/composer/package-lock.json', import.meta.url), 'utf8'));
   assert.deepEqual([lock.version, lock.packages[''].version], [manifest.version, manifest.version]);
   assert.ok(manifest.files.includes('main.mjs') && manifest.files.includes('scripts') && manifest.activationEvents.includes('onStartupFinished'));

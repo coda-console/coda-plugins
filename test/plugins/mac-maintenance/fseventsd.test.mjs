@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { pluginEnv, run } from '../command.mjs';
 
 // A tool that logs its arguments and then runs `body`.
@@ -93,4 +94,24 @@ test('文件事件服务守护 does nothing outside macOS', async t => {
   assert.match(result.stdout, /不是 macOS/);
   assert.equal(g.calls(), '');
   assert.equal(g.output(), '');
+});
+
+test('文件事件服务守护 is a run of no repository: no coda:scope, its period from the setting, nothing checked out, and no repository read', async t => {
+  const file = path => readFileSync(new URL(`../../../plugins/mac-maintenance/${path}`, import.meta.url), 'utf8'), name = 'mac-fseventsd-guard', xml = file(`.coda/workflows/${name}.bpmn`);
+  assert.equal(await workflowProblem(xml, name), null);
+  assert.doesNotMatch(xml, /coda:scope/);
+  const process_ = (await readWorkflow(xml, name)).root.rootElements.find(e => e.$type === 'bpmn:Process'), nodes = process_.flowElements;
+  // A timer mounted in an environment asks coda:enabled alone at its due time, never coda:autoRun: the switch is written there, and off unless asked for.
+  assert.deepEqual([process_.enabled, process_.autoRun], ['=vars.mac-maintenance.fseventsdGuard', undefined]);
+  const settings = JSON.parse(file('package.json')).contributes.configuration.properties;
+  assert.equal(settings['mac-maintenance.fseventsdGuard'].default, false);
+  assert.match(settings['mac-maintenance.fseventsdSchedule'].description, /建议周期[\s\S]*在环境里那个「定时」实例上改/);
+  assert.equal(nodes.find(e => e.$type === 'bpmn:StartEvent').eventDefinitions[0].timeCycle.body, '=vars.mac-maintenance.fseventsdSchedule');
+  assert.deepEqual(nodes.filter(e => e.$type === 'bpmn:ScriptTask').map(e => e.checkout), ['false']);
+  assert.equal(JSON.parse(file('package.json')).engines.coda, 114, 'an older Coda runs a flow of no repository in every project');
+  assert.doesNotMatch(file('scripts/fseventsd-guard.mjs'), /process\.cwd|CODA_PROJECT|GITHUB_REPOSITORY|GITHUB_WORKSPACE|\bgit\b/);
+  // The step says how it stands from an empty directory of its own, with nothing a repository's step is given.
+  const g = guard(t), result = await g.go({ CODA_ARBITER: '1', GITHUB_REPOSITORY: '', GITHUB_SHA: '', GITHUB_WORKSPACE: '' });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(g.output(), /^line=fseventsd 占用 8 MB/);
 });

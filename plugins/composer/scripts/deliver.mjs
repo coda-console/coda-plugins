@@ -1,7 +1,7 @@
-// 需求交付（README「需求交付」）：发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
+// 需求交付（README「需求交付」）：发现会话工作区各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
 // 单张批准卡签署本阶段，逐仓串行合并并在真实合并提交上运行各仓的合并后流程。台账是本次运行产物里的 deliver.json（v2，原子写）。
 import { development, developmentContext, handoffProblem, scopeSummary, selectScope } from './environment-development.mjs';
-import { deliveryMembers, scanBaseline } from './delivery-baseline.mjs';
+import { baselineLines, deliveryMembers, located, memberOf, movedWorkspace, quotedPath, readSnapshot, reasonsText, restoredProblem, scanBaseline, shortMount, withoutWorkspace, workspaceRoot } from './delivery-baseline.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,17 +65,24 @@ function load() {
 // 交回「登记成员」的话：收集任务展示后由下一次登记清掉。
 const tell = text => writeFileSync(feedbackPath, text);
 const told = () => existsSync(feedbackPath) ? readFileSync(feedbackPath, 'utf8') : '';
-// 环境：mode 为 environment（带快照）、plain（确认没有冻结环境）或 failed（读环境失败，只能重新扫描或放弃）。
-const environment = () => {
+// 环境：mode 为 environment（带 v2 快照）、plain（宿主明说会话没有工作区）或 failed（读环境失败，只能重新扫描或放弃）。
+// 上次扫描落盘的清单照 v2 重新核对一遍：文件坏了、清单坏了或是旧版，都按读环境失败处理并写明原因，不拿它往下算。
+const scanned = await (async () => {
   if (!existsSync(environmentPath)) return { mode: 'failed', error: '还没有扫描环境' };
-  const found = JSON.parse(readFileSync(environmentPath, 'utf8'));
-  if (found.snapshot) found.snapshot.members = deliveryMembers(ledger.development, found.snapshot.members, ledger.members.filter(member => member.merge));
-  return found;
-};
-// 环境模式下可登记的项目：冻结环境里 entry、unique 映射的成员。
-const allowedProjects = ({ mode, snapshot }) => mode === 'environment' ? snapshot.members.filter(m => m.mapping === 'entry' || m.mapping === 'unique').map(m => m.projectId) : null;
+  let found;
+  try { found = JSON.parse(readFileSync(environmentPath, 'utf8')); } catch { /* 往下按认不出处理 */ }
+  if (!['environment', 'plain', 'failed'].includes(found?.mode)) return { mode: 'failed', error: '上次扫描留下的记录读不出来，请选「重新扫描」' };
+  const error = found.mode === 'environment' ? await restoredProblem(found.snapshot) : '';
+  return error ? { mode: 'failed', error } : found;
+})();
+const environment = () => scanned.mode !== 'environment' ? scanned
+  : { ...scanned, snapshot: { ...scanned.snapshot, members: deliveryMembers(ledger.development, scanned.snapshot.members, ledger.members.filter(member => member.merge)) } };
+// 环境模式下可登记的项目：工作区里各仓登记的项目。
+const allowedProjects = ({ mode, snapshot }) => mode === 'environment' ? snapshot.members.map(m => m.projectId).filter(Boolean) : null;
 // 非环境会话里宿主只许发起项目的跨项目挂点：别的项目的成员不列、不跑合并后流程。
-const hooksSkipped = (ledger, member) => environment().mode !== 'environment' && member.ready.projectId !== ledger.entryProjectId;
+const hooksSkipped = (ledger, member) => environment().mode === 'plain' && member.ready.projectId !== ledger.ownProjectId;
+// 交给宿主动作的仓：工作区里的按仓实例认，没有工作区的按项目认。两个参数互斥，流程按 instance 空不空走不同的节点。
+const repositoryOf = member => ({ instance: member.instanceId ?? '', project: member.instanceId ? '' : member.ready.projectId });
 // 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全（GH_REPO 让 gh 按仓库的 owner 选账号，不带会话）。
 // owner、name 用 -f 原样传字符串（-F 会把纯数字、true/false/null 转型，把 @ 开头的当文件读），只有 number 用 -F 传整数。
 const viewPr = url => {
@@ -188,45 +195,47 @@ function contextText(ledger) {
   const handoff = `refs/heads/delivery/${runId}`;
   if (found.mode === 'environment') {
     const { snapshot } = found;
-    lines.push(`环境：checkout ${snapshot.checkoutId}，入口项目 ${snapshot.entryProjectId}。`);
-    const blocked = snapshot.members.filter(m => m.disposition === 'blocked'), unchanged = snapshot.members.filter(m => m.disposition === 'no-net-change');
+    lines.push(`工作区 ${snapshot.workspaceId}，环境 ${snapshot.environmentId}。目录名都是相对工作区根的路径，仓之间没有主次。`);
+    const blocked = snapshot.members.filter(m => m.delivery.state === 'blocked'), unchanged = snapshot.members.filter(m => m.delivery.state === 'no-net-change');
     const plan = ledger.development;
     const work = plan && developmentContext(plan, snapshot, runId);
-    if (work) lines.push(...work.lines);
-    const ready = work?.ready ?? snapshot.members.filter(m => m.disposition === 'ready');
+    if (work) lines.push(...work.lines, ...baselineLines(plan));
+    const ready = work?.ready ?? snapshot.members.filter(m => m.delivery.state === 'ready');
     if (blocked.length) {
-      lines.push('', '### 阻塞（不处理不能签署；处理后选「重新扫描」。流程不会替你提交、切分支、注册项目，也不会默选候选项目）');
+      lines.push('', '### 阻塞（不处理不能签署；处理后选「重新扫描」。流程不会替你提交、切分支、注册项目，也不会建远端仓库）');
       for (const m of blocked) {
-        lines.push(`- ${m.mount}（${m.repo}，工作树 ${m.worktree}）：${m.reasons.join('、')}`);
-        if (m.reasons.includes('AMBIGUOUS_PROJECT')) lines.push(`  候选项目：${m.candidates.map(c => `${c.name}（${c.id}）`).join('、')}，请交用户确定`);
+        lines.push(`- ${m.mount}（${m.repo ?? '没有远端仓库'}，工作树 ${m.worktree}）：${reasonsText(m.delivery.reasons)}`);
       }
     }
     if (unchanged.length) {
       lines.push('', '### 没有净改动，不交付');
-      for (const m of unchanged) lines.push(`- ${m.mount}（${m.repo}）：head ${short(m.head)} 与冻结提交 ${short(m.frozenCommit)} 的树相同`);
+      for (const m of unchanged) lines.push(`- ${m.mount}（${m.repo ?? '没有远端仓库'}）：head ${short(m.head)} 与冻结提交 ${short(m.frozenCommit)} 的树相同`);
     }
     if (ready.length) {
       lines.push('', '### 有改动，可交付（每仓先推送精确提交，再在那个项目发起成员流程；都要登记进某个阶段才能签署）');
+      const { root, problem } = workspaceRoot(snapshot);
+      if (problem && problem !== plan?.baselineProblem) lines.push(`没能在本机证实工作区在哪，下面的目录都写成相对工作区根的路径：${problem}。`);
       for (const m of ready) {
+        const at = located(root, m);
         const ref = `${handoff}/${m.head}`;
         // 冻结基线是这个仓要投的目标分支：交接参数显式带上 base，不让成员流程按默认分支另找目标。
         const base = m.baseRef ? `, base: "${m.baseRef}"` : '';
         lines.push(`- ${m.mount}（${m.repo}，项目 ${m.projectId}）head ${m.head}，冻结基线 ${m.baseRef || '未知'}`,
-          `  1. 推送：git -C "${m.mount}" push --force-with-lease=${ref}: origin ${m.head}:${ref}（只在引用不存在时成功；被拒时用 git ls-remote origin ${ref} 查看，已指向 ${m.head} 即算成功，否则是冲突，停下交用户，不要强推）`,
+          `  1. 推送${at ? '' : '（目录相对工作区根）'}：git -C ${quotedPath(at ?? m.mount)} push --force-with-lease=${ref}: origin ${m.head}:${ref}（只在引用不存在时成功；被拒时用 git ls-remote origin ${ref} 查看，已指向 ${m.head} 即算成功，否则是冲突，停下交用户，不要强推）`,
           `  2. 发起：workflow_run(project="${m.projectId}", workflow="simple", inputs={ delivery: "${runId}", handoffRef: "${ref}", handoffHead: "${m.head}"${base}${plan?.agents.reviewer ? `, reviewer: ${JSON.stringify(plan.agents.reviewer)}` : ''} })。${base && !plan ? `若有意改投其他目标分支，请显式修改 base。` : ''}不要用跨项目 callActivity 调插件流程。`,
           `  冻结工作树的提交 ${short(m.head)} 只能按上面的 simple 交接交付：不要另起不带这个提交的 develop，head 不是 ${short(m.head)} 的 develop 成员登记会被拒。复杂改动要改走独立 develop 分支（workflow="develop"、inputs={ delivery: "${runId}"${base}, … }），先确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」。`);
       }
     }
-    if (!work && !blocked.length && !ready.length) lines.push('', '冻结环境里没有待交付的改动。');
+    if (!work && !blocked.length && !ready.length) lines.push('', '工作区里没有待交付的改动。');
   } else if (found.mode === 'plain') {
     lines.push('非环境会话：成员须是本机停在「待交付」、交出 memberReady v1 的 review/simple 或 composer/develop 运行（inputs.delivery 为本运行）。宿主只许发起项目的跨项目挂点：非发起项目的成员只合并，不列、不跑合并后流程；需要跨仓挂点请从多仓环境会话发起交付。');
-  } else lines.push(`读取冻结环境失败，不能登记也不能按「无待交付成员」结束：${found.error || '原因读不到'}\n排查后选「重新扫描」，或选「放弃」。`);
-  if (!ledger.development) lines.push('', '复杂成员已在独立的 develop 分支开发、属于冻结环境的，也可凭它的 memberReady 登记：那个仓的冻结工作树须没有改动，或停在与它的 PR 相同的 head。');
+  } else lines.push(`读取环境改动失败，不能登记也不能按「无待交付成员」结束：${found.error || '原因读不到'}\n排查后选「重新扫描」，或选「放弃」。`);
+  if (!ledger.development) lines.push('', '复杂成员已在独立的 develop 分支开发、仓在这个工作区里的，也可凭它的 memberReady 登记：那个仓的冻结工作树须没有改动，或停在与它的 PR 相同的 head。');
   if (policyReady()) lines.push('', '合并策略有效：逐仓核对后勾选「已逐仓排除须本人批准的改动」（noProtectedChanges）才会自动签署；涉及受保护类别就照常报备，由本人批准。');
   if (ledger.members.length) {
     lines.push('', '### 已登记成员');
     for (const member of ledger.members) {
-      lines.push(`- 阶段 ${member.stage + 1}：${member.name} ${member.ready.pr.url}（运行 ${member.id}，attempt ${member.ready.attempt}，head ${short(member.ready.head)}）${member.merge ? `已合并 ${member.merge.oid}${settleText(member)}` : member.status === 'needs-recheck' ? `须重跑门禁：${member.recheck}` : ''}`);
+      lines.push(`- 阶段 ${member.stage + 1}：${member.name}${member.mount && member.mount !== member.name ? `（${member.mount}）` : ''} ${member.ready.pr.url}（运行 ${member.id}，attempt ${member.ready.attempt}，head ${short(member.ready.head)}）${member.merge ? `已合并 ${member.merge.oid}${settleText(member)}` : member.status === 'needs-recheck' ? `须重跑门禁：${member.recheck}` : ''}`);
     }
   }
   const feedback = told();
@@ -263,18 +272,18 @@ function decisionsText(members) {
 }
 // 批准卡正文：最上面是留给用户决定的改动，然后是执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
 function cardBody(ledger, frozen = false) {
-  const stage = stageOf(ledger), mounts = Object.fromEntries((environment().snapshot?.members ?? []).filter(m => m.projectId).map(m => [m.projectId, m.mount]));
+  const stage = stageOf(ledger);
   const pending = pendingIn(ledger, stage), released = pending.filter(([member]) => member.ready.reviewOverride).map(([member]) => member.name);
   const summary = acceptanceSummary(ledger);
   const lines = [decisionsText(pending.map(([member]) => member)), ...summary ? [...summary.allSkipped ? [`**${summary.warning}** 合并须勾选「确认按 0 端实测合并」。`] : [],
     `**设备验收**：实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端（${summary.text}）`] : [],
     `**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请先看下面各成员的主 Agent 意见，确认后再批准。**`] : [],
-    ...ledger.development ? [scopeSummary(ledger.development, [...new Set(ledger.members.map(m => mounts[m.ready.projectId] ?? m.name))])] : [],
+    ...ledger.development ? [scopeSummary(ledger.development, [...new Set(ledger.members.map(m => m.mount ?? m.name))])] : [],
     ...ledger.protectedCategories?.length ? [`**登记时报备的受保护改动**：${categoryNames(ledger.protectedCategories)}`] : [],
     `### 第 ${stage + 1}/${ledger.stages.length} 阶段：按顺序逐仓合并`];
   pending.forEach(([member], order) => {
     const { ready } = member, checks = ready.checks ?? {};
-    lines.push(`${order + 1}. **${ready.repo}** PR #${ready.pr.number}（${member.name}，项目 ${ready.projectId}${mounts[ready.projectId] ? `，${mounts[ready.projectId]}` : ''}）${ready.pr.url}`,
+    lines.push(`${order + 1}. **${ready.repo}** PR #${ready.pr.number}（${member.name}，项目 ${ready.projectId}${member.mount ? `，${member.mount}` : ''}）${ready.pr.url}`,
       `   base ${ready.base} @ ${ready.checkedBase}，expectedHead ${ready.head}，合并方式 ${ready.method}`,
       `   检查：项目检查 ${checks.checkRuns?.length ?? 0} 项、合并前检查 ${checks.premergeRuns?.length ?? 0} 项、GitHub 检查于 ${short(checks.githubHead)}；设备验收：${!member.acceptance ? '未参与' : summary?.allSkipped ? `已安装 ${member.acceptance.head}（设备验收全部跳过）` : `验收了 ${member.acceptance.head}`}`,
       ...overrideLines(ready.reviewOverride));
@@ -470,7 +479,7 @@ function recordMerged(ledger, member, pr) {
   }
   // worktreeHead 是最近一次快照里冻结工作树停的提交（非环境会话没有）。
   const merge = { oid: pr.mergeCommit.oid, prHead: pr.headRefOid, baseRef: pr.baseRefName, observedAt: now(),
-    worktreeHead: environment().snapshot?.members.find(m => m.projectId === member.ready.projectId)?.head };
+    worktreeHead: environment().snapshot?.members.find(m => m.instanceId === member.instanceId)?.head };
   const first = landedOn(member.ready, merge.oid);
   if (first) Object.assign(merge, { firstParent: first, baseDrift: first !== member.ready.checkedBase });
   Object.assign(member, { merge, phase: 'merged', status: 'merged' });
@@ -581,29 +590,29 @@ switch (action) {
     output('title', env.TITLE);
     output('goal', env.GOAL);
     break;
-  // 环境会话：严格校验冻结环境的改动清单；不合规范直接失败，不当作没有改动。
+  // 环境会话：严格校验工作区的改动清单，只收 v2；不合规范直接失败，不当作没有改动。
   case 'environment': {
-    let snapshot;
-    try { snapshot = JSON.parse(env.SNAPSHOT); } catch { stop('环境改动清单不是 JSON'); }
-    const { environmentChangesProblem } = await workflowValidators();
-    const problem = environmentChangesProblem(snapshot);
-    if (problem) stop(`环境改动清单不合规范：${problem}`);
-    if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
+    const { snapshot, error } = await readSnapshot(env.SNAPSHOT);
+    if (error) stop(error);
+    // 旧冻结环境的台账按项目认成员，没有仓实例，接不上工作区的清单。
+    if (ledger.checkoutId) stop(`台账来自旧冻结环境 ${ledger.checkoutId}，不能接着用工作区 ${snapshot.workspaceId} 的清单：请重新发起交付`);
+    const moved = ledger.workspaceId && movedWorkspace(ledger, snapshot);
+    if (moved) stop(moved);
     scanBaseline(ledger.development, snapshot, ledger.members.filter(member => member.merge));
-    Object.assign(ledger, { checkoutId: snapshot.checkoutId, entryProjectId: snapshot.entryProjectId });
+    Object.assign(ledger, { workspaceId: snapshot.workspaceId, environmentId: snapshot.environmentId });
     save(ledger);
     writeFileSync(environmentPath, JSON.stringify({ mode: 'environment', snapshot }));
     break;
   }
-  // session-environment-changes 失败：只有宿主明确说会话没有冻结环境、且本交付从没在环境模式下时，才降级为多仓收集（仍只收 memberReady v1）；
+  // session-environment-changes 失败：只有宿主明确说会话没有工作区、且本交付从没在环境模式下时，才降级为多仓收集（仍只收 memberReady v1）；
   // 清单读不到、越权、或问不清原因时一律阻断，把宿主的原话交给主 Agent，只能重新扫描或放弃。
   case 'plain': {
     const { error } = lastFailure('discover');
-    if (!ledger.development && !ledger.checkoutId && /运行所属的会话没有冻结的环境|没有本机会话/.test(error)) {
-      ledger.entryProjectId ??= self('run', { run: runId }).project;
+    if (!ledger.development && !ledger.workspaceId && !ledger.checkoutId && withoutWorkspace(error)) {
+      ledger.ownProjectId ??= self('run', { run: runId }).project;
       save(ledger);
       writeFileSync(environmentPath, JSON.stringify({ mode: 'plain', snapshot: null }));
-    } else writeFileSync(environmentPath, JSON.stringify({ mode: 'failed', error: error || '读不到「读取环境改动」失败的原因，不能确认没有冻结环境' }));
+    } else writeFileSync(environmentPath, JSON.stringify({ mode: 'failed', error: error || '读不到「读取环境改动」失败的原因，不能确认会话没有工作区' }));
     break;
   }
   case 'context':
@@ -622,7 +631,7 @@ switch (action) {
       break;
     }
     if (choice === 'rescan') { output('route', 'discover'); break; }
-    if (found.mode === 'failed') { tell(`读取冻结环境失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
+    if (found.mode === 'failed') { tell(`读取环境改动失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
     if (choice === 'scope') {
       const problem = ledger.development && found.snapshot ? selectScope(ledger.development, found.snapshot.members, note) : '手动交付请直接登记成员';
       if (!problem) save(ledger);
@@ -630,13 +639,13 @@ switch (action) {
       output('route', 'collect');
       break;
     }
-    const pending = (found.snapshot?.members ?? []).filter(m => m.disposition === 'ready' || m.disposition === 'blocked');
+    const pending = (found.snapshot?.members ?? []).filter(m => m.delivery.state === 'ready' || m.delivery.state === 'blocked');
     if (choice === 'complete') {
       const unfinished = ledger.members.filter(m => !m.merge || m.status !== 'done'), release = ledger.stages[owed(ledger)];
       const left = !ledger.continuous ? ['这次交付没有开长程模式，登记的成员做完会自动收尾'] : [
         unfinished.length && `还没合并或没收尾的成员：${unfinished.map(m => `${m.name} ${m.ready.pr.url}`).join('、')}`,
         release && `还没核验的依赖发布：${release.after.map(a => `${a.package}@${a.version}`).join('、')}`,
-        pending.length && `环境里还有待交付或被阻塞的改动：${pending.map(m => `${m.mount}${m.disposition === 'blocked' ? `（${m.reasons.join('、')}）` : ` ${m.head}`}`).join('、')}`,
+        pending.length && `环境里还有待交付或被阻塞的改动：${pending.map(m => `${m.mount}${m.delivery.state === 'blocked' ? `（${m.delivery.reasons.join('、')}）` : ` ${m.head}`}`).join('、')}`,
       ].filter(Boolean);
       if (left.length) { tell(`不能完成长程交付：${left.join('；')}。`); output('route', 'collect'); break; }
       ledger.state = ledger.members.length ? 'done' : 'empty';
@@ -679,12 +688,13 @@ switch (action) {
       if (drift.length) fail(`${id} 的 PR ${ready.pr.url} 与 memberReady 不符：${drift.join('；')}`);
       // 外部已开自动合并或已入队：GitHub 随时可能合并它，不是本交付签署后才合的，不收。
       if (queued(pr)) fail(`${id} 的 PR ${ready.pr.url} 已开启自动合并或已在合并队列中，请先在 GitHub 取消后再登记`);
-      const mapped = found.snapshot?.members.find(m => m.projectId === ready.projectId);
+      const { member: mapped, error: unclear } = memberOf(found.snapshot?.members ?? [], ready, record.spec.inputs);
+      if (unclear) fail(`${id}：${unclear}`);
       if (ledger.development) {
         const problem = handoffProblem(ledger.development, mapped, ready, record.spec.inputs);
         if (problem) fail(problem);
       }
-      fresh.set(id, { id, stage: null, name: mapped?.candidates[0].name ?? ready.repo.split('/').at(-1), ready, status: 'registered', offered: null, optionsDigest: null,
+      fresh.set(id, { id, instanceId: mapped?.instanceId ?? null, mount: mapped?.mount ?? null, stage: null, name: mapped ? shortMount(found.snapshot.members, mapped) : ready.repo.split('/').at(-1), ready, status: 'registered', offered: null, optionsDigest: null,
         signed: null, draft: null, selected: null, phase: null, merge: null, acceptance: null });
     }
     // 有已合并成员的阶段保留身份与 after 归属：它原来的成员重新登记时回到同一阶段；其余按登记的阶段接在后面。
@@ -714,16 +724,16 @@ switch (action) {
     if (new Set(urls).size !== urls.length) fail('同一条 PR 登记了两次');
     // 环境模式：最新快照里还有被阻塞的仓，或有改动的仓没登记进任何阶段，都不能签署。
     if (found.mode === 'environment') {
-      const blocked = found.snapshot.members.filter(m => m.disposition === 'blocked');
-      if (blocked.length) fail(`环境里还有被阻塞的仓：${blocked.map(m => `${m.mount}（${m.reasons.join('、')}）`).join('、')}。处理后选「重新扫描」`);
+      const blocked = found.snapshot.members.filter(m => m.delivery.state === 'blocked');
+      if (blocked.length) fail(`环境里还有被阻塞的仓：${blocked.map(m => `${m.mount}（${m.delivery.reasons.join('、')}）`).join('、')}。处理后选「重新扫描」`);
       // 已合并的成员只在它的 head 或合并提交就是盘面上的 head 时才算覆盖；盘面又有了新 head 就要为它登记未合并的新凭据。
       // 未合并的成员（simple 与 develop 都一样）head 要就是盘面上的 head：冻结工作树的提交不被别的 head 的凭据静默顶掉。
       // 使用独立分支的 develop 成员只在冻结工作树没有改动（不是 ready）时按自己的 PR 登记。
-      const covers = (member, m) => member.ready.projectId === m.projectId && (member.ready.head === m.head || member.merge?.oid === m.head);
-      const mismatches = found.snapshot.members.filter(m => m.disposition === 'ready').flatMap(m => members.filter(member => !member.merge && member.ready.source === 'develop'
-        && member.ready.projectId === m.projectId && member.ready.head !== m.head).map(member => `${m.mount} 有冻结工作树提交 ${m.head}，登记的 develop 成员 ${member.id} 的 head 是 ${member.ready.head}`));
+      const covers = (member, m) => member.instanceId === m.instanceId && (member.ready.head === m.head || member.merge?.oid === m.head);
+      const mismatches = found.snapshot.members.filter(m => m.delivery.state === 'ready').flatMap(m => members.filter(member => !member.merge && member.ready.source === 'develop'
+        && member.instanceId === m.instanceId && member.ready.head !== m.head).map(member => `${m.mount} 有冻结工作树提交 ${m.head}，登记的 develop 成员 ${member.id} 的 head 是 ${member.ready.head}`));
       if (mismatches.length) fail(`${mismatches.join('；')}。要交付冻结工作树的提交，请推送它并按 simple 交接（handoffHead 是这个提交）；要改走独立 develop 分支，请确认这些改动已进入那条 PR，清理或同步工作树后选「重新扫描」`);
-      const missing = found.snapshot.members.filter(m => m.disposition === 'ready' && !members.some(member => covers(member, m)));
+      const missing = found.snapshot.members.filter(m => m.delivery.state === 'ready' && !members.some(member => covers(member, m)));
       if (missing.length) fail(`有改动的仓没有登记进任何阶段（已合并的旧记录、停在别的 head 的凭据都不覆盖盘面的 head）：${missing.map(m => `${m.mount} ${m.head}`).join('、')}`);
     }
     // 核对覆盖这次登记的全部成员。重新登记时不继承前一版的勾选。
@@ -823,7 +833,7 @@ switch (action) {
     output('route', route === 'return' ? backToCollect() : route);
     break;
   }
-  // 签署：本阶段每个待签成员按顺序交给 hook-joiners（项目、head、挂点 merged），记下 optionsDigest 与候选项。
+  // 签署：本阶段每个待签成员按顺序交给 hook-joiners（仓实例或项目、head、挂点 merged），记下 optionsDigest 与候选项。
   // 非环境会话里非发起项目的成员不列（宿主不许），记为没有合并后流程。
   case 'sign-next': {
     if (ledger.state !== 'signing') { tell('台账不在签署阶段：请重新登记成员并签署。'); output('route', ledger.constructed ? abandonRound() : 'collect'); break; }
@@ -833,7 +843,7 @@ switch (action) {
     }
     save(ledger);
     output('route', next ? 'joiners' : 'card');
-    if (next) { output('member', next[0].id); output('project', next[0].ready.projectId); output('commit', next[0].ready.head); }
+    if (next) { output('member', next[0].id); for (const [name, value] of Object.entries(repositoryOf(next[0]))) output(name, value); output('commit', next[0].ready.head); }
     break;
   }
   // 按 sign-next 给出的成员落盘：同一输入重放只覆盖这个成员，不写到下一个待签成员。
@@ -1055,7 +1065,7 @@ switch (action) {
     if (!member.localSync) {
       output('route', 'sync');
       output('member', member.id);
-      output('project', member.ready.projectId);
+      for (const [name, value] of Object.entries(repositoryOf(member))) output(name, value);
       output('branch', member.merge.baseRef);
       output('commit', member.merge.oid);
       output('repo', member.ready.repo);
@@ -1070,7 +1080,7 @@ switch (action) {
       output('route', 'run');
       output('member', member.id);
       output('hook', hook.workflow);
-      output('project', member.ready.projectId);
+      for (const [name, value] of Object.entries(repositoryOf(member))) output(name, value);
       output('commit', member.merge.oid);
       output('only', JSON.stringify(hook.check ? [] : [hook.workflow]));
       output('expected', member.optionsDigest);
@@ -1094,7 +1104,7 @@ switch (action) {
     const member = byId(ledger, env.MEMBER);
     if (!member?.merge) stop(`台账里没有已合并的成员 ${env.MEMBER}`);
     member.localSync = env.RESULT ? { result: env.RESULT, reason: env.REASON ?? '', before: env.BEFORE ?? '', after: env.AFTER ?? '', at: now() }
-      : { result: 'failed', reason: `同步这一步出错：${lastFailure('sync-local').error || '读不到原因'}`, at: now() };
+      : { result: 'failed', reason: `同步这一步出错：${lastFailure(member.instanceId ? 'sync-instance' : 'sync-local').error || '读不到原因'}`, at: now() };
     save(ledger);
     break;
   }
@@ -1110,7 +1120,7 @@ switch (action) {
   // run-workflows 失败：先从节点历史读出这一次的原始错误与子运行写进台账；只有没起子运行、错误明确是 binding_conflict 时才去重列选项。
   case 'hook-error': {
     // 同一次失败（同一个 executionId）已入账就原样复用；否则记到正在运行的那一项。两样都认不出就不改台账，交主 Agent 人工恢复。
-    const member = cursorMember(), { executionId, error, called } = lastFailure('run-hook');
+    const member = cursorMember(), { executionId, error, called } = lastFailure(member?.instanceId ? 'run-instance-hook' : 'run-hook');
     let hook = executionId && member.selected.find(h => h.lastErrorExecution === executionId);
     if (!hook) {
       hook = member.selected.find(h => h.running);
