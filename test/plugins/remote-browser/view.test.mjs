@@ -836,6 +836,19 @@ test('用户动手之前不说：页面刚打开、恢复上次的标签页都�
   assert.deepEqual(calls, [{ record: { kind: 'coda/thread@1', id: 's-1' }, operation: 'tell', input: { text: SAID_A, key: 'page' } }]);
 });
 
+test('两个很长的地址截断后说法一样，仍是两页：各说一次', t => {
+  const { teller: tell, texts, wait } = teller(t);
+  const long = middle => open('详情', `https://a.example/${'p'.repeat(250)}${middle}${'q'.repeat(250)}`);
+  tell.see(long('1')); tell.act(); wait();
+  assert.equal(texts().length, 1);
+  tell.see(long('2')); wait();
+  assert.equal(texts().length, 2);
+  assert.equal(texts()[0], texts()[1]);
+  // 同一页只换了查询串，不重说。
+  tell.see({ ...long('2'), url: `${long('2').url}?n=2` }); wait();
+  assert.equal(texts().length, 2);
+});
+
 test('停稳了才说：一直在换、还在加载的不说；和上次说的一样不说', t => {
   const { teller: tell, texts, wait } = teller(t);
   tell.act();
@@ -954,8 +967,10 @@ test('正常的标题照常保留：搜索词、带空白或不含数字的参�
 
 test('很长的地址截到 300 字，整句说得出去；不超过的不截', () => {
   const long = line('页', `https://a.example/${'p'.repeat(5000)}?q=1`);
-  const address = `https://a.example/${'p'.repeat(5000)}`.slice(0, 299);
-  assert.equal(long, `用户在远程浏览器里打开着「页」：${address}…`);
+  const address = `https://a.example/${'p'.repeat(5000)}`;
+  assert.equal(long, `用户在远程浏览器里打开着「页」：${address.slice(0, 199)}…${address.slice(-100)}`);
+  // 末尾留着：同一处的两个长地址看得出不同。
+  assert.match(line('页', `https://a.example/${'p'.repeat(330)}/b`), /p\/b$/);
   assert.ok(line('长'.repeat(500), `https://a.example/${'中'.repeat(2000)}`).length <= 4000);
   const exact = `https://a.example/${'p'.repeat(300 - 'https://a.example/'.length)}`;
   assert.equal(line('页', exact), `用户在远程浏览器里打开着「页」：${exact}`);

@@ -2,6 +2,7 @@
 export const SETTLED = 2000;
 const TITLE = 80;
 const ADDRESS = 300;
+const TAIL = 100;
 
 const flat = text => text.replace(/[\s\p{Cc}]+/gu, ' ').trim();
 // 能解的百分号编码解开，解不了的原样留着。
@@ -19,7 +20,7 @@ function echoes(title, at) {
 }
 
 // 说的那一句；空白页与 http(s) 以外的没有。地址只留协议、主机和路径：用户名密码、查询串和 # 之后的部分常带令牌。
-// 地址超过 ADDRESS 字截断：整句超了 tell 的上限会被拒，Agent 那边就停在上一页。
+// 地址超过 ADDRESS 字截掉中间，留着末尾：整句超了 tell 的上限会被拒，Agent 那边就停在上一页。
 export function lineOf({ url, title }) {
   let at;
   try { at = new URL(url); } catch { return null; }
@@ -29,11 +30,11 @@ export function lineOf({ url, title }) {
   const bare = text.join('').replace(/^https?:\/\//i, ''), address = bare === at.host || bare.startsWith(`${at.host}/`) || /^\S*[.:]\S*\/.*[?#]/.test(bare);
   const name = address || echoes(text.join(''), at) ? '' : text.length > TITLE ? `${text.slice(0, TITLE - 1).join('')}…` : text.join('');
   const where = `${at.protocol}//${at.host}${at.pathname}`;
-  return `用户在远程浏览器里打开着${name && `「${name}」`}：${where.length > ADDRESS ? `${where.slice(0, ADDRESS - 1)}…` : where}`;
+  return `用户在远程浏览器里打开着${name && `「${name}」`}：${where.length > ADDRESS ? `${where.slice(0, ADDRESS - TAIL - 1)}…${where.slice(-TAIL)}` : where}`;
 }
 
 export class Teller {
-  #coda; #session = null; #acted = false; #line = null; #loading = false; #timer; #said = new Map();
+  #coda; #session = null; #acted = false; #line = null; #place = null; #loading = false; #timer; #said = new Map();
   constructor(coda) { this.#coda = coda; }
   // 旁边的会话；换了一个，在那边动手之前不补说。
   #beside() {
@@ -51,9 +52,11 @@ export class Teller {
   // 当前标签页现在的样子。
   see(page) {
     this.#beside();
-    const line = lineOf(page);
-    if (line === this.#line && page.loading === this.#loading) return;
+    // 是不是同一页按整个地址认：两个很长的地址截断后说法会一样。
+    const line = lineOf(page), place = line && line + new URL(page.url).pathname;
+    if (place === this.#place && page.loading === this.#loading) return;
     this.#line = line;
+    this.#place = place;
     this.#loading = page.loading;
     this.#wait();
   }
@@ -68,8 +71,8 @@ export class Teller {
   }
   #say() {
     const session = this.#beside(), text = this.#line;
-    if (!session || !this.#acted || this.#said.get(session) === text) return;
-    this.#said.set(session, text);
+    if (!session || !this.#acted || this.#said.get(session) === this.#place) return;
+    this.#said.set(session, this.#place);
     // 旧版 Coda 没有这个操作、好友打开的页面不给调：说不成就算了。
     Promise.resolve(this.#coda.call({ kind: 'coda/thread@1', id: session }, 'tell', { text, key: 'page' })).catch(() => {});
   }
