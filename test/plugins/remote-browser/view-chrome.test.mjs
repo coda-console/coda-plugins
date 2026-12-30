@@ -605,3 +605,42 @@ test('没有浏览器又装不了：给命令，能复制，哪种屏幕都不�
   assert.deepEqual([await says(page), await buttons(page)], [[TITLE, '请对方先安装浏览器'], ['重试']]);
   await page.close();
 });
+
+test('告诉旁边会话的 Agent：动手之后停稳了才说；刚打开、改大小、挪鼠标、马上离开都不说', { skip }, async () => {
+  const beside = async (options, session) => { const page = await phone(options); await page.run(`coda.context.session = ${JSON.stringify(session)}`); return page; };
+  const calls = page => page.run('window.said.calls'), quiet = () => sleep(2600);
+  const said = (session, title, path) => ({ record: { kind: 'coda/thread@1', id: session }, operation: 'tell', input: { text: `用户在远程浏览器里打开着「${title}」：${stage.base}${path}`, key: 'page' } });
+  const first = await phone();
+  await loaded(first, '/n1', '新闻一');
+  await first.close();
+
+  const page = await beside({}, 's-1');
+  await page.titled('新闻一');
+  await page.size(402, 600);
+  await quiet();
+  assert.deepEqual(await calls(page), []);
+  await page.until('新视口画出来', '(() => { const [a, b] = ["stage", "picture"].map(id => document.getElementById(id).getBoundingClientRect()); return Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1; })()');
+  await page.inPage(200, 200);
+  await page.until('说了现在这一页', 'window.said.calls.length === 1');
+  await loaded(page, '/n2', '新闻二');
+  await page.until('说了新的一页', 'window.said.calls.length === 2');
+  assert.deepEqual(await calls(page), [said('s-1', '新闻一', '/n1'), said('s-1', '新闻二', '/n2')]);
+  await page.goto('/n1');
+  await page.titled('新闻一');
+  await page.run("emit('visibility', false)");
+  await quiet();
+  assert.equal((await calls(page)).length, 2);
+  await page.close();
+
+  const mac = await beside({ platform: 'mac', width: 900, height: 600 }, 's-2');
+  await mac.titled('新闻一');
+  await mac.until('画出来', 'document.getElementById("picture").width !== 300');
+  const [x, y] = await mac.where('#picture');
+  for (let step = 0; step < 3; step++) await mac.ask('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + step * 10, y });
+  await quiet();
+  assert.deepEqual(await calls(mac), []);
+  await mac.at(x, y);
+  await mac.until('说了', 'window.said.calls.length === 1');
+  assert.deepEqual(await calls(mac), [said('s-2', '新闻一', '/n1')]);
+  await mac.close();
+});

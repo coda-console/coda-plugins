@@ -46,6 +46,14 @@ var Series = kind("metrics/series@1");
 import { useState } from "coda-view://lib/v1/react.js";
 import { Actions, Answer, Banner, Button, Card, InputRow, Section, Text as Text2, call, useQuery } from "coda-view://lib/v1/view.js";
 
+// plugins/metrics/view/tell.ts
+var coda = () => window.coda;
+var beside = () => coda().context?.session;
+function tell(session, text, key) {
+  if (session) coda().call({ kind: "coda/thread@1", id: session }, "tell", { text, ...key && { key } }).catch(() => {
+  });
+}
+
 // plugins/metrics/view/written.tsx
 import { Text } from "coda-view://lib/v1/view.js";
 import { jsx } from "coda-view://lib/v1/react-jsx-runtime.js";
@@ -68,8 +76,9 @@ var TIERS = [
   { key: "m1", field: "m1RetentionHours", name: "1 分钟桶", unit: "小时" },
   { key: "m15", field: "m15RetentionDays", name: "15 分钟桶", unit: "天" }
 ];
+var kept = (retention, { field, unit }) => unit === "天" ? `${retention[field]} 天` : hours(retention[field]);
 var eachField = (of) => Object.fromEntries(TIERS.map(({ field }) => [field, of(field)]));
-function RetentionForm({ storage, apply, busy }) {
+function RetentionForm({ storage, host, apply, busy }) {
   const [known, setKnown] = useState({ from: storage.value, saved: storage.value.retention });
   if (known.from !== storage.value) setKnown({ from: storage.value, saved: storage.value.retention });
   const { saved } = known, unread = saved !== storage.value.retention;
@@ -99,10 +108,12 @@ function RetentionForm({ storage, apply, busy }) {
     void preview.refresh();
   };
   const submit = async ({ previewToken }) => {
+    const session = beside();
     const outcome = await apply.run(() => call(storage.item, "apply-retention", { ...wanted, previewToken }));
     if (!outcome) return;
     const { value, error } = outcome;
     if (value) {
+      tell(session, `用户把「${host}」观测存储的保留期改成：${TIERS.map((tier) => `${tier.name} ${kept(value.retention, tier)}`).join("、")}。`, "retention");
       setApplied(value);
       setKnown(({ from }) => ({ from, saved: value.retention }));
       setEdits((now) => now === edits ? void 0 : now);
@@ -114,8 +125,8 @@ function RetentionForm({ storage, apply, busy }) {
     /* @__PURE__ */ jsx2(Text2, { look: "note", children: "先点「预览影响」看会删多少（预览不改任何数据），再「确认应用」；确认后保留期会持久保存，重启仍生效。「取消」还原成这台机器上已存的保留期。" }),
     unread && /* @__PURE__ */ jsx2(Banner, { tone: "warn", children: "各档「当前」已按应用回执更新；实际可查窗口与上方占用仍是应用前读到的，尚未刷新。" }),
     /* @__PURE__ */ jsxs(Card, { children: [
-      TIERS.map(({ key, field, name, unit }) => {
-        const window = storage.value.windows[key];
+      TIERS.map((tier) => {
+        const { key, field, name, unit } = tier, window2 = storage.value.windows[key];
         return /* @__PURE__ */ jsx2(
           InputRow,
           {
@@ -126,7 +137,7 @@ function RetentionForm({ storage, apply, busy }) {
             min: 1,
             value: draft[field],
             onValueChange: (value) => edit(field, value),
-            note: `当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`
+            note: `当前 ${kept(saved, tier)} · 实际可查 ${range(window2)}（保留期 ${span(window2.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`
           },
           key
         );
@@ -245,18 +256,19 @@ function Sources({ storage, host, purge, busy }) {
     setConfirm(void 0);
   };
   const submit = async (confirm2) => {
-    const { source: { sourceId }, beforeAt } = confirm2;
+    const session = beside(), { source: { sourceId, sourceName }, beforeAt, all } = confirm2;
     const outcome = await purge.run(() => call2(storage.item, "purge-source", { sourceId, beforeAt }));
     if (!outcome) return;
     if (outcome.error) {
       if (outcome.error.unknown) setConfirm({ ...confirm2, unknown: reason(outcome.error) });
       return void storage.refresh();
     }
+    tell(session, `用户清${all ? "空" : "除"}了「${host}」上观测存储来源「${sourceName}」在 ${stamp(outcome.value.effectiveBeforeAt)} 之前的${all ? "全部历史" : "历史"}。`);
     const report = { confirm: confirm2, result: outcome.value };
     setConfirm(void 0);
-    setReports((all) => ({ ...all, [sourceId]: report }));
+    setReports((all2) => ({ ...all2, [sourceId]: report }));
     const after = await storage.refresh();
-    if (after) setReports((all) => all[sourceId] === report ? { ...all, [sourceId]: { ...report, after } } : all);
+    if (after) setReports((all2) => all2[sourceId] === report ? { ...all2, [sourceId]: { ...report, after } } : all2);
   };
   const panel = confirm && /* @__PURE__ */ jsx5(PurgeConfirm, { confirm, gone: gone(confirm.source), host, storage, purge, busy, onCancel: cancel, onSubmit: () => submit(confirm) });
   return /* @__PURE__ */ jsxs3(Section2, { title: "采集源", aside: /* @__PURE__ */ jsx5(Tag, { children: sources.length }), children: [
@@ -350,7 +362,7 @@ function Page({ data: { storage }, machine }) {
     /* @__PURE__ */ jsx6(Where, { storage, host, busy }),
     /* @__PURE__ */ jsx6(Usage, { storage: storage.value }),
     /* @__PURE__ */ jsx6(Sources, { storage, host, purge, busy }),
-    /* @__PURE__ */ jsx6(RetentionForm, { storage, apply, busy })
+    /* @__PURE__ */ jsx6(RetentionForm, { storage, host, apply, busy })
   ] });
 }
 function Where({ storage, host, busy }) {

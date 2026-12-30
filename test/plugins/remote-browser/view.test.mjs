@@ -14,6 +14,7 @@ import { dialogOf, pickable, speedOf } from '../../../plugins/remote-browser/vie
 import { Latest, scaleOf, toPage } from '../../../plugins/remote-browser/view/src/picture.mjs';
 import { Mouse, Touch } from '../../../plugins/remote-browser/view/src/pointer.mjs';
 import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
+import { lineOf, SETTLED, Teller } from '../../../plugins/remote-browser/view/src/tell.mjs';
 import { modeOf, Typing } from '../../../plugins/remote-browser/view/src/typing.mjs';
 import { decoder } from '../../../plugins/remote-browser/view/src/wire.mjs';
 
@@ -780,4 +781,250 @@ test('连接：离开就断，回来再连；输入那边说连接没了、流�
   assert.equal(link.state.name, 'reconnecting');
   await wait(500);
   assert.equal(link.live, true);
+});
+
+// —— 告诉旁边会话的 Agent ——
+const open = (title, url, loading = false) => ({ url, title, loading });
+const line = (title, url) => lineOf(open(title, url));
+
+test('说的那一句：地址只留协议、主机和路径，标题压成一行、至多 80 字', () => {
+  assert.equal(line('订单', 'https://me:secret@shop.example:8443/orders/7?token=abc#step=2'), '用户在远程浏览器里打开着「订单」：https://shop.example:8443/orders/7');
+  assert.equal(line('', 'http://127.0.0.1:8080/?q=1'), '用户在远程浏览器里打开着：http://127.0.0.1:8080/');
+  assert.equal(line(' 第一行\n\t第二行\u0000 ', 'http://a.example/'), '用户在远程浏览器里打开着「第一行 第二行」：http://a.example/');
+  assert.equal(line('长'.repeat(80), 'http://a.example/'), `用户在远程浏览器里打开着「${'长'.repeat(80)}」：http://a.example/`);
+  assert.equal(line('😀'.repeat(81), 'http://a.example/'), `用户在远程浏览器里打开着「${'😀'.repeat(79)}…」：http://a.example/`);
+  for (const url of ['', 'about:blank', 'chrome-error://chromewebdata/', 'data:text/html,x', 'file:///etc/passwd']) assert.equal(line('页', url), null, url);
+});
+
+test('网页没写标题时 Chrome 拿网址当标题：带着查询串，当作没有标题', () => {
+  // 前三条是真 Chrome 给过的样子：http 的省掉协议，查询串解了码（里面可以有空格）。
+  for (const [title, url] of [
+    ['127.0.0.1:52231/no?token=SECRET&q=a b中#frag=SECRET2', 'http://127.0.0.1:52231/no?token=SECRET&q=a%20b%E4%B8%AD#frag=SECRET2'],
+    ['127.0.0.1:52231/plain.txt?sig=SECRET', 'http://127.0.0.1:52231/plain.txt?sig=SECRET'],
+    ['127.0.0.1:52231/no/path', 'http://127.0.0.1:52231/no/path'],
+    ['https://a.example/cb?code=SECRET', 'https://a.example/cb?code=SECRET'],
+    ['例子.测试/登录?code=SECRET', 'http://xn--fsqu00a.xn--0zwm56d/%E7%99%BB%E5%BD%95?code=SECRET'],
+    // 地址已经换掉（网页自己抹掉了令牌），标题还是原来那条网址。
+    ['old.example/cb?code=SECRET', 'http://new.example/'],
+  ]) {
+    const said = line(title, url);
+    assert.doesNotMatch(said, /SECRET|「|\?|#/, title);
+    assert.match(said, /^用户在远程浏览器里打开着：http/);
+  }
+  // 平常的标题里有斜杠、问号照样留着。
+  assert.equal(line('TCP/IP 是什么？C# 呢?', 'http://a.example/'), '用户在远程浏览器里打开着「TCP/IP 是什么？C# 呢?」：http://a.example/');
+});
+
+function teller(t, context = { session: 's-1' }) {
+  timers(t);
+  const calls = [], coda = { context, call: async (record, operation, input) => { calls.push({ record, operation, input }); } };
+  return { calls, coda, teller: new Teller(coda), texts: () => calls.map(each => each.input.text), wait: ms => t.mock.timers.tick(ms ?? SETTLED) };
+}
+const A = open('甲', 'http://a.example/'), B = open('乙', 'http://b.example/');
+const SAID_A = '用户在远程浏览器里打开着「甲」：http://a.example/', SAID_B = '用户在远程浏览器里打开着「乙」：http://b.example/';
+
+test('用户动手之前不说：页面刚打开、恢复上次的标签页都不算', t => {
+  const { calls, teller: tell, wait } = teller(t);
+  tell.see(A);
+  wait(60_000);
+  assert.deepEqual(calls, []);
+  // 动了手，现在这一页停够了就说。
+  tell.act();
+  wait(SETTLED - 1);
+  assert.deepEqual(calls, []);
+  wait(1);
+  assert.deepEqual(calls, [{ record: { kind: 'coda/thread@1', id: 's-1' }, operation: 'tell', input: { text: SAID_A, key: 'page' } }]);
+});
+
+test('两个很长的地址截断后说法一样，仍是两页：各说一次', t => {
+  const { teller: tell, texts, wait } = teller(t);
+  const long = middle => open('详情', `https://a.example/${'p'.repeat(250)}${middle}${'q'.repeat(250)}`);
+  tell.see(long('1')); tell.act(); wait();
+  assert.equal(texts().length, 1);
+  tell.see(long('2')); wait();
+  assert.equal(texts().length, 2);
+  assert.equal(texts()[0], texts()[1]);
+  // 很长的主机名只有中间不同，也是两页。
+  const host = middle => open('详情', `https://${'h'.repeat(250)}${middle}${'h'.repeat(50)}.example/${'q'.repeat(100)}`);
+  tell.see(host('1')); wait();
+  tell.see(host('2')); wait();
+  assert.equal(texts().length, 4);
+  assert.equal(texts()[2], texts()[3]);
+  tell.see(long('2')); wait();
+  // 同一页只换了查询串，不重说。
+  tell.see({ ...long('2'), url: `${long('2').url}?n=2` }); wait();
+  assert.equal(texts().length, 5);
+});
+
+test('停稳了才说：一直在换、还在加载的不说；和上次说的一样不说', t => {
+  const { teller: tell, texts, wait } = teller(t);
+  tell.act();
+  tell.see(A);
+  wait(SETTLED - 1);
+  tell.see(B);
+  wait(SETTLED - 1);
+  tell.see({ ...B, loading: true });
+  wait(60_000);
+  assert.deepEqual(texts(), []);
+  tell.see(B);
+  // 接着点按不往后推。
+  wait(SETTLED - 1);
+  tell.act();
+  wait(1);
+  assert.deepEqual(texts(), [SAID_B]);
+  // 只有查询串和锚点变了，地址还是那个；换走又换回来也一样。
+  tell.see({ ...B, url: 'http://b.example/?page=2#x' });
+  wait();
+  tell.see(A);
+  tell.see(B);
+  wait();
+  assert.deepEqual(texts(), [SAID_B]);
+  // 空白页不说，也不把上一页补说出来。
+  tell.see(A);
+  wait(SETTLED - 1);
+  tell.see(open('', ''));
+  wait(60_000);
+  assert.deepEqual(texts(), [SAID_B]);
+  tell.see(A);
+  wait();
+  assert.deepEqual(texts(), [SAID_B, SAID_A]);
+});
+
+test('连接没了：等着说的不说了，重新连上要再动手', t => {
+  const { teller: tell, texts, wait } = teller(t);
+  tell.act();
+  tell.see(A);
+  tell.quit();
+  wait(60_000);
+  tell.see(B);
+  wait(60_000);
+  assert.deepEqual(texts(), []);
+  tell.act();
+  wait();
+  assert.deepEqual(texts(), [SAID_B]);
+});
+
+test('换到另一个会话旁边不补说，在那边动手了才说', t => {
+  const { calls, coda, teller: tell, wait } = teller(t);
+  tell.act();
+  tell.see(A);
+  wait();
+  // 等着说的时候换了会话：原来那一句两边都不说。
+  tell.see(B);
+  coda.context = { session: 's-2' };
+  wait(60_000);
+  tell.see(A);
+  wait(60_000);
+  assert.equal(calls.length, 1);
+  tell.act();
+  wait();
+  assert.deepEqual(calls.map(each => [each.record.id, each.input.text]), [['s-1', SAID_A], ['s-2', SAID_A]]);
+});
+
+test('旁边没有会话（单独窗口、整页、好友打开的）不说；旧版 App 没有 context 也一样', t => {
+  for (const context of [{ session: null }, { session: null, friend: true }, undefined]) {
+    const { calls, teller: tell, wait } = teller(t, context ?? null);
+    tell.see(A);
+    tell.act();
+    wait(60_000);
+    assert.deepEqual(calls, []);
+    t.mock.timers.reset();
+  }
+});
+
+test('说不成就算了：旧版 Coda 没有这个操作，页面照常', async t => {
+  timers(t);
+  let asked = 0;
+  const tell = new Teller({ context: { session: 's-1' }, call: () => { asked++; return Promise.reject(Object.assign(new Error('没有这个操作'), { code: 'not_found' })); } });
+  tell.act();
+  tell.see(A);
+  t.mock.timers.tick(SETTLED);
+  await settle();
+  assert.equal(asked, 1);
+});
+
+test('被拒的那一页不算说过：再打开照说，不自动重试；还没答时回到上一页照样说', async t => {
+  timers(t);
+  const asked = [], replies = [];
+  const tell = new Teller({ context: { session: 's-1' }, call: (record, operation, input) => {
+    asked.push(input.text);
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  } });
+  const stay = async page => { tell.see(page); t.mock.timers.tick(SETTLED); await settle(); };
+  tell.act();
+  await stay(A);
+  await stay(B);
+  // B 还没答：回到 A 要再说一次。
+  await stay(A);
+  assert.deepEqual(asked, [SAID_A, SAID_B, SAID_A]);
+  // 迟到的拒绝不影响后来说过的那一页，同一页的上一次也一样。
+  replies[2].resolve({ told: true });
+  replies[1].reject(new Error('超时'));
+  replies[0].reject(new Error('超时'));
+  await settle();
+  tell.see(B); tell.see(A); t.mock.timers.tick(SETTLED); await settle();
+  assert.equal(asked.length, 3);
+  // B 被拒：停在原页不重试，离开再回来照说。
+  await stay(B);
+  replies[3].reject(new Error('超时'));
+  await settle();
+  t.mock.timers.tick(60_000);
+  assert.equal(asked.length, 4);
+  tell.see(open('', ''));
+  tell.see(B); t.mock.timers.tick(SETTLED); await settle();
+  assert.deepEqual(asked.slice(3), [SAID_B, SAID_B]);
+});
+
+test('标题里回显了地址上去掉的参数：整个不用标题，只说地址', () => {
+  const bare = path => `用户在远程浏览器里打开着：https://a.example${path}`;
+  const url = 'https://a.example/reflect?code=CANON_FAKE_CODE#CANON_FAKE_FRAGMENT';
+  assert.equal(line('继续登录：/reflect?code=CANON_FAKE_CODE#CANON_FAKE_FRAGMENT', url), bare('/reflect'));
+  assert.equal(line('只带了查询串 code=CANON_FAKE_CODE', url), bare('/reflect'));
+  assert.equal(line('只带了片段 CANON_FAKE_FRAGMENT', url), bare('/reflect'));
+  // 解码后的整段：百分号编码与表单里的加号。
+  assert.equal(line('跳转到 next=/账单', 'https://a.example/go?next=%2F%E8%B4%A6%E5%8D%95'), bare('/go'));
+  assert.equal(line('结果 name=Zhang San', 'https://a.example/r?name=Zhang+San'), bare('/r'));
+  assert.equal(line('小节 第 2 步', 'https://a.example/d#%E7%AC%AC%202%20%E6%AD%A5'), bare('/d'));
+  // 单个像令牌的参数值：查询串里的、片段里的，原样的和解码后的。
+  assert.equal(line('验证码 a1b2c3d4e5f6g7h8 已发送', 'https://a.example/v?lang=zh&token=a1b2c3d4e5f6g7h8'), bare('/v'));
+  assert.equal(line('登录 syntheticAlphabetOnlySecretValue', 'https://a.example/echo?code=syntheticAlphabetOnlySecretValue'), bare('/echo'));
+  assert.equal(line('登录 synthetic秘密Key123456789', 'https://a.example/mixed?code=synthetic%E7%A7%98%E5%AF%86Key123456789'), bare('/mixed'));
+  const ticket = `%FF${[...'ABCDEFGHIJKLMNOP'].map(c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).join('')}`;
+  assert.equal(line('\uFFFDABCDEFGHIJKLMNOP', `https://a.example/t?ticket=${ticket}`), bare('/t'));
+  assert.equal(line('密钥 k9 Qm2/Zr7pLx4Tn8w==', 'https://a.example/k?key=k9+Qm2/Zr7pLx4Tn8w=='), bare('/k'));
+  // 跳转网址里嵌着的，和只露出一截的。
+  assert.equal(line('跳转 abcdefghijklmnopqrst', 'https://a.example/go?next=https%3A%2F%2Fb.example%2Fx%3Ftoken%3Dabcdefghijklmnopqrst'), bare('/go'));
+  assert.equal(line('授权码 4Ab9XkQ2mN7pLs8T…', 'https://a.example/cb?code=4Ab9XkQ2mN7pLs8TvW3yZ6'), bare('/cb'));
+  // 16 个字以上、没有空格的中文搜索词也算：宁可少说。
+  assert.equal(line('如何在苹果电脑上安装最新的开发工具包 - 搜索', 'https://a.example/search?q=如何在苹果电脑上安装最新的开发工具包'), bare('/search'));
+  assert.equal(line('欢迎 eyJhbGciOi.J9x8y7z6', 'https://a.example/cb#access_token=eyJhbGciOi.J9x8y7z6&state=1'), bare('/cb'));
+  assert.equal(line('密钥 k9+Qm2/Zr7pLx4Tn8w==', 'https://a.example/k?key=k9%2BQm2%2FZr7pLx4Tn8w%3D%3D'), bare('/k'));
+  assert.equal(line('密钥 k9%2BQm2%2FZr7pLx4Tn8w', 'https://a.example/k?a=1&key=k9%2BQm2%2FZr7pLx4Tn8w'), bare('/k'));
+});
+
+test('正常的标题照常保留：搜索词，带空白或短于 16 个字的参数值出现在标题里不算', () => {
+  const kept = (title, url, address) => assert.equal(line(title, url), `用户在远程浏览器里打开着「${title}」：${address}`);
+  kept('天气 - 搜索', 'https://s.example/search?q=%E5%A4%A9%E6%B0%94&form=QBLH', 'https://s.example/search');
+  kept('how to bake sourdough in 2026 - Search', 'https://s.example/search?q=how+to+bake+sourdough+in+2026&hl=en', 'https://s.example/search');
+  kept('如何在苹果电脑上安装开发工具包 - 搜索', 'https://s.example/search?q=如何在苹果电脑上安装开发工具包', 'https://s.example/search');
+  kept('localization - 百科', 'https://w.example/s?term=localization&n=2', 'https://w.example/s');
+  kept('订单 20261230', 'https://shop.example/o?id=20261230&from=list#detail', 'https://shop.example/o');
+  kept('坏的编码也不出错', 'https://a.example/x?q=%E4%zz#%', 'https://a.example/x');
+  // 很短的片段到处都有。
+  kept('第 1 章 - 手册', 'https://d.example/book#1', 'https://d.example/book');
+  kept('组/仓 · 控制台', 'https://c.example/app/#/', 'https://c.example/app/');
+});
+
+test('很长的地址截到 300 字，整句说得出去；不超过的不截', () => {
+  const long = line('页', `https://a.example/${'p'.repeat(5000)}?q=1`);
+  const address = `https://a.example/${'p'.repeat(5000)}`;
+  assert.equal(long, `用户在远程浏览器里打开着「页」：${address.slice(0, 199)}…${address.slice(-100)}`);
+  // 末尾留着：同一处的两个长地址看得出不同。
+  assert.match(line('页', `https://a.example/${'p'.repeat(330)}/b`), /p\/b$/);
+  assert.ok(line('长'.repeat(500), `https://a.example/${'中'.repeat(2000)}`).length <= 4000);
+  const exact = `https://a.example/${'p'.repeat(300 - 'https://a.example/'.length)}`;
+  assert.equal(line('页', exact), `用户在远程浏览器里打开着「页」：${exact}`);
+  assert.equal(line('页', 'https://a.example/docs/guide/intro'), '用户在远程浏览器里打开着「页」：https://a.example/docs/guide/intro');
 });

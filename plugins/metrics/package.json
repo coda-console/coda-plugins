@@ -7,7 +7,7 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.3.2",
+  "version": "0.4.1",
   "categories": [
     "机器与资源"
   ],
@@ -30,6 +30,11 @@
     ],
     "coda/machine@1": [
       "read"
+    ]
+  },
+  "optionalUses": {
+    "coda/thread@1": [
+      "tell"
     ]
   },
   "contributes": {

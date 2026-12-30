@@ -6,6 +6,7 @@ import { bytes, count, perTier, range, stamp, total, when } from "./format";
 import type { StorageRead } from "./index.page";
 import type { OneSeries, Source } from "./protocol";
 import { PurgeConfirm, PurgeReport, RANGES, type Confirm, type Range, type Report } from "./purge";
+import { beside, tell } from "./tell";
 import { reason } from "./written";
 
 export function Sources({ storage, host, purge, busy }: { storage: StorageRead; host: string; purge: Action; busy: boolean }) {
@@ -25,13 +26,14 @@ export function Sources({ storage, host, purge, busy }: { storage: StorageRead; 
   const choose = (source: Source, { ms, all }: Range) => setConfirm({ source, all, beforeAt: Date.now() - ms });
   const cancel = () => { purge.clear(); setConfirm(undefined); };
   const submit = async (confirm: Confirm) => {
-    const { source: { sourceId }, beforeAt } = confirm;
+    const session = beside(), { source: { sourceId, sourceName }, beforeAt, all } = confirm;
     const outcome = await purge.run(() => call(storage.item, "purge-source", { sourceId, beforeAt }));
     if (!outcome) return;
     if (outcome.error) {
       if (outcome.error.unknown) setConfirm({ ...confirm, unknown: reason(outcome.error) });
       return void storage.refresh();
     }
+    tell(session, `用户清${all ? "空" : "除"}了「${host}」上观测存储来源「${sourceName}」在 ${stamp(outcome.value.effectiveBeforeAt)} 之前的${all ? "全部历史" : "历史"}。`);
     const report = { confirm, result: outcome.value };
     setConfirm(undefined);
     setReports((all) => ({ ...all, [sourceId]: report }));

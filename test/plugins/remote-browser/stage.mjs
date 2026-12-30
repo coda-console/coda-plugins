@@ -56,10 +56,11 @@ export const controlled = async (since = 0) => {
 const VIEW = new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url);
 // 假的 window.coda：记下页面交来的，`emit` 装作客户端说话。
 const bridge = platform => `<script>(() => {
-  const listeners = {}, said = window.said = { copied: [], toolbar: [], clipboard: '剪贴板里的字' };
+  const listeners = {}, said = window.said = { copied: [], toolbar: [], clipboard: '剪贴板里的字', calls: [] };
   document.documentElement.classList.add('coda-${platform}');
   window.emit = (name, value) => (listeners[name] ?? []).forEach(each => each(value));
-  window.coda = { platform: '${platform}', machine: { id: 'm', name: 'dickda1' }, on: (name, run) => (listeners[name] ??= []).push(run), toolbar: async items => { said.toolbar = items; },
+  window.coda = { platform: '${platform}', machine: { id: 'm', name: 'dickda1' }, on: (name, run) => (listeners[name] ??= []).push(run),
+    context: { session: null }, call: async (record, operation, input) => { said.calls.push({ record, operation, input }); return { told: true }; }, toolbar: async items => { said.toolbar = items; },
     copy: async text => { said.copied.push(text); }, 
     // 与宿主一样，只在用户点按之后给。
     paste: async () => { if (!navigator.userActivation.isActive) throw new Error('粘贴只能在用户点按之后调用'); return said.clipboard; }, scroll: async () => {}, close: async () => {} };

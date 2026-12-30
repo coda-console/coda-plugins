@@ -4,6 +4,7 @@ import { Actions, Answer, Banner, Button, Card, InputRow, Section, Text, call, u
 import { change, count, hours, perTier, range, span, total, when } from "./format";
 import type { StorageRead } from "./index.page";
 import type { Applied, Preview, Retention } from "./protocol";
+import { beside, tell } from "./tell";
 import { Synced, checkFirst, reason } from "./written";
 
 const TIERS = [
@@ -12,9 +13,10 @@ const TIERS = [
   { key: "m15", field: "m15RetentionDays", name: "15 分钟桶", unit: "天" },
 ] as const;
 type Draft = Record<keyof Retention, string>;
+const kept = (retention: Retention, { field, unit }: (typeof TIERS)[number]) => unit === "天" ? `${retention[field]} 天` : hours(retention[field]);
 const eachField = <Value,>(of: (field: keyof Retention) => Value) => Object.fromEntries(TIERS.map(({ field }) => [field, of(field)])) as Record<keyof Retention, Value>;
 
-export function RetentionForm({ storage, apply, busy }: { storage: StorageRead; apply: Action; busy: boolean }) {
+export function RetentionForm({ storage, host, apply, busy }: { storage: StorageRead; host: string; apply: Action; busy: boolean }) {
   // 机器上已存的保留期：读到的，或应用成功的回执里的（窗口与占用这时还是应用前读到的，标明尚未刷新）。
   const [known, setKnown] = useState({ from: storage.value, saved: storage.value.retention });
   if (known.from !== storage.value) setKnown({ from: storage.value, saved: storage.value.retention });
@@ -36,10 +38,12 @@ export function RetentionForm({ storage, apply, busy }: { storage: StorageRead; 
   const cancel = () => { reset(); setEdits(undefined); };
   const ask = () => { reset(); setAsked(JSON.stringify(wanted)); void preview.refresh(); };
   const submit = async ({ previewToken }: Preview) => {
+    const session = beside();
     const outcome = await apply.run(() => call(storage.item, "apply-retention", { ...wanted, previewToken }));
     if (!outcome) return;
     const { value, error } = outcome;
     if (value) {
+      tell(session, `用户把「${host}」观测存储的保留期改成：${TIERS.map((tier) => `${tier.name} ${kept(value.retention, tier)}`).join("、")}。`, "retention");
       setApplied(value);
       setKnown(({ from }) => ({ from, saved: value.retention }));
       setEdits((now) => (now === edits ? undefined : now)); // 应用期间又改过的留着
@@ -54,11 +58,11 @@ export function RetentionForm({ storage, apply, busy }: { storage: StorageRead; 
       <Text look="note">先点「预览影响」看会删多少（预览不改任何数据），再「确认应用」；确认后保留期会持久保存，重启仍生效。「取消」还原成这台机器上已存的保留期。</Text>
       {unread && <Banner tone="warn">各档「当前」已按应用回执更新；实际可查窗口与上方占用仍是应用前读到的，尚未刷新。</Banner>}
       <Card>
-        {TIERS.map(({ key, field, name, unit }) => {
-          const window = storage.value.windows[key];
+        {TIERS.map((tier) => {
+          const { key, field, name, unit } = tier, window = storage.value.windows[key];
           return (
             <InputRow key={key} title={name} unit={unit} type="number" inputMode="numeric" min={1} value={draft[field]} onValueChange={(value) => edit(field, value)}
-              note={`当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`} />
+              note={`当前 ${kept(saved, tier)} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`} />
           );
         })}
         {!valid && <Text tone="bad">保留期须填正整数</Text>}
