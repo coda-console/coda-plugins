@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令与 Ultra",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "17.0.0",
+  "version": "17.1.0",
   "categories": [
     "工作流程"
   ],
@@ -15,6 +15,9 @@
     "coda/composer@1": ["read"],
     "coda/thread@1": ["read"],
     "coda/workflow-run@2": ["read"]
+  },
+  "optionalUses": {
+    "coda/thread@1": ["workspace"]
   },
   "license": "MIT",
   "repository": {

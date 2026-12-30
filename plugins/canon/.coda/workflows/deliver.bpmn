@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 环境交付（README「多仓交付」）：定下意图，读会话工作区各仓的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
+<!-- 环境交付（README「多仓交付」）：定下意图，读会话多仓工作树或环境工作区里各仓的改动，登记过了门禁、成功结束的 canon/develop 成员，一起签署一次，逐仓串行合并，
      在每仓真实的合并提交上运行批准过的合并后流程，通知发起会话后结束。只合一批，不等发包；外部流程只读结束输出 outcome 与 result。
      意图在「准备交付」定下来，各仓的 develop 都对着它核验；中途要改哪一条，由机主在「改意图」卡上同意，批准卡上是同一张清单。
      台账是产物 deliver.json；接下来做什么都由「下一步」（hook-next）从台账推出来，中断后重跑任何一步都不会重复合并。 -->
@@ -52,7 +52,7 @@
     </scriptTask>
     <sequenceFlow id="init-discover" sourceRef="init" targetRef="discover" />
 
-    <!-- 读工作区各仓的改动（清单只收 v2）。宿主明说会话没有工作区时改为手动收集各仓的成员；别的失败只能重新扫描或放弃。 -->
+    <!-- 读各仓的改动：按目录开的多仓会话给清单 v1，环境的工作区给 v2，两种都收。宿主明说会话没有冻结的环境时改为手动收集各仓的成员；别的失败只能重新扫描或放弃。 -->
     <serviceTask id="discover" name="读取环境改动" coda:action="session-environment-changes" />
     <boundaryEvent id="discover-broke" attachedToRef="discover"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="discover-error" sourceRef="discover-broke" targetRef="plain" />
@@ -172,7 +172,7 @@
     <sequenceFlow id="next-done" sourceRef="after-next" targetRef="summary" />
 
     <!-- 签署：先列出每个成员的合并后流程。满足合并策略就自动签署，否则用户在一张卡上批准；超过 12 项时先分页勾选。
-         交给宿主动作的仓：工作区里的按仓实例认（instance），没有工作区的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
+         交给宿主动作的仓：环境工作区里的按仓实例认（instance），目录会话（清单 v1，没有仓实例）与不是多仓的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
     <scriptTask id="sign-next" name="下一个待列的成员" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:output name="route" /><coda:output name="member" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="commit" />

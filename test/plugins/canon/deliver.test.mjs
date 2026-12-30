@@ -1,6 +1,7 @@
 // 环境交付（deliver.bpmn）：照流程定义真跑脚本，登记、签署、逐仓合并、合并后流程与结束输出。
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
@@ -11,6 +12,11 @@ import { agent, digest, later, PLUGIN, RUN, sha, walk, world } from './engine.mj
 const mount = (path, { state = 'ready', reasons = [], ...over } = {}) => { const name = path.split('/').at(-1); return { instanceId: `i-${name}`, mount: path, repo: `github.com/acme/${name}`, projectId: `p-${name}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work',
   worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, delivery: { state, reasons }, ...over }; };
 const snapshot = (...members) => ({ version: 2, workspaceId: 'workspace-1', environmentId: 'environment-1', members: [mount('self', { projectId: 'p-env', head: sha('9'), treeChanged: false, state: 'no-net-change' }), ...members] });
+// 按目录开的多仓会话的清单 v1：成员按目录与项目认，没有仓实例，入口 self 在最前。
+const old = (path, over = {}) => ({ mount: path, repo: `github.com/acme/${path}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique', projectId: `p-${path}`, candidates: [{ id: `p-${path}`, name: path }],
+  worktree: 'present', branch: 'work', head: sha('a'), dirty: false, descendsFromFrozen: true, treeChanged: true, disposition: 'ready', reasons: [], ...over });
+const quiet = { head: sha('f'), treeChanged: false, disposition: 'unchanged' };
+const directory = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [old('self', { repo: 'github.com/acme/env', mapping: 'entry', projectId: 'p-env', candidates: [{ id: 'p-env', name: 'env' }], ...quiet }), ...members] });
 // 要动哪个仓：仓实例与项目两个参数互斥，写了空值也算写了，提交号总要写。返回这个仓在用例里的项目名。
 const target = params => {
   const named = ['instance', 'project'].filter(key => Object.hasOwn(params, key));
@@ -153,9 +159,9 @@ test('没有入口仓的工作区：多级目录写全、短名上卡，范围�
   assert.deepEqual([stopped.end, g.merges()], ['stopped', []]);
 });
 
-test('改动清单不是 v2 就不登记：写明要 v2 与实际收到的版本，不按旧格式猜，也不降级成手动收集', async t => {
-  const legacy = { version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [] }, { version, ...missing } = snapshot(mount('api'));
-  for (const [value, why] of [[legacy, /须是 v2，实际收到的是 1。这是旧冻结环境会话的清单/], [missing, /须是 v2，实际收到的没有写版本/], [{ ...snapshot(mount('api')), version: 3 }, /须是 v2，实际收到的是 3/],
+test('改动清单没写版本、不认识或不合规范就不登记：写明实际收到的版本，不按别的格式猜，也不降级成手动收集', async t => {
+  const { version, ...missing } = snapshot(mount('api'));
+  for (const [value, why] of [[{ ...snapshot(mount('api')), version: 1 }, /环境改动清单不合规范/], [missing, /须是 v1 或 v2，实际收到的没有写版本/], [{ ...snapshot(mount('api')), version: 3 }, /须是 v1 或 v2，实际收到的是 3/],
     [{ ...snapshot(mount('api')), entryProjectId: 'p-env' }, /环境改动清单不合规范/]]) {
     const f = setup(t, { members: [ready('api')] });
     f.board.value = value;
@@ -182,6 +188,80 @@ test('同一个项目放进来几份：交出的提交认得出是哪一份才�
   assert.match(texts[6], /有改动的目录没有登记：v2\/api。v2\/api 与登记的成员是同一个项目，一次交付里一个项目只合一个 PR：先把改动并到一份工作树里/);
   assert.equal(result.end, 'done');
   assert.deepEqual(f.w.artifact('deliver').members.map(({ instanceId, name }) => [instanceId, name]), [['i-api-2', 'v2/api']]);
+});
+
+test('按目录开的多仓会话（清单 v1）：交接、登记、签署、合并、同步与合并后流程全程按项目，不带仓实例；合并后重扫认得出已合入', async t => {
+  const f = setup(t, { joiners: { 'p-api': [{ id: 'deploy', name: '部署', default: false }] } }), synced = [];
+  f.board.value = directory(old('api'), old('app'));
+  const url = ready('app').pr.url;
+  const result = await f.go({ collect: [register('run-api'), register('run-api\nrun-app'), () => { renewOld(sha('d')); return { choice: 'rescan' }; }, { choice: 'scope', note: 'app' }, register('run-app-2')],
+    approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve', options: { o_0_0: true } }; }, { choice: 'approve' }] },
+  { limit: 800, actions: { 'fast-forward-repo': params => { target(params); synced.push(params); return { result: 'updated', reason: '' }; } } });
+  function renewOld(head) { f.put(ready('app', { runId: 'run-app-2', head })); f.board.value = directory(old('api'), old('app', { head })); }
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[0], /目录会话的工作树 checkout-1，入口项目 p-env。[\s\S]*\*\*api\*\*[\s\S]*project="p-api", workflow="develop"/);
+  assert.doesNotMatch(texts.join('\n'), /undefined/);
+  assert.match(texts[1], /有改动的目录没有登记：app/, '一个仓登记了不算另一个也登记了');
+  assert.match(texts[3], /已合入、不用再登记：api/);
+  assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app']]);
+  assert.deepEqual([synced, f.ran].map(list => list.map(params => [params.project, 'instance' in params])), [[['p-api', false], ['p-app', false]], [['p-api', false]]]);
+  assert.ok(!result.path.some(id => id.includes('instance')), '不走按仓实例的节点');
+  assert.deepEqual(JSON.parse(result.result).members.map(m => [m.projectId, m.instanceId, m.mount, m.runId]), [['p-api', '', 'api', 'run-api'], ['p-app', '', 'app', 'run-app-2']]);
+  assert.equal(f.w.artifact('deliver').snapshot.version, 1);
+});
+
+test('清单 v1：项目对不上或有歧义的有改动就阻断并列出候选，几个对不上的不混成一个；没改动的不挡', async t => {
+  const none = { mapping: 'missing', projectId: null, candidates: [], reasons: ['NO_PROJECT'] }, two = { mapping: 'ambiguous', projectId: null, candidates: [{ id: 'p-x', name: '甲' }, { id: 'p-y', name: '乙' }], reasons: ['AMBIGUOUS_PROJECT'] };
+  const f = setup(t, { members: [ready('api')] });
+  f.board.value = directory(old('api'), old('docs', { ...two, disposition: 'blocked' }), old('site', { ...none, disposition: 'blocked' }));
+  const result = await f.go({ collect: [register('run-api'), { choice: 'scope', note: 'docs' }, { choice: 'none' }, () => { f.board.value = directory(old('api'), old('docs', { ...two, ...quiet }), old('site', { ...none, ...quiet })); return register('run-api'); }],
+    approve: [{ choice: 'approve' }] }, { inputs: { title: '接口', expected: 'api' } });
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[0], /- docs（.*）：AMBIGUOUS_PROJECT（对得上不止一个项目）。候选项目：甲（p-x）、乙（p-y），请交用户确定\n- site（.*）：NO_PROJECT（没有登记成项目）/);
+  assert.match(texts[1], /被阻塞的目录：docs（AMBIGUOUS_PROJECT.*）、site（NO_PROJECT/);
+  assert.match(texts[2], /docs（AMBIGUOUS_PROJECT.*现在不能交接/);
+  assert.match(texts[3], /还有没交付的改动（api、docs、site）/);
+  assert.deepEqual([result.end, f.merges()], ['done', ['api']]);
+});
+
+test('清单 v1 的台账按 checkoutId 续读：换了工作树、换成另一种会话的清单都停下；清单坏了重扫后接着用；3.x 的台账没记目录也认得出', async t => {
+  for (const [from, to] of [[directory(old('api')), { ...directory(old('api')), checkoutId: 'checkout-2' }], [directory(old('api')), snapshot(mount('api'))], [snapshot(mount('api')), directory(old('api'))]]) {
+    const f = setup(t, { members: [ready('api')] });
+    f.board.value = from;
+    await assert.rejects(f.go({ collect: [() => { f.board.value = to; return { choice: 'rescan' }; }] }), /工作区变了：台账来自.*请重新发起交付/);
+  }
+  const f = setup(t), path = f.w.at('artifacts/deliver.json');
+  f.board.value = directory(old('api'), old('app'));
+  const edit = change => writeFileSync(path, JSON.stringify(change(f.w.artifact('deliver'))));
+  // 登记后：先坏掉清单里的成员，重扫接着用；再抹掉成员的目录与仓实例，照 3.x 的样子合并。
+  const result = await f.go({ collect: [() => { edit(l => ({ ...l, snapshot: { ...l.snapshot, members: 'x' } })); return { choice: 'none' }; }, { choice: 'rescan' }, register('run-api\nrun-app')],
+    approve: [() => { edit(l => ({ ...l, members: l.members.map(({ instanceId, mount: _, ...rest }) => rest) })); return { choice: 'approve' }; }] });
+  assert.match(result.cards('collect')[1].text, /### 交接[\s\S]*还有没交付的改动（api、app）/, '重读后原来核对过的范围还在');
+  assert.doesNotMatch(result.cards('collect')[1].text, /先核对范围/);
+  assert.deepEqual([result.end, f.merges(), f.w.artifact('deliver').members.map(m => m.merge.worktreeHead)], ['done', ['api', 'app'], [sha('a'), sha('a')]]);
+});
+
+test('清单 v1：宿主给出会话的工作树才写绝对路径，给不出写明原因与相对路径', async t => {
+  const f = setup(t, { members: [ready('api')] });
+  f.board.value = directory(old('api'));
+  const result = await f.go({ collect: [{ choice: 'stop' }] }, { inputs: { title: '接口', expected: 'api' } });
+  assert.match(result.cards('collect')[0].text, /没能在本机核对哪些提交已经合入.*：读不到会话的工作树在哪[\s\S]*推送（目录相对工作区根）：`git -C "api" push/);
+
+  const g = setup(t), root = join(realpathSync(g.w.root), 'tree');
+  const head = name => {
+    const git = (...args) => execFileSync('git', ['-C', join(root, name), ...args], { env: g.w.env, encoding: 'utf8' }).trim();
+    mkdirSync(join(root, name), { recursive: true });
+    git('init', '--quiet', '-b', 'work');
+    git('commit', '--quiet', '--allow-empty', '-m', name);
+    return git('rev-parse', 'HEAD');
+  };
+  g.board.value = directory(old('api', { head: head('api') }), old('app', { head: head('app') }));
+  // app 不在宿主列出的目录里：磁盘上有也不认。
+  g.w.change(now => { now.workspace = { state: 'ready', path: root, project: { id: 'p-env' }, members: ['self', 'api'] }; });
+  const { text } = (await g.go({ collect: [{ choice: 'stop' }] })).cards('collect')[0];
+  assert.ok(text.includes(`推送：\`git -C "${join(root, 'api')}" push`), text);
+  assert.match(text, /推送（目录相对工作区根）：`git -C "app" push/);
+  assert.doesNotMatch(text, /没能在本机/);
 });
 
 test('没有哪个节点把 instance 与 project 都写上：每个按项目认的动作，都有参数相同、按仓实例认的那一个', async () => {
@@ -335,8 +415,8 @@ test('作废的那一份只由它自己、或同一个 PR 的新运行换掉：�
   assert.deepEqual([result.end, JSON.parse(result.result).members.map(m => [m.runId, m.instanceId])], ['done', [['run-same', 'i-v2']]]);
 });
 
-test('台账里的清单坏了或是旧版：写明原因并要求重新扫描，不抛异常、不降级成手动收集；重扫后接着用', async t => {
-  for (const [name, change, why] of [['旧版', s => ({ ...s, version: 1 }), /环境改动清单须是 v2，实际收到的是 1/], ['缺版本', ({ version, ...s }) => s, /实际收到的没有写版本/],
+test('台账里的清单坏了：写明原因并要求重新扫描，不抛异常、不降级成手动收集；重扫后接着用', async t => {
+  for (const [name, change, why] of [['版本与内容对不上', s => ({ ...s, version: 1 }), /环境改动清单不合规范/], ['不认识的版本', s => ({ ...s, version: 3 }), /须是 v1 或 v2，实际收到的是 3/], ['缺版本', ({ version, ...s }) => s, /实际收到的没有写版本/],
     ['成员没了', ({ members, ...s }) => s, /环境改动清单不合规范/], ['成员不是列表', s => ({ ...s, members: 'x' }), /环境改动清单不合规范/], ['空的', () => null, /实际收到的没有写版本/]]) {
     const f = setup(t, { members: [ready('api')] }), path = f.w.at('artifacts/deliver.json');
     // 扫描落盘之后、整理登记任务之前坏掉，只坏一次。
