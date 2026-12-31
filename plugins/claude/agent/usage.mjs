@@ -20,8 +20,8 @@
 //     the responses heard say is told for it, and taken off the next difference, which has it as well.
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
-// what they do not cover (a request of Claude Code's own, a model of another name) is of no time, which Coda counts as the turn
-// ends. Responses that say more than the difference are brought down to it. A part has a time (`at`) only where some of what is told
+// what they do not cover (a request of Claude Code's own; with several models used, a response under none of their names) is of no
+// time, which Coda counts as the turn ends. Responses that say more than the difference are brought down to it. A part has a time (`at`) only where some of what is told
 // was used in other ten minutes than it is told in; else the usage is told by model alone.
 // What a prompt used is held from its results until it is answered (steering may take several results to answer one prompt), with its
 // error where it fails. What no prompt used (a turn Claude began on its own) is told in the report that ends what the turn handled
@@ -251,7 +251,10 @@ export class PromptUsage {
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
-      for (const { label, used, names } of rows.values()) spent.addModel(label, used, spread(used, samples.filter(({ model }) => model && names.has(bare(model)))), this.query);
+      // With one model used the responses are all its, whatever name they say (a model service answers under its upstream's); with
+      // more, each has those of its names, and whose the others are is not guessed.
+      const its = names => rows.size === 1 ? samples : samples.filter(({ model }) => model && names.has(bare(model)));
+      for (const { label, used, names } of rows.values()) spent.addModel(label, used, spread(used, its(names)), this.query);
     } catch {}
     return spent;
   }

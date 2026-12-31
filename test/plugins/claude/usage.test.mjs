@@ -485,6 +485,29 @@ test('on a model service the times are told on the service and the model asked; 
   assert.deepEqual([turn({}).totalTokens, turn({}).breakdown], [126, undefined]);
 });
 
+test('a service that answers under a model name of its own: with one model used the responses are all that model\'s, by time', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, service);
+  usage.heard(answer('a', 'upstream-flash-1', api(100, 20, 30)));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('s', 'upstream-flash-2', api(40, 4), 'tool'));
+  at.set('2026-12-31T10:21:00Z'); usage.heard(answer('b', 'upstream-flash-1', api(5, 1)));
+  // A model the results name and this turn did not use does not make it two.
+  const { usage: said } = told(usage, result({ [service.asked]: model(150, 26, 30), idle: model(0, 0) }));
+  assert.deepEqual([said.service, said.asked, top(said)], [service.service, service.asked, { inputTokens: 150, outputTokens: 26, cachedReadTokens: 30, cachedWriteTokens: 0 }]);
+  const part = (...counts) => { const { model, ...rest } = row('', ...counts); return { ...service, ...rest }; };
+  assert.deepEqual(said.breakdown.map(({ at, ...rest }) => [at?.slice(11, 15), rest]), [['10:0', part(100, 20, 30)], ['10:1', part(40, 4)], ['10:2', part(5, 1)], [undefined, part(5, 1)]]);
+  sound(said);
+});
+
+test('a service that answers under names of its own for two models used: whose the responses are is not guessed, and they have no time', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, service);
+  usage.heard(answer('a', 'upstream-flash', api(100, 20))); usage.heard(answer('s', 'upstream-small', api(40, 4), 'tool'));
+  at.set('2026-12-31T10:21:00Z');
+  const { usage: said } = told(usage, result({ [service.asked]: model(100, 20), small: model(40, 4) }));
+  assert.equal(said.totalTokens, 164);
+  assert.deepEqual(slots(said), [[service.asked, undefined, 100, 20], ['small', undefined, 40, 4]]);
+  sound(said);
+});
+
 test('a crash that says zeros is told by the responses heard, and the next result does not tell them again', () => {
   const { usage } = fresh('2026-12-31T10:01:00Z');
   told(usage, result({ m: model(100, 100) }));
