@@ -16,20 +16,23 @@
 //     loop of that turn alone) and what its subagents' responses said, in place of the difference. From the second result the
 //     differences hold again.
 //   - /clear starts the counters again and says so (`conversation_reset`, its `trigger` `clear`) before its result: the base is
-//     nothing again. Of the other triggers it is not known that they do, and a base let go wrongly would tell the whole history
-//     again: they change nothing here.
+//     nothing again, and what was heard since the last result, which none will say, is told as heard. Of the other triggers it is
+//     not known that they do, and a base let go wrongly would tell the whole history again: they change nothing here.
 //   - A counter that went down with none of that said is a reset too: the model's turn is what it says now.
 //   - A crash or startup failure says zeros with a subtype other than success: it says nothing, and the base stays as it was. What
 //     the responses heard say is told for it, and taken off the next difference, which has it as well, whatever names they said.
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
-// what they do not cover (a request of Claude Code's own; with several models used, a response under none of their names) is of no
-// time, which Coda counts as the turn ends. Responses that say more than the difference are brought down to it. A part has a time (`at`) only where some of what is told
-// was used in other ten minutes than it is told in; else the usage is told by model alone.
+// what they do not cover (a request of Claude Code's own) is of no time, which Coda counts as the turn ends. A response's input was
+// used as it began and its output as it ended. It is the model's of its name; one under none of the names (a model service answers
+// under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the difference
+// are brought down to it. A part has a time (`at`) only where some of what is told was used in other ten minutes than it is told in;
+// else the usage is told by model alone.
 // What a prompt used is held from its results until it is answered (steering may take several results to answer one prompt), with its
 // error where it fails. What no prompt used (a turn Claude began on its own) is told in the report that ends what the turn handled
 // (waits.mjs), or, with none, in the next answer of any kind. A compaction Coda asked for moves the base and is not told, nor are its
-// responses (`forget`). A process that ends in a turn has no result: that turn is what its responses said (`known`).
+// responses (`forget`). A process that ends in a turn has no result: that turn is what its responses said (`known`), told on the
+// prompt it was running or on a wait it handled.
 const FIELDS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const total = counts => FIELDS.reduce((sum, field) => sum + (counts[field] ?? 0), 0);
@@ -83,6 +86,38 @@ function spread(counts, samples) {
     }
   }
   return new Map(cells);
+}
+
+// The responses given to the models they are of, as each one's `cells`. `rows`: the models, `{ used, names }`. A response is of the
+// models that go by its name, and of a lone model whatever its name; what those have no room for, and one under no model's name, are
+// of whichever has some left. No model comes to more than it used, and no response is given twice; whose a time was may be a
+// little off, the times in all are not.
+function allot(rows, samples) {
+  for (const row of rows) Object.assign(row, { left: row.used, cells: new Map() });
+  const named = new Map(), others = [];
+  for (const sample of samples) {
+    const of = rows.filter(({ names }) => rows.length === 1 || sample.model && names.has(bare(sample.model)));
+    if (!of.length) { others.push(sample); continue; }
+    const key = of.map(row => rows.indexOf(row)).join();
+    (named.get(key) ?? named.set(key, { of, samples: [] }).get(key)).samples.push(sample);
+  }
+  for (const { of, samples } of [...named.values()].sort((a, b) => a.of.length - b.of.length)) others.push(...share(of, samples));
+  share(rows, others);
+}
+// `samples` parted between `rows` by what each has left, count by count, what does not divide left of no time; answers what they
+// had no room for.
+function share(rows, samples) {
+  if (!samples.length) return [];
+  const room = rows.map(({ left }) => left), all = room.reduce(plus), cells = spread(all, samples);
+  rows.forEach((row, i) => {
+    const part = new Map([...cells].map(([slot, { at, counts }]) => [slot, { at, counts: Object.fromEntries(FIELDS.map(field =>
+      [field, all[field] ? Number(BigInt(counts[field]) * BigInt(room[i][field]) / BigInt(all[field])) : 0])) }]));
+    row.cells = joined(row.cells, part);
+    row.left = [...part.values()].reduce((left, { counts }) => less(left, counts), row.left);
+  });
+  const over = new Map();
+  for (const { at, counts } of samples) { const slot = slotOf(at); over.set(slot, { at: Math.max(at, over.get(slot)?.at ?? at), counts: plus(over.get(slot)?.counts ?? zero, counts) }); }
+  return [...over].map(([slot, { at, counts }]) => ({ at, counts: less(counts, cells.get(slot).counts) })).filter(({ counts }) => !none(counts));
 }
 
 // What was used, by model (its `label`: `served` for the model the SDK says ran, else the SDK's own name as `model`; on a service the
@@ -160,7 +195,7 @@ export class PromptUsage {
   heard(m) {
     try {
       const parent = m.parent_tool_use_id ?? null, { event } = m;
-      if (m.type === 'conversation_reset') { if (m.trigger === 'clear') { this.base = new Map(); this.ahead.clear(); } }
+      if (m.type === 'conversation_reset') { if (m.trigger === 'clear') { this.defer(this.known()); this.base = new Map(); this.ahead.clear(); } }
       else if (m.type === 'assistant') { if (!m.error && !m.isReplay) this.sample(m.message.id ?? m.uuid, parent, m.message); }
       else if (m.type === 'stream_event' && event.type === 'message_start') { this.streaming.set(parent, event.message.id); this.sample(event.message.id, parent, event.message); }
       else if (m.type === 'stream_event' && event.type === 'message_delta') {
@@ -176,14 +211,16 @@ export class PromptUsage {
     if (typeof id !== 'string' || model === '<synthetic>') return;
     const counts = fromApiUsage(usage), at = this.now(), before = this.messages.get(id);
     if (before?.final) return;
-    this.messages.set(id, { parent, model: model ?? before?.model, at, final: false, counts: counts ? { ...counts, cachedReadTokens: counts.cachedReadTokens ?? 0, cachedWriteTokens: counts.cachedWriteTokens ?? 0 } : before?.counts ?? null, told: before?.told ?? null });
+    this.messages.set(id, { parent, model: model ?? before?.model, began: before?.began ?? at, at, final: false, counts: counts ? { ...counts, cachedReadTokens: counts.cachedReadTokens ?? 0, cachedWriteTokens: counts.cachedWriteTokens ?? 0 } : before?.counts ?? null, told: before?.told ?? null });
   }
-  // The responses heard and not told yet, taken: each counts from here only what it says more.
+  // The responses heard and not told yet, taken: each counts from here only what it says more. One over the end of a ten minutes is
+  // two: its input as it was first heard, whatever put that right since, and its output as it was last.
   samples() {
     const samples = [];
     for (const [id, message] of this.messages) {
-      const { parent, model, at, counts, told } = message, more = counts && less(counts, told ?? zero);
-      if (more && !none(more)) samples.push({ parent, model, at, counts: more });
+      const { parent, model, began, at, counts, told } = message, more = counts && less(counts, told ?? zero);
+      const parts = !more ? [] : slotOf(began) === slotOf(at) ? [[at, more]] : [[began, { ...more, outputTokens: 0 }], [at, { ...zero, outputTokens: more.outputTokens }]];
+      for (const [at, counts] of parts) if (!none(counts)) samples.push({ parent, model, at, counts });
       message.told = counts;
       if (this.messages.size > TOLD_LIMIT && ![...this.streaming.values()].includes(id)) this.messages.delete(id);
     }
@@ -259,10 +296,8 @@ export class PromptUsage {
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
-      // With one model used the responses are all its, whatever name they say (a model service answers under its upstream's); with
-      // more, each has those of its names, and whose the others are is not guessed.
-      const its = names => rows.size === 1 ? samples : samples.filter(({ model }) => model && names.has(bare(model)));
-      for (const { label, used, names } of rows.values()) spent.addModel(label, used, spread(used, its(names)), this.query);
+      allot([...rows.values()], samples);
+      for (const { label, used, cells } of rows.values()) spent.addModel(label, used, cells, this.query);
     } catch {}
     return spent;
   }

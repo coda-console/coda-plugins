@@ -221,7 +221,8 @@ export class ClaudeSession {
     // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
     this.execution = null;
     // What the prompts use, from the SDK's cumulative modelUsage, and when, from the responses heard (usage.mjs): told in the prompt's
-    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled.
+    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled (or, where its process
+    // ends in it, says that again).
     this.usage = new PromptUsage({ now });
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
@@ -1133,9 +1134,11 @@ export class ClaudeSession {
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
     // that waits (compact), and the turn going is its: those prompts have not run.
     const running = !compacting && this.turning && !this.opening && !this.waits.handling && !this.waits.unclaimed;
-    // What it used, with no result to say it, is as its responses said: told on the prompt it was running alone.
+    // What it used, with no result to say it, is as its responses said: told on the prompt it was running alone, or, in a turn of
+    // Claude's own, on what that handles.
     let first = true, used;
     if (running || held) { this.usage.hold(this.usage.known(this.turnAsked, [...this.turnModels])); used = this.usage.take().usage; }
+    else this.waits.interrupted(() => { this.usage.defer(this.usage.known(this.turnAsked, [...this.turnModels])); return this.usage.takeLate(); });
     for (const [id, { reject }] of this.prompts) {
       const input = id === held || running && first ? 'accepted' : running || held || compacting ? 'not_accepted' : undefined;
       first = false;

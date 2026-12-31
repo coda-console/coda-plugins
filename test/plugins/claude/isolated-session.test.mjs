@@ -531,6 +531,26 @@ test('an isolated session tells when a turn used what it did, a failed one in it
   assert.deepEqual((await next).usage, { totalTokens: 5, inputTokens: 4, outputTokens: 1 });
 });
 
+test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s own says again what it handles, with what that used, before it ends', { timeout: 5000 }, async t => {
+  for (const isolated of [true, false]) {
+    const directory = await mkdtemp(join(tmpdir(), 'claude-own-exit-')), fixture = fixtureSdk(), said = [], ended = Promise.withResolvers();
+    let query;
+    const session = new ClaudeSession({ sdk: { ...fixture, query: options => query = fixture.query(options) }, onEnded: () => { said.push('ended'); ended.resolve(); },
+      borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' }, ...(isolated && { isolated: { signal: new AbortController().signal } }) } });
+    t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
+    session.client = { notify: async (method, { waitId, state, usage }) => { if (method === '_coda/wait') said.push([waitId, state, usage?.totalTokens]); } };
+    await session.open({ cwd: isolated ? '/project' : directory, mcpServers: [] });
+    query.system('task_started', { task_id: 'bg', task_type: 'local_bash', is_backgrounded: true });
+    query.system('task_notification', { task_id: 'bg', status: 'completed' });
+    query.init();
+    query.emit({ type: 'assistant', message: { id: 'a', model: 'm', content: [], usage: { input_tokens: 10, output_tokens: 1 } } });
+    await until(t, () => session.usage.messages.has('a'));
+    query.close();
+    await ended.promise;
+    assert.deepEqual(said.slice(-3), [['bg', 'handling', undefined], ['bg', 'handling', 11], 'ended'], `isolated ${isolated}`);
+  }
+});
+
 test('asked by Coda, an isolated session compacts in the CLI it has, what is given meanwhile coming after', { timeout: 5000 }, async t => {
   const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
   const [{ query }] = launches;

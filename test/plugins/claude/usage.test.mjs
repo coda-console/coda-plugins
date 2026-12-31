@@ -429,13 +429,13 @@ test('responses that say more than the result are brought down to it, field by f
   assert.equal(said.breakdown[2].outputTokens, 20);
 });
 
-test('a subagent on another model has its own times; a response of a model the result does not name is of no time', () => {
+test('a subagent on another model has its own times; a response of a model the result does not name has the time of what is left', () => {
   const { at, usage } = fresh('2026-12-31T10:01:00Z');
   usage.heard(answer('a', 'claude-opus-x', api(100, 10))); usage.heard(answer('b', 'claude-haiku-x', api(40, 4), 'tool')); usage.heard(answer('z', 'claude-other', api(9, 9), 'tool'));
   at.set('2026-12-31T10:11:00Z'); usage.heard(answer('c', 'claude-haiku-x', api(50, 5), 'tool'));
   const { usage: said } = told(usage, result({ 'claude-opus-x[1m]': model(100, 10, 0, 0, { canonicalModel: 'claude-opus-x' }), haiku: model(100, 10, 0, 0, { canonicalModel: 'claude-haiku-x' }) }), 'opus', ['claude-opus-x']);
   assert.deepEqual(said.breakdown.map(({ at, ...part }) => [at?.slice(11, 15), part]), [['10:0', own('claude-opus-x', 'opus', 100, 10)],
-    ['10:0', ran('claude-haiku-x', 40, 4)], ['10:1', ran('claude-haiku-x', 50, 5)], [undefined, ran('claude-haiku-x', 10, 1)]]);
+    ['10:0', ran('claude-haiku-x', 49, 5)], ['10:1', ran('claude-haiku-x', 50, 5)], [undefined, ran('claude-haiku-x', 1, 0)]]);
   sound(said);
 });
 
@@ -498,23 +498,86 @@ test('a service that answers under a model name of its own: with one model used 
   sound(said);
 });
 
-test('a service that answers under names of its own for two models used: whose the responses are is not guessed, and they have no time', () => {
-  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, service);
-  usage.heard(answer('a', 'upstream-flash', api(100, 20))); usage.heard(answer('s', 'upstream-small', api(40, 4), 'tool'));
-  at.set('2026-12-31T10:21:00Z');
-  const { usage: said } = told(usage, result({ [service.asked]: model(100, 20), small: model(40, 4) }));
-  assert.equal(said.totalTokens, 164);
-  assert.deepEqual(slots(said), [[service.asked, undefined, 100, 20], ['small', undefined, 40, 4]]);
+// The parts of several models as `slots`, by model and by time, that of no time last.
+const byName = usage => { const key = ([name, slot = '~']) => `${name} ${slot}`; return slots(usage).sort((a, b) => key(a) < key(b) ? -1 : 1); };
+// A turn of two models over what its responses say (`[time, model name, ...counts]`), ending in `results`: its parts.
+const two = (parts, results, requested = service) => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested);
+  parts.forEach(([time, name, ...counts], i) => { at.set(`2026-12-31T${time}:00Z`); usage.heard(answer(`r${i}`, name, api(...counts), i ? 'tool' : null)); });
+  at.set('2026-12-31T10:31:00Z');
+  const { usage: said } = told(usage, result(Object.fromEntries(Object.entries(results).map(([name, counts]) => [name, model(...counts)]))));
   sound(said);
+  assert.deepEqual(byName({ breakdown: Object.entries(results).map(([name]) => ({ model: name, ...summed(said.breakdown.filter(part => (part.model ?? part.asked) === name)) })) }),
+    byName({ breakdown: Object.entries(results).map(([name, counts]) => ({ model: name, ...top(model(...counts)) })) }), 'each model has what the result says');
+  return byName(said);
+};
+
+test('a service that answers under names of its own for two models used: its responses are parted between them by what each has left, count by count', () => {
+  assert.deepEqual(two([['10:01', 'upstream-flash', 100, 20], ['10:11', 'upstream-small', 40, 4]], { [service.asked]: [100, 20], small: [40, 4] }), [
+    [service.asked, '10:0', 71, 16], [service.asked, '10:1', 28, 3], [service.asked, undefined, 1, 1],
+    ['small', '10:0', 28, 3], ['small', '10:1', 11, 0], ['small', undefined, 1, 1]]);
 });
 
-test('a crash that says zeros is told by the responses heard, and the next result does not tell them again', () => {
-  const { usage } = fresh('2026-12-31T10:01:00Z');
-  told(usage, result({ m: model(100, 100) }));
-  usage.heard(answer('a', 'm', api(30, 3)));
-  assert.equal(told(usage, result({}, { subtype: 'error_during_execution', is_error: true })).usage.totalTokens, 33);
-  usage.heard(answer('b', 'm', api(5, 1)));
-  assert.equal(told(usage, result({ m: model(135, 104) })).usage.totalTokens, 6);
+test('a response under a known name is that model\'s; one under none goes by what the known ones leave', () => {
+  const heard = [['10:01', service.asked, 100, 20], ['10:11', 'upstream-small', 40, 4]];
+  assert.deepEqual(two(heard, { [service.asked]: [100, 20], small: [40, 4] }), [[service.asked, '10:0', 100, 20], ['small', '10:1', 40, 4]]);
+  // Fewer than the results say: what is not covered has no time.
+  assert.deepEqual(two(heard, { [service.asked]: [110, 20], small: [40, 5] }), [[service.asked, '10:0', 100, 20], [service.asked, '10:1', 8, 0], [service.asked, undefined, 2, 0],
+    ['small', '10:1', 32, 4], ['small', undefined, 8, 1]]);
+});
+
+test('responses under no known name that say more than the results are brought down to them, in the proportion of their times', () => {
+  assert.deepEqual(two([['10:01', 'up-1', 60, 6], ['10:11', 'up-2', 20, 2]], { [service.asked]: [30, 3], small: [10, 1] }), [
+    [service.asked, '10:0', 22, 2], [service.asked, '10:1', 7, 0], [service.asked, undefined, 1, 1],
+    ['small', '10:0', 7, 0], ['small', '10:1', 2, 0], ['small', undefined, 1, 1]]);
+});
+
+test('what a named response says beyond its model is another\'s time, and no response is told for two models', () => {
+  // The service's names are crossed.
+  assert.deepEqual(two([['10:01', 'b', 100, 20], ['10:11', 'a', 10, 2]], { a: [100, 20], b: [10, 2] }, null), [['a', '10:0', 90, 18], ['a', '10:1', 10, 2], ['b', '10:0', 10, 2]]);
+  // Two rows go by one name but for its window.
+  assert.deepEqual(two([['10:01', 'm', 60, 6]], { m: [60, 6], 'm[1m]': [60, 6] }, null), [['m', '10:0', 30, 3], ['m', undefined, 30, 3], ['m[1m]', '10:0', 30, 3], ['m[1m]', undefined, 30, 3]]);
+});
+
+test('a response over a ten minutes\' end, or a day\'s, has its input where it began and its output where it ended', () => {
+  const { at, usage } = fresh('2026-12-31T23:59:30Z');
+  const start = (id, usage) => event({ type: 'message_start', message: { id, model: 'm', usage } }), delta = usage => event({ type: 'message_delta', usage });
+  const parts = usage => usage.breakdown.map(part => [part.at, ...FOUR.map(field => part[field])]);
+  usage.heard(start('a', api(100, 1, 50, 5)));
+  at.set('2027-01-01T00:00:20Z'); usage.heard(answer('a', 'm', api(100, 1, 50, 5))); usage.heard(delta({ output_tokens: 20 }));
+  const { usage: said } = told(usage, result({ m: model(100, 20, 50, 5) }));
+  assert.deepEqual(parts(said), [['2026-12-31T23:59:30.000Z', 100, 0, 50, 5], ['2027-01-01T00:00:20.000Z', 0, 20, 0, 0]]);
+  sound(said);
+  // The input its end puts right is of its beginning too (a service that says 0 as it starts).
+  at.set('2027-01-01T00:09:00Z'); usage.heard(start('b', api(0, 0)));
+  at.set('2027-01-01T00:11:00Z'); usage.heard(delta(api(70, 9, 3)));
+  assert.deepEqual(parts(told(usage, result({ m: model(170, 29, 53, 5) })).usage), [['2027-01-01T00:09:00.000Z', 70, 0, 3, 0], ['2027-01-01T00:11:00.000Z', 0, 9, 0, 0]]);
+  // Told in the ten minutes it ended in, and all of it in them: as before.
+  usage.heard(start('c', api(1, 0))); at.set('2027-01-01T00:12:00Z'); usage.heard(delta({ output_tokens: 2 }));
+  assert.deepEqual(told(usage, result({ m: model(171, 31, 53, 5) })).usage.breakdown, [row('m', 1, 2)]);
+});
+
+test('a subagent\'s response, not streamed, has its input at its first form and its output at its last; told in part, only what is more', () => {
+  const { at, usage } = fresh('2026-12-31T10:09:00Z');
+  usage.heard(answer('s', 'm', api(10, 1), 'tool'));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('s', 'm', api(10, 9), 'tool'));
+  assert.deepEqual(slots(told(usage, result({ m: model(10, 9) })).usage), [['m', '10:0', 10, 0], ['m', '10:1', 0, 9]]);
+  at.set('2026-12-31T10:19:00Z'); usage.heard(answer('p', 'm', api(30, 2), 'tool'));
+  assert.equal(told(usage, result({ m: model(40, 11) })).usage.totalTokens, 32);
+  at.set('2026-12-31T10:21:00Z'); usage.heard(answer('p', 'm', api(34, 7), 'tool'));
+  assert.deepEqual(slots(told(usage, result({ m: model(44, 16) })).usage), [['m', '10:1', 4, 0], ['m', '10:2', 0, 5]]);
+});
+
+test('with no difference to go by (a loaded session\'s first turn, a process that ended) a response\'s input and output have their own times too', () => {
+  for (const resumed of [true, false]) {
+    const { at, usage } = fresh('2026-12-31T10:09:00Z', resumed);
+    usage.heard(event({ type: 'message_start', message: { id: 'a', model: 'm', usage: api(100, 1) } })); usage.heard(answer('s', 'n', api(10, 1), 'tool'));
+    at.set('2026-12-31T10:11:00Z'); usage.heard(event({ type: 'message_delta', usage: { output_tokens: 20 } })); usage.heard(answer('s', 'n', api(10, 3), 'tool'));
+    usage.hold(resumed ? usage.measure(result({ m: model(9000, 900) }, { usage: api(100, 20) })) : usage.known());
+    const { usage: said } = usage.take();
+    assert.deepEqual(byName(said), [['m', '10:0', 100, 0], ['m', '10:1', 0, 20], ['n', '10:0', 10, 0], ['n', '10:1', 0, 3]], `resumed ${resumed}`);
+    sound(said);
+  }
 });
 
 // A turn that failed with zeros, told by its `heard` ([model name, input, output]), then one of `then` ending in `results`: both told.
@@ -586,6 +649,15 @@ test('after /clear the counts are the turn\'s own, though they come to what they
 
 test('what a crash after /clear was told of is in the counts after it, and comes off', () => {
   assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[30, 3]], zeros, reset('clear')], [[[5, 1]], says(35, 4)]), [110, 33, 6]);
+});
+
+test('what a subagent used after the last result and before /clear is told, at its own time, and gives none to what comes after', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'm', api(50, 5)));
+  assert.equal(told(usage, says(50, 5)).usage.totalTokens, 55);
+  usage.heard(answer('s', 'n', api(20, 2), 'tool')); usage.heard(reset('clear'));
+  at.set('2026-12-31T10:21:00Z'); usage.heard(answer('b', 'm', api(30, 3)));
+  assert.deepEqual(byName(told(usage, says(40, 4)).usage), [['m', '10:2', 30, 3], ['m', undefined, 10, 1], ['n', '10:0', 20, 2]]);
 });
 
 test('a reset that is not /clear\'s starts nothing again: the history is not told twice, nor what a crash was told of', () => {
@@ -682,6 +754,54 @@ test('Claude Code ending in a turn tells what the responses heard say, on the pr
   assert.equal(spent(running).totalTokens, 154);
   assert.deepEqual(spent(running).breakdown.map(part => [part.asked, part.served, part.at.slice(11, 15), part.inputTokens]), [['fixture-model-v1', 'fixture-model-v1', '10:0', 100], [undefined, 'claude-haiku-x', '10:0', 40]]);
   assert.deepEqual(queued.data._meta.coda, { failure: { kind: 'session_ended', input: 'not_accepted' } });
+});
+
+// What was said of the waits from `from` on: the wait, its state, its session where that is a subagent's, and what it was told used.
+const since = (c, from) => c.waits.slice(from).map(({ waitId, state, sessionId, usage, ...rest }) => [waitId, state, sessionId === c.s.sessionId ? 'main' : sessionId, usage?.totalTokens, Object.keys(rest).length]);
+const gone = c => { const from = c.waits.length; c.s.end(c.query, new Error('gone')); return since(c, from); };
+const background = (c, id, more) => [c.system('task_started', { task_id: id, task_type: 'local_bash', is_backgrounded: true, ...more }), c.system('task_notification', { task_id: id, status: 'completed' })];
+
+test('Claude Code ending in a turn of Claude\'s own says again what it handles, still handled, with what the turn used: once, the main session\'s first', async t => {
+  const c = await timed(t);
+  await c.say(c.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), ...background(c, 'below', { parent_task_id: 'agent' }), ...background(c, 'bg-1'), ...background(c, 'bg-2'),
+    c.init(), answer('a', 'fixture-model-v1', api(100, 10)), answer('s', 'claude-haiku-x', api(40, 4), 'call'));
+  assert.deepEqual(c.waits.filter(wait => wait.state === 'handling').map(wait => wait.waitId), ['below', 'bg-1', 'bg-2']);
+  c.at.set('2026-12-31T10:12:00Z');
+  await c.say(answer('b', 'fixture-model-v1', api(20, 5)));
+  assert.deepEqual(gone(c), [['bg-1', 'handling', 'main', 179, 0]]);
+  assert.deepEqual(byName(c.waits.at(-1).usage), [['claude-haiku-x', '10:0', 40, 4], ['fixture-model-v1', '10:0', 100, 10], ['fixture-model-v1', '10:1', 20, 5]]);
+  assert.deepEqual(gone(c), []);
+});
+
+test('with only a subagent\'s wait handled it is told in that session; a turn told of by a wait of its own, on that', async t => {
+  const c = await timed(t);
+  await c.say(c.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), ...background(c, 'below', { parent_task_id: 'agent' }), c.init(), answer('a', 'fixture-model-v1', api(100, 10)));
+  assert.deepEqual(gone(c), [['below', 'handling', 'call', 110, 0]]);
+  const own = await timed(t);
+  await own.say(own.init(), { type: 'assistant', message: { id: 'said', model: 'fixture-model-v1', usage: api(7, 3), content: [{ type: 'text', text: '继续' }] } });
+  assert.deepEqual(gone(own), [['turn-1', 'handling', 'main', 10, 0]]);
+});
+
+test('a prompt that waits behind a turn of Claude\'s own is told nothing of it as Claude Code ends; one it was running is told its own, and no wait', async t => {
+  const c = await timed(t);
+  await c.say(...background(c, 'bg-1'), c.init(), answer('a', 'fixture-model-v1', api(100, 10)));
+  const release = c.query.pause(), behind = ask(c.s, 'behind').then(() => assert.fail(), error => error);
+  assert.deepEqual(gone(c), [['bg-1', 'handling', 'main', 110, 0]]);
+  assert.equal(spent(await behind), undefined);
+  release();
+  const other = await timed(t), turn = await manual(other.s), failed = turn.pending.then(() => assert.fail(), error => error);
+  await other.say(other.system('task_started', { task_id: 'bg-1', task_type: 'local_bash', is_backgrounded: true }), answer('a', 'fixture-model-v1', api(100, 10)));
+  assert.deepEqual(gone(other), []);
+  assert.equal(spent(await failed).totalTokens, 110);
+});
+
+test('Claude Code ending says nothing again of a wait where nothing was used, nor where none is handled', async t => {
+  const c = await timed(t);
+  await c.say(...background(c, 'bg-1'), c.init());
+  assert.deepEqual(gone(c), []);
+  const waiting = await timed(t);
+  await waiting.say(waiting.system('task_started', { task_id: 'bg-1', task_type: 'local_bash', is_backgrounded: true }), waiting.init(), answer('a', 'fixture-model-v1', api(100, 10)));
+  assert.deepEqual(gone(waiting), []);
 });
 
 test('a compaction Coda asked for tells nothing of what it used, nor does the turn after it', async t => {
