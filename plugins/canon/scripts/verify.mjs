@@ -30,8 +30,11 @@ const sameHead = previous?.head === head, stale = staleItems(intent, previous?.r
 const earlier = sameHead ? [] : previous?.counterexamples ?? [], used = usedIds(previous), nextC = `C${used.length + 1}`, others = previous ? items.filter(item => !asked.includes(item)) : [];
 const divisionText = partial && ['意图由几个仓或几棒一起做，这个 PR 只是其中一部分。分工只用来判断一条归不归这次，不产生新条目：明显该由这个 PR 做、分工却没写到的，仍算归这次；几个仓一起做的一条，只判断归这次的那一部分，并确认它与别的仓接得上（例如接口兼容旧客户端）。',
   division ? quoted('这次的分工，主 Agent 写的', division) : '没有写分工：照意图判断哪些条目归这次，说不准的写进正文。'].join('\n\n');
+const checks = json('CHECK_RUNS', []);
 const prompt = fill('verify.md', {
-  subject: `要核验的是提交 ${head}（PR ${pr}，目标分支 ${base}）。`,
+  subject: `要核验的是提交 ${head}（目标分支 ${base}）。`,
+  pr,
+  checks: checks.length ? quoted(`本次项目检查（parentRunId = ${env.GITHUB_RUN_ID}）`, checks.map(({ workflow, runId, state }) => `- ${workflow} ${runId} ${state}`).join('\n')) : '',
   how: `你的工作树检出的就是 ${head}，它与目标分支的分叉点（对照用的 base 提交）是 ${fork}。\n\n- 全部改动：\`git diff ${fork} ${head}\`，提交：\`git log ${fork}..${head}\`\n- 需要基线对照时可另开目录 \`git worktree add --detach <临时目录> ${fork}\`，用完删掉。`,
   intent: [!intent.confirmed && '这份意图是 Agent 写的，机主还没确认过。照样逐条回答。', quoted('意图全文', intentText(intent))].filter(Boolean).join('\n\n'),
   items: asked.length ? quoted('每条恰好回答一次，编号以这里为准', itemsText(asked)) : '没有必须回答的条目。增量动到了哪一条，就重新回答那一条；都没动到，`items` 写 `[]`。',

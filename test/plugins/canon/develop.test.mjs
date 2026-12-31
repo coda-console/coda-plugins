@@ -57,7 +57,7 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   // 核验提示词带机主确认过的意图、要回答的条目与原样的自报；只留档的进 PR 正文的折叠块与产物。
   const [{ prompt, args }] = f.w.read().prompts;
   for (const text of ['五种型号都要支持', '1. 五种型号都要支持', '型号 E 没有实机验过', '这份意图全由这次改动做完', '三类高发扰动']) assert.ok(prompt.includes(text), text);
-  assert.doesNotMatch(prompt, /\{\{|分工|还没确认过|coda:\/\/threads/);
+  assert.doesNotMatch(prompt, /\{\{|分工|还没确认过|coda:\/\/threads|parentRunId =/);
   assert.equal(args[args.indexOf('--agent') + 1], 'checker');
   assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
   assert.match(f.pr().body, /^1 条都做到了。\n\n### 做成什么样\n1\. \*\*做到\*\*：五种型号都要支持\n/);
@@ -99,9 +99,11 @@ test('有没做到的条目时「不改反例」被拦下；改一轮后只做�
 // 两条的意图：窄复核、没验到与不在范围的用例用它。
 const TWO = '**为什么**\n型号会越来越多。\n\n**做成什么样**\n1. 设置页列出五种型号\n2. 首页能切换型号\n\n**不做、不动**：不改后端', two = { message: TWO };
 
-test('没验到的不返工，也不自动签署：处理卡不出现，批准卡写明差哪一步', async t => {
+test('项目检查成功也不覆盖没验到的结论：不返工、不自动签署，批准卡写明差哪一步', async t => {
   const f = setup(t, { policy: true, answers: [block({ items: [done(1), { id: 2, result: 'unverified', ran: '只读了代码', saw: '这里不能运行 App，差在真机上看一眼' }] })] });
-  const result = await f.go({ approve: [{ choice: 'merge' }] }, two);
+  const actions = { checks: ({ commit }) => ({ runs: [child(f.w, { id: 'run-1', workflow: 'app-test', commit })] }) };
+  const result = await f.go({ approve: [{ choice: 'merge' }] }, { ...two, actions });
+  assert.match(f.w.read().prompts[0].prompt, /app-test run-1 succeeded/);
   assert.deepEqual([result.end, result.times('triage'), result.times('fix'), result.times('verify'), result.times('approve'), f.w.artifact('develop').approval.by], ['done', 0, 0, 1, 1, 'user']);
   assert.match(result.cards('approve')[0].text, /^2 条里 1 条做到，第 2 条没验到。\n\n### 做成什么样\n1\. \*\*做到\*\*：设置页列出五种型号\n2\. \*\*没验到\*\*：首页能切换型号\n   - 这里不能运行 App，差在真机上看一眼/);
   assert.match(result.cards('approve')[0].text, /有条目不是「做到」/);
@@ -204,12 +206,13 @@ test('核验结果格式不对时在同一会话里请它改正一次；仍不�
   await assert.rejects(g.go({}), /改正一次后仍读不出来/);
 });
 
-test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重推', async t => {
+test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重推，核验只拿本轮检查索引', async t => {
   const f = setup(t, { answers: [block(), block()] });
   let failed = 0, checks = 0;
-  const result = await f.go({ fix: [{ choice: 'done', note: '还没提交' }, f.work(), f.work()], approve: [{ choice: 'merge' }] }, { actions: {
-    'run-workflows': ({ hook }) => {
+  const result = await f.go({ fix: [{ choice: 'done', note: '还没提交' }, f.work({ note: '改了检查' }), f.work({ note: '修了 CI' })], approve: [{ choice: 'merge' }] }, { actions: {
+    'run-workflows': ({ hook, commit }) => {
       if (hook === 'check' && !failed++) throw new Error('测试没过');
+      if (hook === 'check') return { runs: [child(f.w, { id: `run-${commit}`, workflow: 'plugin-check', commit, outputs: { log: '不抄进提示词' } })] };
       if (hook === 'premerge') f.w.change(now => { now.checks = Object.fromEntries(Object.keys(now.prs).map(url => [url, [{ name: 'CI', bucket: checks++ ? 'pass' : 'fail' }]])); });
     } } });
   assert.equal(result.end, 'done');
@@ -217,6 +220,13 @@ test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重
   assert.match(result.cards('fix')[1].text, /没有新的提交/);
   assert.match(result.cards('fix')[2].text, /GitHub 检查没通过[\s\S]*CI：没通过/);
   assert.equal(f.w.artifact('develop').reworks, 0, '检查失败不算因核验返工');
+  const { head, since } = f.w.artifact('verify'), [first, narrow] = f.w.read().prompts;
+  for (const [{ prompt }, current, other] of [[first, since, head], [narrow, head, since]]) {
+    for (const clue of [RUN, `plugin-check run-${current} succeeded`, 'workflow_status', 'gh pr view', f.pr().url]) assert.ok(prompt.includes(clue), clue);
+    assert.ok(!prompt.includes(`run-${other}`));
+    assert.doesNotMatch(prompt, /不抄进提示词|支持了五种型号/);
+  }
+  assert.deepEqual(result.path.filter(id => ['verify', 'github-checks'].includes(id)), ['verify', 'github-checks', 'verify', 'github-checks']);
 });
 
 test('自动签署的边界：非本人开工、策略写错、检查报出要本人批准的、挂点要填字，都出批准卡', async t => {
