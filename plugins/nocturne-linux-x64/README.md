@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.11.5` 的制品来自 nocturne 提交 `f8faac1`（[nocturne-linux-amd64-f8faac1](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-f8faac1)，归档 SHA-256 `b1bab888c13059997dbfe25d82fa6cb711f7bbe13586871f5b124a7bf4d1f0aa`，构建时设 `LAYER_VERSION=2.11.5`）。出借会话里 `stat`、`readdir`、`read` 的单次在途请求最多等 150 秒（高于借用断线 120 秒的恢复预算），超时关闭该请求并返回 `EIO`，对端漏答时不再一直卡住。排队等名额和退避重试不计时，可能等待审批或进程的操作不设上限。
+
 `2.11.4` 的制品来自 nocturne 提交 `f901d5b`（[nocturne-linux-amd64-f901d5b](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-f901d5b)，归档 SHA-256 `afb6a0419707f7049a27fb189376f52e56e2f0c19d56397e45d89b1c664d41c7`，构建时设 `LAYER_VERSION=2.11.4`）。启动时批量核对文件和目录。检出目录的变更订阅与清单核对都正常时，省去重复巡检。运行器新增 `timeout-optional`，出借会话可以省略时长限制。
 
 `2.11.3` 的制品来自 nocturne 提交 `1fb3436`（[nocturne-linux-amd64-1fb3436](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-1fb3436)，归档 SHA-256 `7d0a5431962a6330564aff2c7779cd78c38f3fb9fcfbec235d0927a90f5b922f`，构建时设 `LAYER_VERSION=2.11.3`）。小文件（64 KiB 以内）读过后按版本留在会话的连接里，同一版本不再重读。整机目录（`machine-tree`）里这样的文件，2.5 秒内再次以只读方式打开时不再跨机核对，减少 Git 反复读取工作树元数据的往返。其他程序或仍在运行的命令所做的改动，重新以只读方式打开最多晚 2.5 秒看到。已经打开的文件没有这个上限：留在内存里的内容按打开时的版本读出，要看到之后的改动须重新打开。会话写入、命令结束或授权变化时立即重新核对，以写方式打开始终核对；检出目录里的打开不放宽。
