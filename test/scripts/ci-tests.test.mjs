@@ -1,12 +1,51 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { ALONE, alone, changedTests, needs, pattern, SLICES, shards, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, alone, changedTests, needs, pattern, rulesOnly, SLICES, shards, testGroups } from '../../scripts/ci-tests.mjs';
+import { gitRepo } from '../helpers/git-repo.mjs';
+
+test('仅根开发规则的普通修改免分片，核对完整 PR 而非最后一个提交', t => {
+  const { dir, commit } = gitRepo(t);
+  const only = (base, head, changed_files = 1) => rulesOnly({ base: { sha: base }, head: { sha: head }, changed_files }, dir);
+  const empty = commit(), base = commit({ 'AGENTS.md': '旧', '.coda/review.md': '旧' });
+  const first = commit({ 'AGENTS.md': '新' }), both = commit({ '.coda/review.md': '新' });
+  assert.ok(only(base, first));
+  assert.ok(only(first, both));
+  assert.ok(only(base, both, 2));
+  assert.ok(!only(base, both, 1));
+  assert.ok(!only(base, base, 0));
+  assert.ok(!only(base, base));
+  assert.ok(!only(empty, base, 2));
+  assert.ok(!only(base, '0'.repeat(40)));
+  const plugin = commit({ 'plugins/pi/AGENTS.md': '其他规则' });
+  assert.ok(!only(both, plugin));
+  assert.ok(!only(both, commit({ 'AGENTS.md': '再改' }), 2));
+});
+
+test('增删、改名、模式变化、符号链接和任一端为二进制都跑分片', t => {
+  const { dir, commit } = gitRepo(t);
+  let base = commit({ 'AGENTS.md': '规则' });
+  const full = files => {
+    const head = commit(files);
+    assert.equal(rulesOnly({ base: { sha: base }, head: { sha: head }, changed_files: 1 }, dir), false);
+    base = head;
+  };
+  full({ 'AGENTS.md': null, '.coda/review.md': '规则' });
+  full({ '.coda/review.md': '规则\0' });
+  full({ '.coda/review.md': '文本' });
+  const file = join(dir, '.coda/review.md');
+  chmodSync(file, 0o755);
+  full();
+  rmSync(file);
+  symlinkSync('../README.md', file);
+  full();
+  full({ '.coda/review.md': null });
+});
 
 test('npm test 默认按改动筛选，全量显式运行，CI 分组不重不漏地保留全部测试', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));

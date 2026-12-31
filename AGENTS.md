@@ -5,7 +5,7 @@
 ## 改插件前后
 
 - 改任一 `plugins/<name>/`，必须在同一 PR 递增该子包 `package.json` 的版本号（有 `package-lock.json` 的同步根 `version`）；CI 的 `node scripts/check-versions.mjs origin/<目标分支>` 强制校验。
-- `plugin-check` 每版检查插件版本、清单和插件内的流程与能力，按提交改动选测。GitHub PR CI 跑全量测试。
+- `plugin-check` 每版检查插件版本、清单和插件内的流程与能力，按提交改动选测。GitHub PR CI 默认跑全量测试，仅对根 `AGENTS.md`、`.coda/review.md` 中一份或两份的普通文本修改免跑分片。
 - [本地测试](README.md#开发)按需运行。同一工作树一次只跑一轮，提示有测试在跑时等它结束，不要另起进程绕过互斥。
 - 插件目录里的 `README.md` 是该插件的现行说明，行为变化同步写进去。
 
