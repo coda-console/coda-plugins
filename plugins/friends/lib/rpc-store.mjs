@@ -8,7 +8,7 @@
 //                  同时清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极老行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //                  写操作带了请求号（requestId）的，`requests` 一项记下请求号、操作、参数指纹与结果（lib/request-log.mjs），与授权行同一次原子写入；旧版读到它不认，写回时丢掉。
-//   agent-participants.json  隔离会话的参与者映射。v2 增加经委托的参与者与授权的绑定，保留至撤权后供续接和回查时核对。
+//   agent-participants.sqlite  隔离会话的参与者映射（lib/participant-store.mjs），按键查单条；首次使用时导入旧的 agent-participants.json。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
 //   outgoing.json  发出表（调用方）：本人查账用；也存着请求正文与核对回答要的各项（发出时的作者、持有方、授权号、摘要），重启后收尾、补发取消、撤回都照它。
 //   ledger-YYYY-MM.jsonl  操作记录（持有方）：每个请求一行，拒绝按「作者、原因、分钟」合并成一行，留 90 天。
@@ -16,9 +16,10 @@
 // 表文件与操作记录的月份文件都原子写入（临时文件 + rename，文件 0600、目录 0700）。读出来不是合法 JSON、或形状不对，就抛 `corrupt`，调用方据此停止准入，
 // 绝不当成空表继续；文件不存在才是空表。同一个 store 里所有读改写排成一条队。
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { LEGACY_PARTICIPANTS, openParticipantStore } from './participant-store.mjs';
 import { lookupId, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestTable } from './request-log.mjs';
 import { agentLabelOk, agentSubject, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, UPDATE_OPS, rebuildInput, requestDigest, restrictOk } from './rpc-format.mjs';
 
@@ -101,13 +102,14 @@ const outgoingOk = entry => isPlain(entry) && isText(entry.request) && isText(en
   && (entry.parent === null || isText(entry.parent)) && isTime(entry.expiresAt) && OUT_STATES.includes(entry.state)
   && isAuthor(entry.author) && isAuthor(entry.holder) && isText(entry.grant) && isText(entry.digest) && isPlain(entry.body) && optional(entry.settled, value => value === true);
 
-const participantKey = ({ grant, target, participant, delegated }) => delegated ? `${target}/${participant}` : `${grant}/${target}/${participant}`;
+// 参与者映射的旧表，只在首次导入 SQLite（lib/participant-store.mjs）时整份校验；`ok` 也用来校验新写的行与按键读到的行。
+const PARTICIPANTS = { file: LEGACY_PARTICIPANTS, field: 'entries',
+  keyOf: ({ grant, target, participant, delegated }) => delegated ? `${target}/${participant}` : `${grant}/${target}/${participant}`,
+  version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1,
+  ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
+    && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
+      && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped)) };
 const TABLES = {
-  participants: { file: 'agent-participants.json', field: 'entries', keyOf: participantKey,
-    version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1,
-    ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
-      && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
-        && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped)) },
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, requests: true,
     version: entries => {
       const rows = Object.values(entries);
@@ -145,18 +147,22 @@ function tableProblem({ field, ok, keyOf, version, requests }, parsed) {
   return null;
 }
 
-async function readTable(dir, table) {
+function parseTable(table, text) {
   const { file, field } = table;
-  let text;
-  try { text = await readFile(join(dir, file), 'utf8'); } catch (e) {
-    if (e?.code === 'ENOENT') return { entries: {}, requests: {} };
-    throw e;
-  }
   let parsed;
   try { parsed = JSON.parse(text); } catch { throw corrupt(file, '不是合法的 JSON'); }
   const problem = tableProblem(table, parsed);
   if (problem) throw corrupt(file, problem);
   return { entries: parsed[field], requests: parsed.requests ?? {} };
+}
+
+async function readTable(dir, table) {
+  let text;
+  try { text = await readFile(join(dir, table.file), 'utf8'); } catch (e) {
+    if (e?.code === 'ENOENT') return { entries: {}, requests: {} };
+    throw e;
+  }
+  return parseTable(table, text);
 }
 
 function writeTable(dir, table, entries, requests) {
@@ -206,44 +212,21 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   };
   // grants.json 的请求号记录（无原型表）：每次读授权表时换成盘上的那份，写授权表时一并写回（读改写都在队里，不会串）。
   let requests = requestTable();
-  const tableCache = new Map();
-  const fileStamp = async file => {
-    try {
-      const info = await stat(join(dir, file), { bigint: true });
-      return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-    } catch (e) {
-      if (e?.code === 'ENOENT') return null;
-      throw e;
-    }
-  };
   const load = async name => {
-    const table = TABLES[name];
-    const stamp = await fileStamp(table.file);
-    if (stamp === null) {
-      tableCache.delete(name);
-      if (name === 'grants') requests = requestTable();
-      return {};
-    }
-    const cached = tableCache.get(name);
-    if (cached?.stamp === stamp) {
-      if (name === 'grants') requests = requestTable(cached.requests);
-      return { ...cached.entries };
-    }
-    const read = await readTable(dir, table);
-    const nextStamp = await fileStamp(table.file);
-    const reqCopy = name === 'grants' ? requestTable(read.requests) : null;
-    if (nextStamp !== null) tableCache.set(name, { stamp: nextStamp, entries: { ...read.entries }, requests: reqCopy });
-    else tableCache.delete(name);
+    const read = await readTable(dir, TABLES[name]);
     if (name === 'grants') requests = requestTable(read.requests);
-    return { ...read.entries };
+    return read.entries;
   };
-  const save = async (name, entries) => {
-    const table = TABLES[name];
-    const reqCopy = name === 'grants' ? requestTable(requests) : null;
-    await writeTable(dir, table, entries, name === 'grants' ? requests : undefined);
-    const stamp = await fileStamp(table.file);
-    if (stamp !== null) tableCache.set(name, { stamp, entries: { ...entries }, requests: reqCopy });
-    else tableCache.delete(name);
+  const save = (name, entries) => writeTable(dir, TABLES[name], entries, name === 'grants' ? requests : undefined);
+  // 参与者映射的库用到时才开，开不成（含旧表导入失败）就抛错、下次再试；关了不再开。
+  let participantStore = null, closed = false;
+  const participants = () => {
+    if (closed) throw new Error('好友调用的状态已关闭');
+    return participantStore ??= openParticipantStore(dir, { parseLegacy: text => Object.values(parseTable(PARTICIPANTS, text).entries), valid: PARTICIPANTS.ok, corrupt });
+  };
+  const checkedParticipant = entry => {
+    if (!PARTICIPANTS.ok(entry)) throw invalid('参与者映射的各项不合格');
+    return entry;
   };
   // 带请求号的写：已有同号记录给回它（同号不同参数抛 conflict，超窗抛 request_expired）；`remember` 把这次的结果记进去，随下一次 save 落盘。
   const replay = request => replayOf(request && recordIn(requests, request.requestId), request, now());
@@ -487,12 +470,10 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   const bindAgentParticipant = ({ grant, target, participant, caller }) => serial(async () => {
     const row = (await load('grants'))[grant];
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return null;
-    const entries = await load('participants'), key = participantKey({ grant, target, participant });
-    if (!entries[key]) {
-      entries[key] = { grant, target, participant, mapped: randomUUID() };
-      await save('participants', entries);
-    }
-    return entries[key].mapped;
+    const entry = { grant, target, participant }, bound = participants().direct(entry);
+    if (bound) return bound.mapped;
+    participants().addDirect(checkedParticipant({ ...entry, mapped: randomUUID() }));
+    return participants().direct(entry).mapped;
   });
   // Core 校验的凭证固定原 participant UUID。保留它的授权归属，以免经另一份授予续接或回查。
   // 首次连接选定隔离目录的身份，后续同根连接复用，包含升级前以好友机器钥匙定位的目录。
@@ -500,17 +481,18 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   const checkAgentParticipant = ({ grant, target, participant, caller, create, allowUnbound = false }) => serial(async () => {
     const row = (await load('grants'))[grant] ?? extraAgentGrant(grant);
     if (!isAgentRow(row) || row.revokedAt !== undefined || !matchesAgentSubject(row, caller)) return false;
-    const entries = await load('participants'), entry = { grant, target, participant, delegated: true }, key = participantKey(entry);
-    if (create && (!entries[key] || entries[key].grant === grant && !entries[key].isolation)) {
+    const entry = { grant, target, participant, delegated: true };
+    let bound = participants().delegated(entry);
+    if (create && (!bound || bound.grant === grant && !bound.isolation)) {
       const { machine, rootAuthor } = caller.delegatedFriend ?? caller.friend;
-      entries[key] = { ...entry, isolation: { machine, ...(rootAuthor ? { rootAuthor } : {}) } };
-      await save('participants', entries);
+      participants().addDelegated(checkedParticipant({ ...entry, isolation: { machine, ...(rootAuthor ? { rootAuthor } : {}) } }));
+      bound = participants().delegated(entry);
     }
-    if (!entries[key] && allowUnbound && agentSubject(row).kind === 'machine') return true;
-    return entries[key]?.grant === grant;
+    if (!bound && allowUnbound && agentSubject(row).kind === 'machine') return true;
+    return bound?.grant === grant;
   });
   const agentExecutionGrant = ({ target, participant, authorizationId, agent, holder, legacyMachine }) => serial(async () => {
-    const bound = (await load('participants'))[participantKey({ target, participant, delegated: true })];
+    const bound = participants().delegated({ target, participant });
     const grants = await load('grants');
     // 红包授权撤了、过期了也交回去：由执行授权答结构化的拒绝。
     const valid = row => isAgentRow(row) && (row.revokedAt === undefined || row.kind === 'packet') && row.agent === agent && row.holder.machine === holder;
@@ -530,12 +512,9 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const row = candidates.find(row => !row.subject || row.legacyDirect === true) ?? candidates[0];
     return row ? { row } : null;
   });
-  const listAgentParticipants = grant => serial(async () => Object.values(await load('participants')).filter(entry => entry.grant === grant));
-  const removeAgentParticipant = entry => serial(async () => {
-    const entries = await load('participants');
-    delete entries[participantKey(entry)];
-    await save('participants', entries);
-  });
+  const listAgentParticipants = grant => serial(() => participants().ofGrant(grant));
+  // 只删直连的；委托的绑定撤权后仍留着。
+  const removeAgentParticipant = entry => serial(() => participants().removeDirect(entry));
 
   // ---- 在途与去重 ----
 
@@ -882,5 +861,6 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     getOutgoing: request => serial(async () => (await load('outgoing'))[request] ?? null),
     addOutgoing, setOutgoingState, settleOutgoing, removeOutgoing,
     appendLedger, appendLedgerRow, recordRejection, readLedger, pruneLedger: () => serial(pruneNow),
+    close: () => { closed = true; participantStore?.close(); },
   };
 }
