@@ -19,7 +19,7 @@ import { GUEST_HOME, RUN_RENEWED_AFTER_MS } from './layer.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { SandboxHistory, bindingPath } from './linux.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
-import { claudeFailure } from './errors.mjs';
+import { claudeFailure, withUsage } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
@@ -220,8 +220,9 @@ export class ClaudeSession {
     // The native loop's state as the SDK last said it (session_state_changed: running, requires_action, idle), never as the
     // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
     this.execution = null;
-    // What the prompts use, from the SDK's cumulative modelUsage (usage.mjs): told in the prompt's response as `usage`.
-    this.usage = new PromptUsage();
+    // What the prompts use, from the SDK's cumulative modelUsage, and when, from the responses heard (usage.mjs): told in the prompt's
+    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled.
+    this.usage = new PromptUsage({ now });
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
   connect(stream) {
@@ -529,6 +530,8 @@ export class ClaudeSession {
     // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
     const reference = service && serviceReference(service.url);
     this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
+    // What the last query's responses said after its last result, a compaction's left out: no result of this one says it.
+    if (this.compacting) this.usage.forget(); else this.usage.defer(this.usage.known(this.turnAsked, [...this.turnModels]));
     this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
@@ -951,10 +954,10 @@ export class ClaudeSession {
   settle(id, { stopReason, failure: error }) {
     const prompt = this.prompts.get(id);
     this.prompts.delete(id); this.held = null; this.ending = null; this.steering.clear();
-    if (!prompt) { this.usage.drop(); return; }
+    if (!prompt) { this.usage.release(); return; }
     // What ended before this turn ended was taken in by it.
     this.waits.settled();
-    if (error) { this.usage.drop(); prompt.reject(error); } else prompt.resolve({ stopReason, ...this.usage.take() });
+    if (error) prompt.reject(withUsage(error, this.usage.take().usage)); else prompt.resolve({ stopReason, ...this.usage.take() });
   }
   // Coda asks the session compacted (its session plugin's process decides when, compaction.mjs): it compacts as /compact
   // would, in a turn that is neither Coda's nor Claude's own (result), and answers with the context before and after. One not
@@ -1104,6 +1107,7 @@ export class ClaudeSession {
     for (const wait of this.titleWaits) wait.abort();
     if (!compacting) return;
     this.compacting = null; this.turnCompaction = {}; this.turning = false; this.opening = null; this.aside = [];
+    this.usage.forget();
     if (this.compaction?.active) this.update(this.sessionId, { sessionUpdate: 'compaction_update', compactionId: this.compaction.id, status: 'failed', error: null });
     this.compaction = null;
     compacting.answer({ compacted: false, reason: `压缩时 Claude 进程退出${error ? `：${error.message}` : ''}` });
@@ -1129,18 +1133,23 @@ export class ClaudeSession {
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
     // that waits (compact), and the turn going is its: those prompts have not run.
     const running = !compacting && this.turning && !this.opening && !this.waits.handling && !this.waits.unclaimed;
-    let first = true;
+    // What it used, with no result to say it, is as its responses said: told on the prompt it was running alone.
+    let first = true, used;
+    if (running || held) { this.usage.hold(this.usage.known(this.turnAsked, [...this.turnModels])); used = this.usage.take().usage; }
     for (const [id, { reject }] of this.prompts) {
       const input = id === held || running && first ? 'accepted' : running || held || compacting ? 'not_accepted' : undefined;
       first = false;
-      reject(new RequestError(-32603, `Claude 会话已结束：${this.endReason}`, { _meta: { coda: { failure: { kind: 'session_ended', ...(input && { input }) } } } }));
+      reject(withUsage(new RequestError(-32603, `Claude 会话已结束：${this.endReason}`, { _meta: { coda: { failure: { kind: 'session_ended', ...(input && { input }) } } } }), input === 'accepted' ? used : undefined));
+      if (input === 'accepted') used = undefined;
     }
-    this.prompts.clear(); this.usage.drop();
+    this.prompts.clear();
     try { query?.close(); } catch {}
     if (!this.pendingInputs) this.dropMcpConfig();
     if (!intended) this.onEnded(error);
   }
-  receive(m) {
+  // `again`: a message kept aside until its turn was known (begin), heard already.
+  receive(m, again = false) {
+    if (!again) this.usage.heard(m);
     const parent = m.parent_tool_use_id ?? null;
     // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, asks (permission,
     // elicitation) or ends with a result not the compaction's; the compaction's once its result names the compaction's input
@@ -1273,7 +1282,7 @@ export class ClaudeSession {
     // What it said while it could have been a compaction's.
     const aside = this.aside;
     this.aside = [];
-    for (const m of aside) this.receive(m);
+    for (const m of aside) this.receive(m, true);
   }
   // The native loop idle, which the SDK says once it has wholly exited: what ended since the last turn is not to wake Claude.
   // With no turn of Coda's, no compaction and nothing asked in the main session going (a subagent's asking is its own), no
@@ -1387,7 +1396,7 @@ export class ClaudeSession {
   }
   result(m) {
     this.quotaProfile?.flush();
-    // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
+    // What this turn used; the base moves with every result, and the responses heard are taken: a compaction's is told nowhere (below).
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
     this.turnModels = new Set();
     // modelUsage holds the models of the whole history, a resumed query's earlier ones too, each window worked out anew by this
@@ -1436,7 +1445,8 @@ export class ClaudeSession {
     // saying the error as an answer and marking the work complete. The task that woke it retains its own outcome.
     // It ends before a prompt it took in is answered: Coda opens a turn of Claude's own for what still handles then.
     const own = this.waits.handling || this.waits.unclaimed;
-    if (own) this.waits.finished(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {});
+    if (!id) this.usage.defer(spent);
+    if (own) this.waits.finished({ usage: () => this.usage.takeLate(), ...(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {}) });
     if (id) {
       this.usage.hold(spent);
       const outcome = this.ending ?? (failed ? { failure: error } : { stopReason: cancelled ? 'cancelled' : 'end_turn' });
@@ -1449,8 +1459,9 @@ export class ClaudeSession {
       const failure = error.data?._meta?.coda?.failure;
       const unsent = failure?.kind === 'service_unavailable' ? new RequestError(error.code, error.message,
         { _meta: { coda: { failure: { ...failure, input: 'not_accepted' } } } }) : error;
-      for (const prompt of this.prompts.values()) prompt.reject(unsent);
-      this.prompts.clear(); this.usage.drop();
+      // What was used before it is told once, on the first.
+      for (const prompt of this.prompts.values()) prompt.reject(withUsage(unsent, this.usage.take().usage));
+      this.prompts.clear();
     }
     if (!failed && !cancelled) this.sandbox?.recorded(this.sessionId);
     const titled = this.title?.refresh(!failed && !cancelled);

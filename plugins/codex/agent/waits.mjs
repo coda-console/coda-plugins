@@ -116,11 +116,11 @@ export class CodexWaits {
     return { agent: [], coda: [{ jsonrpc: '2.0', id, error: { code: -32602, message: '没有可以停止的等待项' } }] };
   }
   // The Codex process is gone: answer every prompt still waiting with the error `message`, as a session that ended. A later answer of codex-acp's own to one of them (its pending requests failing
-  // as the connection closes) is dropped.
-  fail(message) {
+  // as the connection closes) is dropped. `used`: takes what a session used that no answer told (usage.mjs), null for none.
+  fail(message, used = () => null) {
     const answers = [];
     for (const [id, asked] of this.asked) if (asked?.prompt) {
-      answers.push(...this.finishSleeps(base(asked.prompt), 'failed'), { jsonrpc: '2.0', id, error: endedError(message) });
+      answers.push(...this.finishSleeps(base(asked.prompt), 'failed'), { jsonrpc: '2.0', id, error: endedError(message, used(base(asked.prompt))) });
       this.asked.set(id, 'failed');
     }
     return answers;

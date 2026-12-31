@@ -1,3 +1,4 @@
+import { usage } from './usage.mjs';
 import { faultOf, providerQuota, quotaReset, resetText, suggestedWait } from '../lib/errors.mjs';
 
 // codex-acp puts model-service errors in data.message, SDK-wrapped exceptions in data.details, and some configuration
@@ -90,6 +91,10 @@ export function codexFailureData(error, input) {
   return { ...reported({ kind: 'service_unavailable', input: accepted }), ...(data.message || data.details ? {} : { details: error.message }) };
 }
 
+// A prompt's error says what the turn used before it (usage.mjs) beside its failure.
+export const failedWithUsage = (error, sessionState, RequestError, usages = usage) =>
+  usages.failed(error instanceof CodexLoginError ? new RequestError(error.code, error.message, error.data) : error, sessionState, RequestError);
+
 // codex-acp 1.12 only throws quota/auth failures for plain ACP clients; other failed native turns look successful.
 // Keep native failure data at the ACP boundary, even when the terminal notification has no preceding error event.
 export function reportedCodexFailures(source) {
@@ -112,8 +117,7 @@ export function reportedCodexFailures(source) {
     ['    return data;\n  }\n  handleTokenUsageUpdated(params) {',
       '    return codexFailureData({ code: -32603, message: error51.message, data }, "accepted");\n  }\n  handleTokenUsageUpdated(params) {'],
     ['      throw err;\n    } finally {\n      promptNotificationsActive = false;', `      const codaData = codexFailureData(err, sessionState.currentTurnId === null ? "not_accepted" : "accepted");
-      if (codaData._meta?.coda?.failure) throw new RequestError(err.code ?? -32603, err.message, codaData);
-      throw err;
+      throw failedWithUsage(codaData._meta?.coda?.failure ? new RequestError(err.code ?? -32603, err.message, codaData) : err, sessionState, RequestError);
     } finally {
       promptNotificationsActive = false;`],
   ];
@@ -121,5 +125,5 @@ export function reportedCodexFailures(source) {
     if (source.split(before).length !== 2) throw new Error('codex-acp error reporting patch no longer matches the locked adapter');
     source = source.replace(before, after);
   }
-  return `import { CodexLoginError, codexFailureData } from ${JSON.stringify(import.meta.url)};\n${source.replace(/^#![^\n]*\n/, '')}`;
+  return `import { CodexLoginError, codexFailureData, failedWithUsage } from ${JSON.stringify(import.meta.url)};\n${source.replace(/^#![^\n]*\n/, '')}`;
 }

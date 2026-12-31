@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
+import { ClaudeWaits } from '../../../plugins/claude/agent/waits.mjs';
 import { PromptUsage } from '../../../plugins/claude/agent/usage.mjs';
 import { fixtureSdk, queries } from './fixture-sdk.mjs';
 
@@ -361,4 +362,286 @@ test('only the main thread\'s models confirm the main row, and none of one turn 
   const third = await manual(s);
   await end(third, { 'claude-sonnet-5-5': sonnet(30), 'claude-haiku-5-5': haiku(45) });
   assert.deepEqual((await third.pending).usage.breakdown, [ran('claude-haiku-5-5', 5, 5)]);
+});
+
+// ── When it was used: the samples of a turn's model responses (heard), and the ten minutes they came in.
+const clock = start => { const at = { ms: Date.parse(start), now: () => at.ms, set(time) { at.ms = Date.parse(time); return at; } }; return at; };
+const api = (input_tokens, output_tokens, cache_read_input_tokens = 0, cache_creation_input_tokens = 0) => ({ input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens });
+const answer = (id, name, usage, parent = null, more = {}) => ({ type: 'assistant', parent_tool_use_id: parent, message: { id, model: name, content: [], usage }, ...more });
+const event = (event, parent = null) => ({ type: 'stream_event', parent_tool_use_id: parent, event });
+const FOUR = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
+const summed = parts => Object.fromEntries(FOUR.map(field => [field, parts.reduce((sum, part) => sum + (part[field] ?? 0), 0)]));
+const top = usage => Object.fromEntries(FOUR.map(field => [field, usage[field] ?? 0]));
+// Each part as its model, its ten minutes (`HH:M`), its input and its output.
+const slots = usage => usage.breakdown.map(part => [part.model ?? part.asked ?? part.served, part.at?.slice(11, 15), part.inputTokens, part.outputTokens]);
+const sound = usage => {
+  if (!usage.breakdown) return;
+  assert.deepEqual(summed(usage.breakdown), top(usage), 'the parts are the total');
+  assert.ok(usage.breakdown.every(part => FOUR.every(field => (part[field] ?? 0) >= 0) && FOUR.some(field => part[field] > 0)), 'none below 0, none empty');
+};
+const fresh = (start, resumed = false, requested = null) => { const at = clock(start), usage = new PromptUsage({ now: at.now }); usage.restarted(resumed, requested); return { at, usage }; };
+
+test('a turn over several ten minutes is told by when each response came, what no response covers with no time, and all of it is the result\'s', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'm', api(100, 10, 1000, 50)));
+  at.set('2026-12-31T10:09:00Z'); usage.heard(answer('b', 'm', api(20, 5)));
+  at.set('2026-12-31T10:31:00Z'); usage.heard(answer('c', 'm', api(7, 3, 0, 1)));
+  at.set('2026-12-31T10:32:00Z');
+  const { usage: said } = told(usage, result({ m: model(130, 20, 1000, 51) }));
+  assert.deepEqual(top(said), { inputTokens: 130, outputTokens: 20, cachedReadTokens: 1000, cachedWriteTokens: 51 });
+  assert.deepEqual(slots(said), [['m', '10:0', 120, 15], ['m', '10:3', 7, 3], ['m', undefined, 3, 2]]);
+  sound(said);
+  assert.equal(new Date(said.breakdown[0].at).toISOString(), said.breakdown[0].at);
+  // The next turn has none of these.
+  usage.heard(answer('d', 'm', api(1, 1)));
+  assert.deepEqual(told(usage, result({ m: model(131, 21, 1000, 51) })).usage.breakdown, [row('m', 1, 1)]);
+});
+
+test('a turn that used all of it in the ten minutes it ends in is told as before, with no time', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'm', api(100, 10)));
+  at.set('2026-12-31T10:09:00Z'); usage.heard(answer('b', 'm', api(20, 5)));
+  assert.deepEqual(told(usage, result({ m: model(130, 20) })), { usage: { totalTokens: 150, inputTokens: 130, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0, breakdown: [row('m', 130, 20)] } });
+});
+
+test('a message told several times counts once, as last told; the stream\'s final count stands over its complete form, and a synthetic one is none', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(event({ type: 'message_start', message: { id: 'a', model: 'm', usage: api(100, 1) } }));
+  usage.heard(answer('a', 'm', api(100, 1)));
+  usage.heard(event({ type: 'message_delta', usage: { output_tokens: 40, input_tokens: 0 } }));
+  usage.heard(answer('a', 'm', api(100, 1)));
+  // A subagent's, not streamed: its last form is the whole.
+  usage.heard(answer('s', 'm', api(10, 1), 'tool')); usage.heard(answer('s', 'm', api(10, 9), 'tool'));
+  usage.heard(answer('x', '<synthetic>', api(5000, 5000))); usage.heard(answer('y', 'm', api(5000, 5000), null, { error: 'rate_limit' }));
+  at.set('2026-12-31T10:11:00Z');
+  assert.deepEqual(slots(told(usage, result({ m: model(110, 60) })).usage), [['m', '10:0', 110, 49], ['m', undefined, 0, 11]]);
+});
+
+test('responses that say more than the result are brought down to it, field by field', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'm', api(100, 10, 7)));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('b', 'm', api(201, 10, 7)));
+  at.set('2026-12-31T10:21:00Z');
+  const { usage: said } = told(usage, result({ m: model(100, 40, 3) }));
+  assert.deepEqual(top(said), { inputTokens: 100, outputTokens: 40, cachedReadTokens: 3, cachedWriteTokens: 0 });
+  sound(said);
+  assert.deepEqual(said.breakdown.map(part => part.at?.slice(11, 15)), ['10:0', '10:1', undefined]);
+  assert.equal(said.breakdown[2].outputTokens, 20);
+});
+
+test('a subagent on another model has its own times; a response of a model the result does not name is of no time', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'claude-opus-x', api(100, 10))); usage.heard(answer('b', 'claude-haiku-x', api(40, 4), 'tool')); usage.heard(answer('z', 'claude-other', api(9, 9), 'tool'));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('c', 'claude-haiku-x', api(50, 5), 'tool'));
+  const { usage: said } = told(usage, result({ 'claude-opus-x[1m]': model(100, 10, 0, 0, { canonicalModel: 'claude-opus-x' }), haiku: model(100, 10, 0, 0, { canonicalModel: 'claude-haiku-x' }) }), 'opus', ['claude-opus-x']);
+  assert.deepEqual(said.breakdown.map(({ at, ...part }) => [at?.slice(11, 15), part]), [['10:0', own('claude-opus-x', 'opus', 100, 10)],
+    ['10:0', ran('claude-haiku-x', 40, 4)], ['10:1', ran('claude-haiku-x', 50, 5)], [undefined, ran('claude-haiku-x', 10, 1)]]);
+  sound(said);
+});
+
+test('what a subagent used after its parent\'s turn was told is the next turn\'s, with its time', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z');
+  usage.heard(answer('a', 'm', api(10, 1)));
+  assert.equal(told(usage, result({ m: model(10, 1) })).usage.totalTokens, 11);
+  at.set('2026-12-31T10:12:00Z'); usage.heard(answer('late', 'm', api(30, 3), 'tool'));
+  at.set('2026-12-31T10:41:00Z'); usage.heard(answer('b', 'm', api(5, 1)));
+  const { usage: said } = told(usage, result({ m: model(45, 5) }));
+  assert.deepEqual(slots(said), [['m', '10:1', 30, 3], ['m', '10:4', 5, 1]]);
+});
+
+test('a loaded session\'s first turn has its subagents\' as their responses say, with the main loop\'s own, by time; its history is never in it', () => {
+  const history = more => ({ 'claude-opus-x': model(90000, 40000, 2000000, 80000, { canonicalModel: 'claude-opus-x' }), 'claude-haiku-x': model(7000, 7000, 0, 0, { canonicalModel: 'claude-haiku-x' }), ...more });
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', true);
+  usage.heard(answer('a', 'claude-opus-x', api(12, 4))); usage.heard(answer('s', 'claude-haiku-x', api(40, 4, 100), 'tool'));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('b', 'claude-opus-x', api(8, 2)));
+  const { usage: said } = told(usage, result(history(), { usage: api(20, 10) }), 'opus', ['claude-opus-x']);
+  assert.deepEqual(top(said), { inputTokens: 60, outputTokens: 14, cachedReadTokens: 100, cachedWriteTokens: 0 });
+  assert.deepEqual(said.breakdown.map(({ at, ...part }) => [at?.slice(11, 15), part.asked, part.served, part.inputTokens, part.outputTokens]).sort(), [['10:0', 'opus', 'claude-opus-x', 12, 4],
+    ['10:0', undefined, 'claude-haiku-x', 40, 4], ['10:1', 'opus', 'claude-opus-x', 8, 2], [undefined, 'opus', 'claude-opus-x', 0, 4]].sort());
+  sound(said);
+  // All in the ten minutes it ends in: the subagent's are there, by model, with no time.
+  const short = fresh('2026-12-31T10:01:00Z', true).usage;
+  short.heard(answer('a', 'claude-opus-x', api(12, 4))); short.heard(answer('s', 'claude-haiku-x', api(40, 4), 'tool'));
+  assert.deepEqual(told(short, result(history(), { usage: api(12, 4) }), 'opus', ['claude-opus-x']).usage.breakdown.sort((a, b) => a.inputTokens - b.inputTokens),
+    [own('claude-opus-x', 'opus', 12, 4), ran('claude-haiku-x', 40, 4)]);
+  // With no subagent it is told as before.
+  const alone = fresh('2026-12-31T10:01:00Z', true).usage;
+  alone.heard(answer('a', 'claude-opus-x', api(12, 4)));
+  assert.deepEqual(told(alone, result(history(), { usage: api(12, 4) }), 'opus', ['claude-opus-x']), { usage: { totalTokens: 16, inputTokens: 12, outputTokens: 4, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+});
+
+test('on a model service the times are told on the service and the model asked; with no reference to the service the total stays alone', () => {
+  const turn = requested => {
+    const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested);
+    usage.heard(event({ type: 'message_start', message: { id: 'a', model: 'group/ds-flash', usage: api(0, 0) } })); usage.heard(answer('a', 'group/ds-flash', api(0, 0)));
+    usage.heard(event({ type: 'message_delta', usage: api(100, 20) }));
+    at.set('2026-12-31T10:11:00Z'); usage.heard(answer('b', 'group/ds-flash', api(5, 1)));
+    return told(usage, result({ 'group/ds-flash': model(105, 21, 0, 0, { canonicalModel: 'claude-sonnet-x' }) })).usage;
+  };
+  const said = turn(service);
+  assert.deepEqual([said.service, said.asked, said.totalTokens], [service.service, service.asked, 126]);
+  assert.deepEqual(said.breakdown.map(({ at, ...part }) => [at.slice(11, 15), part]), [['10:0', { ...service, inputTokens: 100, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0 }],
+    ['10:1', { ...service, inputTokens: 5, outputTokens: 1, cachedReadTokens: 0, cachedWriteTokens: 0 }]]);
+  assert.deepEqual([turn({}).totalTokens, turn({}).breakdown], [126, undefined]);
+});
+
+test('a crash that says zeros is told by the responses heard, and the next result does not tell them again', () => {
+  const { usage } = fresh('2026-12-31T10:01:00Z');
+  told(usage, result({ m: model(100, 100) }));
+  usage.heard(answer('a', 'm', api(30, 3)));
+  assert.equal(told(usage, result({}, { subtype: 'error_during_execution', is_error: true })).usage.totalTokens, 33);
+  usage.heard(answer('b', 'm', api(5, 1)));
+  assert.equal(told(usage, result({ m: model(135, 104) })).usage.totalTokens, 6);
+});
+
+test('nothing wrong with the usage reaches the turn', () => {
+  const usage = new PromptUsage({ now: () => { throw new Error('no clock'); } });
+  usage.restarted(false);
+  for (const m of [answer('a', 'm', api(1, 1)), { type: 'assistant' }, { type: 'stream_event' }, event({ type: 'message_start' }), event({ type: 'message_delta' }), null]) usage.heard(m);
+  assert.doesNotThrow(() => told(usage, result({ m: model(1, 1) })));
+});
+
+// A session whose SDK the test speaks for, on a clock it sets; what it told Coda of its waits, and what the test says.
+async function timed(t, start = '2026-12-31T10:01:00Z', options = {}) {
+  const at = clock(start), { s, cwd } = await session(t, { now: at.now, ...options }), waits = [];
+  s.notify = (method, params) => { if (method === '_coda/wait') waits.push(params); };
+  await s.open({ cwd, mcpServers: [] }, options.resume);
+  const query = queries.get(s.sessionId), system = (subtype, more = {}) => ({ type: 'system', subtype, ...more });
+  // Each message heard before the clock moves on.
+  const say = async (...messages) => { for (const m of messages) query.emit(m); await query.stop(undefined); };
+  return { s, cwd, at, waits, query, say, system, init: () => system('init', { session_id: s.sessionId, model: 'fixture-model-v1' }),
+    // The usage said of the waits, with the state it came with.
+    used: () => waits.filter(wait => wait.usage).map(({ waitId, state, usage }) => [waitId, state, usage.totalTokens]) };
+}
+const of = turn => ({ user_message_uuid: turn.id, user_message_uuids: [turn.id] });
+const spent = error => error.data?._meta?.coda?.usage;
+
+test('a turn of Claude\'s own tells what it used in the one report that ends what it handled, and no prompt tells it again', async t => {
+  const c = await timed(t);
+  await c.say(c.system('task_started', { task_id: 'bg-1', task_type: 'local_bash', is_backgrounded: true }), c.system('task_started', { task_id: 'bg-2', task_type: 'local_bash', is_backgrounded: true }),
+    c.system('task_notification', { task_id: 'bg-1', status: 'completed' }), c.system('task_notification', { task_id: 'bg-2', status: 'completed' }), c.init(), answer('a', 'fixture-model-v1', api(100, 10)));
+  assert.deepEqual(c.waits.filter(wait => wait.state === 'handling').map(wait => wait.waitId), ['bg-1', 'bg-2']);
+  c.at.set('2026-12-31T10:12:00Z');
+  await c.say(answer('b', 'fixture-model-v1', api(20, 5)), result({ 'fixture-model-v1': model(120, 15) }));
+  assert.deepEqual(c.used(), [['bg-1', 'done', 135]]);
+  assert.deepEqual(slots(c.waits.find(wait => wait.usage).usage), [['fixture-model-v1', '10:0', 100, 10], ['fixture-model-v1', '10:1', 20, 5]]);
+  const turn = await manual(c.s);
+  await turn.emit(result({ 'fixture-model-v1': model(121, 16) }, of(turn)));
+  assert.equal((await turn.pending).usage.totalTokens, 2);
+});
+
+test('a turn of Claude\'s own that fails tells what it used in the report that says so, once', async t => {
+  const c = await timed(t);
+  await c.say(c.init(), answer('a', 'fixture-model-v1', api(100, 10)), { type: 'assistant', message: { id: 'said', model: 'fixture-model-v1', content: [{ type: 'text', text: '继续' }] } },
+    result({ 'fixture-model-v1': model(100, 10) }, { is_error: true, result: 'API Error: 529' }));
+  assert.equal(c.used().length, 1);
+  assert.deepEqual(c.used()[0].slice(1), ['failed', 110]);
+});
+
+test('a turn of Claude\'s own with no report to tell it leaves what it used to the next answer, with its time', async t => {
+  const c = await timed(t);
+  // It said nothing and handled nothing known: Coda is told of no such turn.
+  await c.say(c.init(), answer('a', 'fixture-model-v1', api(100, 10)), result({ 'fixture-model-v1': model(100, 10) }));
+  assert.deepEqual(c.waits, []);
+  c.at.set('2026-12-31T10:32:00Z');
+  const turn = await manual(c.s);
+  await turn.emit(result({ 'fixture-model-v1': model(107, 13) }, of(turn)));
+  const { usage } = await turn.pending;
+  assert.equal(usage.totalTokens, 120);
+  assert.deepEqual(slots(usage).map(([, ...part]) => part), [['10:0', 100, 10], [undefined, 7, 3]]);
+});
+
+test('a failed turn tells what it used beside its failure, whichever way it failed; the next tells only its own', async t => {
+  const c = await timed(t);
+  let used = 0;
+  for (const [message, more, failure] of [['You\'ve hit your session limit', { is_error: true }, 'quota_exhausted'], ['API Error: 529 overloaded_error', { is_error: true }, 'service_unavailable'],
+    ['API Error: content blocked', { is_error: true }, undefined], ['', { subtype: 'error_during_execution', is_error: true, errors: ['这一轮失败了'] }, undefined]]) {
+    const turn = await manual(c.s);
+    used += 10;
+    await turn.emit(result({ 'fixture-model-v1': model(used, 0) }, { ...of(turn), result: message, ...more }));
+    const error = await turn.pending.then(() => assert.fail(), error => error);
+    assert.equal(error.data?._meta?.coda?.failure?.kind, failure, message);
+    assert.equal(spent(error)?.totalTokens, 10, message);
+  }
+  const turn = await manual(c.s);
+  await turn.emit(result({ 'fixture-model-v1': model(used + 3, 0) }, of(turn)));
+  assert.equal((await turn.pending).usage.totalTokens, 3);
+});
+
+test('Claude Code ending in a turn tells what the responses heard say, on the prompt it was running and none behind it', async t => {
+  const c = await timed(t);
+  const first = await manual(c.s);
+  await c.say(answer('a', 'fixture-model-v1', api(100, 10)), answer('s', 'claude-haiku-x', api(40, 4), 'tool'));
+  const behind = ask(c.s, 'behind');
+  c.at.set('2026-12-31T10:12:00Z');
+  const errors = [first.pending, behind].map(pending => pending.then(() => assert.fail(), error => error));
+  c.s.end(c.query, new Error('gone'));
+  const [running, queued] = await Promise.all(errors);
+  assert.deepEqual(running.data._meta.coda.failure, { kind: 'session_ended', input: 'accepted' });
+  assert.equal(spent(running).totalTokens, 154);
+  assert.deepEqual(spent(running).breakdown.map(part => [part.asked, part.served, part.at.slice(11, 15), part.inputTokens]), [['fixture-model-v1', 'fixture-model-v1', '10:0', 100], [undefined, 'claude-haiku-x', '10:0', 40]]);
+  assert.deepEqual(queued.data._meta.coda, { failure: { kind: 'session_ended', input: 'not_accepted' } });
+});
+
+test('a compaction Coda asked for tells nothing of what it used, nor does the turn after it', async t => {
+  const c = await timed(t);
+  c.query.compactManual = true;
+  const compacted = c.s.compact({ sessionId: c.s.sessionId });
+  await until(() => c.query.inputId === c.s.compacting?.id);
+  await c.say(answer('a', 'fixture-model-v1', api(9000, 900)), c.system('compact_boundary', { compact_metadata: { pre_tokens: 10, post_tokens: 1 } }));
+  await c.say(result({ 'fixture-model-v1': model(9000, 900) }, { user_message_uuid: c.query.inputId, user_message_uuids: [c.query.inputId] }));
+  assert.equal((await compacted).compacted, true);
+  c.at.set('2026-12-31T10:32:00Z');
+  const turn = await manual(c.s);
+  await c.say(answer('b', 'fixture-model-v1', api(7, 3)));
+  await turn.emit(result({ 'fixture-model-v1': model(9007, 903) }, of(turn)));
+  assert.deepEqual((await turn.pending).usage.breakdown, [row('fixture-model-v1', 7, 3)]);
+  assert.deepEqual(c.used(), []);
+});
+
+test('what was used before the session moved to a model service is told by its own model in the service\'s first answer', () => {
+  for (const resumed of [false, true]) {
+    const { usage } = fresh('2026-12-31T10:01:00Z', resumed);
+    usage.heard(answer('a', 'claude-opus-x', api(10, 1)));
+    usage.defer(usage.measure(result({ 'claude-opus-x': model(10, 1, 0, 0, { canonicalModel: 'claude-opus-x' }) }, { usage: api(10, 1) }), 'opus', ['claude-opus-x']));
+    // Heard after the last result, and said by none.
+    usage.heard(answer('b', 'claude-opus-x', api(5, 1)));
+    usage.defer(usage.known('opus', ['claude-opus-x']));
+    usage.restarted(false, service);
+    assert.deepEqual(told(usage, result({ 'group/ds-flash': model(3, 2) })).usage.breakdown.sort((a, b) => b.inputTokens - a.inputTokens),
+      [own('claude-opus-x', 'opus', 15, 2), { ...service, inputTokens: 3, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0 }], `resumed ${resumed}`);
+    // The next is the service's alone, as before.
+    assert.equal(told(usage, result({ 'group/ds-flash': model(4, 2) })).usage.breakdown, undefined);
+  }
+});
+
+test('a wakeup handled carries it as it waits again; a wait of a subagent\'s session only where the main session has none', () => {
+  const said = [], waits = new ClaudeWaits({ say: (params, sessionId) => said.push({ ...params, sessionId }), now: () => Date.parse('2026-12-31T10:01:00Z') });
+  const taken = () => said.splice(0).filter(params => params.usage).map(({ waitId, state, sessionId, usage }) => [waitId, state, sessionId, usage]);
+  waits.scheduled([{ id: 'cron', schedule: '* * * * *', recurring: true, prompt: '看看' }]);
+  waits.takeUp({ origin: { kind: 'task-notification', subkind: 'scheduled-trigger' }, text: '看看' });
+  waits.finished({ usage: () => 1 });
+  assert.deepEqual(taken(), [['cron', 'waiting', undefined, 1]]);
+  const child = (id, more) => waits.started({ task_id: id, run_id: `r-${id}`, task_type: 'local_bash', is_backgrounded: true, ...more }, { start: true });
+  waits.started({ task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }, { start: true });
+  child('below', { parent_task_id: 'agent' }); waits.ended('below', 'completed');
+  child('unnamed', { parent_task_id: 'nobody' }); waits.ended('unnamed', 'completed');
+  waits.takeUp();
+  waits.finished({ usage: () => 2 });
+  assert.deepEqual(taken(), [['below', 'done', 'call', 2]]);
+  child('only', { parent_task_id: 'nobody' }); waits.ended('only', 'completed');
+  waits.takeUp();
+  let asked = false;
+  waits.finished({ usage: () => { asked = true; } });
+  assert.equal(asked, false, 'a report kept for a session not told of is none to tell it in');
+});
+
+test('a failure of the session itself tells what was used once, on the first of the prompts given', async t => {
+  const c = await timed(t);
+  const first = await manual(c.s), second = ask(c.s, 'behind');
+  const errors = [first.pending, second].map(pending => pending.then(() => assert.fail(), error => error));
+  await c.say(result({ 'fixture-model-v1': model(10, 1) }, { is_error: true, result: 'API Error: 529' }));
+  const [one, two] = await Promise.all(errors);
+  assert.deepEqual([spent(one)?.totalTokens, spent(two)], [11, undefined]);
+  assert.equal(one.data._meta.coda.failure.input, 'not_accepted');
 });

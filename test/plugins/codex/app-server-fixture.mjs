@@ -28,7 +28,8 @@ import { join } from 'node:path';
 const died = join(process.env.FAKE_CODEX_STATE, 'died'), rollout = join(process.env.FAKE_CODEX_STATE, 'rollout.jsonl');
 const [failing, failingAt = '1'] = (process.env.FAKE_CODEX_FAIL_ONCE ?? '').split('#'), failingCalls = join(process.env.FAKE_CODEX_STATE, 'failing-calls');
 const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
-const thread = { id: 'fake-thread', turns: [], historyMode: 'paginated', path: rollout };
+// FAKE_CODEX_THREAD: the thread's ID, for an entry that takes only Codex's own kind (a UUID).
+const thread = { id: process.env.FAKE_CODEX_THREAD ?? 'fake-thread', turns: [], historyMode: 'paginated', path: rollout };
 const model = { id: 'fake', model: 'fake', displayName: 'Fake', description: '', isDefault: true, hidden: false,
   defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }], inputModalities: ['text'] };
 const models = process.env.FAKE_CODEX_MODELS ? JSON.parse(process.env.FAKE_CODEX_MODELS) : [model];
@@ -45,6 +46,14 @@ const count = { totalTokens: 30, inputTokens: 20, cachedInputTokens: 5, cacheWri
 // FAKE_CODEX_TOKENS: the thread's count is kept across the app-server's restarts, as Codex keeps it in its rollout, and told again when the thread is resumed.
 const kept = join(process.env.FAKE_CODEX_STATE, 'tokens.json');
 const tokenUsage = () => existsSync(kept) ? JSON.parse(readFileSync(kept, 'utf8')) : null;
+function tokens(turn) {
+  const total = tokenUsage()?.total ?? {};
+  for (let i = 0; i < Number(process.env.FAKE_CODEX_TOKENS); i++) {
+    for (const key of Object.keys(count)) total[key] = (total[key] ?? 0) + count[key];
+    send({ method: 'thread/tokenUsage/updated', params: { threadId: thread.id, turnId: turn.id, tokenUsage: { last: count, total: { ...total }, modelContextWindow: 1000 } } });
+  }
+  writeFileSync(kept, JSON.stringify({ total, turnId: turn.id }));
+}
 let terminals = [], instructions = '', loaded = false;
 let sleeping = null, approving = null;
 let buffer = '';
@@ -119,6 +128,8 @@ process.stdin.on('data', chunk => {
     send({ method: 'turn/started', params: { threadId: thread.id, turn } });
     if (!existsSync(died)) {
       writeFileSync(died, '');
+      // What the turn used before it fails or dies.
+      if (process.env.FAKE_CODEX_TOKENS) tokens(turn);
       if (process.env.FAKE_CODEX_MODEL_ERROR) {
         const error = { message: process.env.FAKE_CODEX_MODEL_MESSAGE ?? JSON.stringify({ type: 'error', error: { message: "model 'gpt-6.1-sol' is not enabled in rustponsesapi",
           type: 'invalid_request_error', param: null, code: null }, status: 400 }),
@@ -234,14 +245,7 @@ process.stdin.on('data', chunk => {
       send({ method: 'item/started', params: { threadId: thread.id, turnId: turn.id, item: command } });
     }
     // FAKE_CODEX_TOKENS: the turn calls the model that many times, each saying what it used (`total` the thread's so far), as Codex does before it completes.
-    if (process.env.FAKE_CODEX_TOKENS && !message.params.outputSchema) {
-      const total = tokenUsage()?.total ?? {};
-      for (let i = 0; i < Number(process.env.FAKE_CODEX_TOKENS); i++) {
-        for (const key of Object.keys(count)) total[key] = (total[key] ?? 0) + count[key];
-        send({ method: 'thread/tokenUsage/updated', params: { threadId: thread.id, turnId: turn.id, tokenUsage: { last: count, total: { ...total }, modelContextWindow: 1000 } } });
-      }
-      writeFileSync(kept, JSON.stringify({ total, turnId: turn.id }));
-    }
+    if (process.env.FAKE_CODEX_TOKENS && !message.params.outputSchema) tokens(turn);
     send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, status: 'completed' } } });
   }
 });

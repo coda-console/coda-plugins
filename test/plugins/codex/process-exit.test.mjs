@@ -52,6 +52,30 @@ test('turns waiting on the Codex process are answered with how it ended, and its
   assert.deepEqual(waits.fromAgent({ jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'Connection is disposed' } }), []);
 });
 
+test('the one turn that waits on the process carries what the session used; with nothing used the error is as it was', () => {
+  const waits = new CodexWaits(), usage = { totalTokens: 11, inputTokens: 10, outputTokens: 1 };
+  waits.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'root', prompt: [] } });
+  const [answer] = waits.fail('gone', sessionId => sessionId === 'root' ? usage : null);
+  assert.deepEqual(answer.error.data, { _meta: { coda: { failure: { kind: 'session_ended' }, usage } } });
+  waits.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'root', prompt: [] } });
+  assert.deepEqual(waits.fail('gone', () => null)[0].error.data, { _meta: { coda: { failure: { kind: 'session_ended' } } } });
+});
+
+test('a Codex process that ends in a turn is told with what that turn used', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-exit-')), codex = join(root, 'codex');
+  await writeFile(codex, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`); await chmod(codex, 0o700);
+  const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('codex'), 'agent/entry.mjs'))}`, cwd: root,
+    env: { ...process.env, FAKE_CODEX_EXIT: '7', FAKE_CODEX_TOKENS: '2', FAKE_CODEX_STATE: root, CODEX_PATH: codex, CODEX_HOME: join(root, 'home') } });
+  t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
+  const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const session = await request('session/new', { cwd: root, mcpServers: [] });
+  const reply = await request('session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'original task' }] });
+  ended(reply.error);
+  const { usage } = reply.error.data._meta.coda;
+  assert.deepEqual([usage.totalTokens, usage.inputTokens, usage.outputTokens, usage.cachedReadTokens], [60, 30, 20, 10]);
+});
+
 for (const [name, exit, how, say] of [['a non-zero exit code', '7', /退出码 7[\s\S]*fake codex: boom/], ['a signal', 'SIGKILL', /被信号 SIGKILL 终止/], ['exit code 0', '0', /退出码 0/],
   ['a signal after the turn said something', 'SIGKILL', /被信号 SIGKILL 终止/, '1']])
   test(`the turn error and the plugin's stderr say how the Codex process ended: ${name}`, async t => {

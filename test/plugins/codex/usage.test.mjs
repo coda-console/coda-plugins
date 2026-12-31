@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { servedCodexModels } from '../../../plugins/codex/agent/providers.mjs';
-import { SessionUsage, countedCodexUsage, usage as sessions } from '../../../plugins/codex/agent/usage.mjs';
+import { SessionUsage, codexUsage, countedCodexUsage, usage as sessions } from '../../../plugins/codex/agent/usage.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
 const bundle = await readFile(resolveFrom('codex', '@agentclientprotocol/codex-acp'), 'utf8');
@@ -144,6 +144,121 @@ test('a subagent on another model than its parent\'s is told apart in the breakd
     [service, { service: service.service, asked: 'group/ds-pro' }]);
   // The parent's own model not known (a service's model whose address gives no reference): no part is named wrong, none is told.
   assert.equal(run('gpt-5.4-mini', null).breakdown, undefined);
+});
+
+// A clock the test sets, and what a breakdown says in all.
+const clock = start => { const at = { ms: Date.parse(start), now: () => at.ms, set(time) { at.ms = Date.parse(time); return at; } }; return at; };
+const FOUR = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
+const summed = parts => Object.fromEntries(FOUR.map(field => [field, parts.reduce((sum, part) => sum + part[field], 0)]));
+const slots = parts => parts.map(part => [part.asked ?? part.model, part.at?.slice(0, 15), part.inputTokens, part.outputTokens]);
+
+test('a turn over several ten minutes tells what each used, by the model asked, and all of it is the turn\'s total', () => {
+  const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root');
+  feed(usage, root.started('t1'), root.call('t1', response({ input: 1000, cached: 100, output: 50, thought: 10 })));
+  at.set('2026-12-31T10:09:59.999Z'); feed(usage, root.call('t1', response({ input: 1200, cached: 1000, output: 70 })));
+  at.set('2026-12-31T10:10:00Z'); feed(usage, root.call('t1', response({ input: 1500, cached: 1200, write: 100, output: 30 })));
+  at.set('2026-12-31T10:45:00Z'); feed(usage, root.call('t1', response({ input: 10, output: 1 })));
+  at.set('2026-12-31T10:46:00Z');
+  const told = usage.take('root', own);
+  assert.deepEqual(four(told), { inputTokens: 900 + 200 + 200 + 10, outputTokens: 151, cachedReadTokens: 2300, cachedWriteTokens: 100 });
+  assert.equal(told.totalTokens, 3710 + 151);
+  assert.equal(told.thoughtTokens, 10);
+  assert.deepEqual(slots(told.breakdown), [['gpt-5.5', '2026-12-31T10:0', 1100, 120], ['gpt-5.5', '2026-12-31T10:1', 200, 30], ['gpt-5.5', '2026-12-31T10:4', 10, 1]]);
+  assert.deepEqual(summed(told.breakdown), four(told));
+  assert.ok(told.breakdown.every(part => new Date(part.at).toISOString() === part.at && !('model' in part) && !('served' in part)));
+  assert.equal(usage.take('root', own), null, 'told once');
+});
+
+test('a turn that used all of it in the ten minutes it ends in is told as before, with no time, a subagent\'s other model included', () => {
+  const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root'), child = thread('child');
+  feed(usage, root.started('t1'), root.call('t1', response({ input: 100, output: 10 })));
+  at.set('2026-12-31T10:09:00Z'); feed(usage, root.call('t1', response({ input: 200, output: 20 })));
+  assert.deepEqual(usage.take('root', own), { totalTokens: 330, inputTokens: 300, outputTokens: 30, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 });
+  // The turn began in another ten minutes, but used nothing there.
+  at.set('2026-12-31T10:19:00Z'); feed(usage, root.started('t2'));
+  at.set('2026-12-31T10:21:00Z');
+  feed(usage, root.call('t2', response({ input: 7, output: 3 })), { method: 'item/completed', params: { threadId: 'root', item: { type: 'collabAgentToolCall', tool: 'spawnAgent', receiverThreadIds: ['child'], model: 'gpt-5.4-mini' } } },
+    child.started('c1'), child.call('c1', response({ input: 4, output: 1 })));
+  assert.deepEqual(usage.take('root', own).breakdown, [{ model: 'gpt-5.5', inputTokens: 7, outputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 0 },
+    { model: 'gpt-5.4-mini', inputTokens: 4, outputTokens: 1, cachedReadTokens: 0, cachedWriteTokens: 0 }]);
+});
+
+test('what was used before the ten minutes it is told in is told with its time though it is of one ten minutes: a subagent\'s after its parent was answered', () => {
+  const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root'), child = thread('child');
+  feed(usage, root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), child.started('c1'));
+  usage.take('root', own);
+  at.set('2026-12-31T10:12:00Z'); feed(usage, child.call('c1', response({ input: 40, output: 4 })));
+  at.set('2026-12-31T10:33:00Z');
+  assert.deepEqual(slots(usage.take('root', own).breakdown), [['gpt-5.5', '2026-12-31T10:1', 40, 4]]);
+});
+
+test('over several ten minutes a subagent on another model is told apart, each part on the service when there is one; an unknown model tells the total alone', () => {
+  const run = parent => {
+    const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root'), child = thread('child');
+    feed(usage, root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), { method: 'item/started', params: { threadId: 'root', item: { type: 'subAgentActivity', agentThreadId: 'child', model: 'mini' } } }, child.started('c1'));
+    at.set('2026-12-31T10:11:00Z'); feed(usage, child.call('c1', response({ input: 40, output: 4 })), root.call('t1', response({ input: 7, output: 3 })));
+    return usage.take('root', parent);
+  };
+  assert.deepEqual(slots(run(own).breakdown), [['gpt-5.5', '2026-12-31T10:0', 100, 10], ['gpt-5.5', '2026-12-31T10:1', 7, 3], ['mini', '2026-12-31T10:1', 40, 4]]);
+  const service = { service: 'coda://openai-responses/6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13', asked: 'group/ds-flash' };
+  assert.deepEqual(run(service).breakdown.map(({ service, asked }) => [service, asked]), [[service.service, 'group/ds-flash'], [service.service, 'group/ds-flash'], [service.service, 'mini']]);
+  const unknown = run(null);
+  assert.deepEqual([unknown.totalTokens, unknown.breakdown], [164, undefined]);
+});
+
+test('parts add up to the turn\'s total, none below 0, where Codex tells more cached than input', () => {
+  const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root');
+  feed(usage, root.started('t1'), root.call('t1', response({ input: 100, cached: 150, output: 10 })));
+  at.set('2026-12-31T10:11:00Z'); feed(usage, root.call('t1', response({ input: 80, output: 5 })));
+  const told = usage.take('root', own);
+  assert.equal(told.inputTokens, 30);
+  assert.deepEqual(summed(told.breakdown), four(told));
+  assert.ok(told.breakdown.every(part => FOUR.every(field => part[field] >= 0)));
+});
+
+test('what a thread said before its parent told of it is counted at the time it said it', () => {
+  const at = clock('2026-12-31T10:01:00Z'), usages = codexUsage({ now: at.now }), root = thread('r'), child = thread('c');
+  usages.notice('r', root.started('t1'));
+  for (const event of [child.started('c1'), child.call('c1', response({ input: 10, output: 1 })), child.call('c1', response({ input: 20, output: 2 }))]) usages.held(event);
+  at.set('2026-12-31T10:11:00Z'); usages.held(child.call('c1', response({ input: 40, output: 4 })));
+  at.set('2026-12-31T10:21:00Z'); usages.claim('r', 'c'); usages.notice('r', root.call('t1', response({ input: 7, output: 3 })));
+  const told = usages.take({ sessionId: 'r', codaModel: 'gpt-5.5[high]', codaRequested: null });
+  assert.deepEqual(slots(told.breakdown), [['gpt-5.5', '2026-12-31T10:0', 30, 3], ['gpt-5.5', '2026-12-31T10:1', 40, 4], ['gpt-5.5', '2026-12-31T10:2', 7, 3]]);
+});
+
+test('a failed prompt\'s error carries what it used beside its failure and data, once; one that cannot carry it leaves it to the next answer', () => {
+  class RequestError extends Error { constructor(code, message, data) { super(message); Object.assign(this, { code, data }); } }
+  const state = { sessionId: 'f', codaModel: 'gpt-5.5[high]', codaRequested: null }, root = thread('f');
+  const usages = codexUsage({ now: clock('2026-12-31T10:01:00Z').now });
+  const spend = turn => { usages.notice('f', root.started(turn)); usages.notice('f', root.call(turn, response({ input: 10, output: 1 }))); };
+  const quota = new RequestError(-32603, 'Internal error', { message: 'limit', codexErrorInfo: 'usageLimitExceeded', _meta: { other: 1, coda: { failure: { kind: 'quota_exhausted' } } } });
+  assert.equal(usages.failed(quota, state, RequestError), quota, 'nothing used: the error as it was');
+  spend('t1');
+  const failed = usages.failed(quota, state, RequestError), { usage, ...coda } = failed.data._meta.coda;
+  assert.deepEqual([failed.code, failed.message, failed.data.message, failed.data.codexErrorInfo, failed.data._meta.other, coda], [-32603, 'Internal error', 'limit', 'usageLimitExceeded', 1, { failure: { kind: 'quota_exhausted' } }]);
+  assert.equal(usage.totalTokens, 11);
+  assert.equal(quota.data._meta.coda.usage, undefined, 'the error given is not changed');
+  assert.equal(usages.take(state), null);
+  // An error of no kind of codex-acp's is told as it would tell it, with the usage beside.
+  spend('t2');
+  const plain = usages.failed(new Error('broke'), state, RequestError);
+  assert.deepEqual([plain.code, plain.message, plain.data.details, plain.data._meta.coda.usage.totalTokens], [-32603, 'Internal error', 'broke', 11]);
+  // Data that is only text stays the text it was.
+  spend('t3');
+  const text = new RequestError(-32603, 'Internal error', 'only text');
+  assert.equal(usages.failed(text, state, RequestError), text);
+  assert.equal(usages.take(state).totalTokens, 11);
+});
+
+test('nothing wrong with the usage reaches the turn', () => {
+  const state = { sessionId: 'b', codaModel: 'gpt-5.5', codaRequested: null };
+  const broken = codexUsage({ now: () => { throw new Error('no clock'); } }), root = thread('b');
+  broken.notice('b', root.started('t1')); broken.notice('b', root.call('t1', response({ input: 1, output: 1 }))); broken.held(root.call('t1', response({ input: 1, output: 1 })));
+  broken.notice('b', { method: 'thread/tokenUsage/updated', params: {} }); broken.notice('b', { method: 'turn/started' }); broken.claim('b', 'b');
+  assert.equal(broken.take(state), null);
+  const error = new Error('the turn\'s own');
+  assert.equal(broken.failed(error, state, Error), error);
+  assert.equal(broken.ended('b'), null);
 });
 
 test('the patch applies to the locked codex-acp as the entry applies it, on the model service patch, and fails loudly once it changes', () => {
