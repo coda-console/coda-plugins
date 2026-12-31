@@ -64,6 +64,6 @@ test('deactivating stops answering; the manifest asks to read workflow run recor
   assert.deepEqual([...handlers.keys()].sort(), ['pull-request-runs', 'run']);
   await deactivate();
   assert.equal(handlers.size, 0);
-  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@2': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 114, '5.10.0']);
+  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@2': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 114, '5.10.1']);
   assert.ok(manifest.files.includes('main.mjs') && manifest.activationEvents.includes('onStartupFinished'));
 });
