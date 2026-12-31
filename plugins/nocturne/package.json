@@ -21,7 +21,7 @@
   "publishConfig": { "access": "public" },
   "optionalDependencies": {
     "@coda-console/nocturne-darwin-arm64": "3.0.1",
-    "@coda-console/nocturne-linux-x64": "2.11.4"
+    "@coda-console/nocturne-linux-x64": "2.11.5"
   },
   "files": ["artifacts.json", "main.mjs", "npm-shrinkwrap.json", "scripts"]
 }
