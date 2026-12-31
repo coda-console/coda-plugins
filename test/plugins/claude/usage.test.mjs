@@ -500,10 +500,10 @@ test('a service that answers under a model name of its own: with one model used 
 
 // The parts of several models as `slots`, by model and by time, that of no time last.
 const byName = usage => { const key = ([name, slot = '~']) => `${name} ${slot}`; return slots(usage).sort((a, b) => key(a) < key(b) ? -1 : 1); };
-// A turn of two models over what its responses say (`[time, model name, ...counts]`), ending in `results`: its parts.
+// A turn of two models over what its subagents' responses say (`[time, model name, ...counts]`), ending in `results`: its parts.
 const two = (parts, results, requested = service) => {
   const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested);
-  parts.forEach(([time, name, ...counts], i) => { at.set(`2026-12-31T${time}:00Z`); usage.heard(answer(`r${i}`, name, api(...counts), i ? 'tool' : null)); });
+  parts.forEach(([time, name, ...counts], i) => { at.set(`2026-12-31T${time}:00Z`); usage.heard(answer(`r${i}`, name, api(...counts), 'tool')); });
   at.set('2026-12-31T10:31:00Z');
   const { usage: said } = told(usage, result(Object.fromEntries(Object.entries(results).map(([name, counts]) => [name, model(...counts)]))));
   sound(said);
@@ -540,14 +540,41 @@ test('what a named response says beyond its model is let go, never another\'s ti
   assert.deepEqual(two([['10:01', 'm', 60, 6]], { m: [60, 6], 'm[1m]': [60, 6] }, null), [['m', '10:0', 30, 3], ['m', undefined, 30, 3], ['m[1m]', '10:0', 30, 3], ['m[1m]', undefined, 30, 3]]);
 });
 
-test('a response under the name of a model that used nothing this turn is not the one\'s that did, but on a model service, whose names say nothing', () => {
-  for (const [requested, main, times] of [[null, 'a', [[undefined, 50, 5]]], [service, service.asked, [['10:0', 40, 4], [undefined, 10, 1]]]]) {
+test('a response under the name of a model that used nothing this turn is not the one\'s that did, on a model service too', () => {
+  for (const [requested, main] of [[null, 'a'], [service, service.asked]]) {
     const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested);
     told(usage, result({ [main]: model(10, 1), b: model(10, 1) }));
     usage.heard(answer('late', 'b', api(40, 4), 'tool'));
     at.set('2026-12-31T10:21:00Z');
-    assert.deepEqual(slots(told(usage, result({ [main]: model(60, 6), b: model(10, 1) })).usage).map(([, ...part]) => part), times);
+    const { usage: said } = told(usage, result({ [main]: model(60, 6), b: model(10, 1) }));
+    assert.deepEqual([said.inputTokens, said.outputTokens, said.breakdown?.some(part => part.at) ?? false], [50, 5, false]);
   }
+});
+
+test('on a model service what a subagent\'s response says more once its model was told of gives no time to the model asked', () => {
+  const { at, usage } = fresh('2026-12-31T23:50:00Z', false, service);
+  usage.heard(answer('s', 'b', api(0, 1), 'tool')); usage.heard(answer('m0', service.asked, api(1, 0)));
+  told(usage, result({ [service.asked]: model(1, 0), b: model(0, 5) }));
+  usage.heard(answer('s', 'b', api(0, 5), 'tool'));
+  at.set('2027-01-01T00:00:00Z'); usage.heard(answer('m1', service.asked, api(0, 2)));
+  at.set('2027-01-01T00:11:00Z');
+  assert.deepEqual(slots(told(usage, result({ [service.asked]: model(1, 8), b: model(0, 5) })).usage), [[service.asked, '00:0', 0, 2], [service.asked, undefined, 0, 6]]);
+});
+
+test('on a model service the main thread\'s responses are the model asked\'s, though they go by the name of another the query used', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, service);
+  told(usage, result({ [service.asked]: model(10, 1), b: model(10, 1) }));
+  usage.heard(answer('m1', 'b', api(40, 4)));
+  at.set('2026-12-31T10:21:00Z');
+  assert.deepEqual(slots(told(usage, result({ [service.asked]: model(60, 6), b: model(10, 1) })).usage), [[service.asked, '10:0', 40, 4], [service.asked, undefined, 10, 1]]);
+});
+
+test('and so where the other is used in the turn as well', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', false, service);
+  usage.heard(answer('m', 'b', api(40, 4)));
+  at.set('2026-12-31T10:11:00Z'); usage.heard(answer('s', 'b', api(10, 1), 'tool'));
+  at.set('2026-12-31T10:21:00Z');
+  assert.deepEqual(byName(told(usage, result({ [service.asked]: model(40, 4), b: model(10, 1) })).usage), [['b', '10:1', 10, 1], [service.asked, '10:0', 40, 4]]);
 });
 
 test('a service that answers under the name of a model of the session\'s history has its times all the same', () => {

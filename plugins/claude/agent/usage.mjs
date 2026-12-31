@@ -24,8 +24,8 @@
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
 // what they do not cover (a request of Claude Code's own) is of no time, which Coda counts as the turn ends. A response's input was
-// used as it began and its output as it ended. It is the model's of its name alone; one under no model's name (a model service
-// answers under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the
+// used as it began and its output as it ended. It is the model's of its name alone; one under no model's name (a model service's
+// subagent answers under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the
 // difference are brought down to it. A part has a time (`at`) only where some of what is told was used in other ten minutes than it is told in;
 // else the usage is told by model alone.
 // What a prompt used is held from its results until it is answered (steering may take several results to answer one prompt), with its
@@ -175,16 +175,16 @@ const joined = (a, b) => {
 const TOLD_LIMIT = 512;
 export class PromptUsage {
   // `held`: what the prompt going used; `late`: what no prompt used and no report has told yet. `messages`: the responses heard, by
-  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ahead`: what
-  // was told of a model before its result said it.
+  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ran`: those
+  // the query used; `ahead`: what was told of a model before its result said it.
   base = new Map(); held = new Spent(); late = new Spent(); requested = null; query = 0;
-  messages = new Map(); streaming = new Map(); names = new Map(); ahead = new Map();
+  messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map();
   constructor({ now = Date.now } = {}) { this.now = now; }
   // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: the
   // `{ service, asked }` of the model service it runs on (`{}` for a service whose address gives no reference), null on Claude's own models.
   restarted(resumed, requested = null) {
     this.base = resumed ? null : new Map(); this.requested = requested; this.query++;
-    this.drop(); this.forget(); this.names.clear(); this.ahead.clear();
+    this.drop(); this.forget(); this.names.clear(); this.ran.clear(); this.ahead.clear();
   }
   // A message of the SDK's (never throws): a model response's usage, as its stream and its complete form say it. Its form comes once
   // for each block, the last the whole; the stream's end has its final counts, which stand over those (Claude Code reads them so too:
@@ -277,7 +277,7 @@ export class PromptUsage {
       // the one that used most first. Whose it was may be a little off; what is told in all is what the results say. What is left
       // then was more than they say, and is let go; a result that says no model's leaves it all for the next.
       const turn = entries.map(entry => ({ ...entry, used: increase(entry.counts, this.base.get(entry.key)) }));
-      for (const { key, counts } of turn) this.base.set(key, counts);
+      for (const { key, counts, used } of turn) { this.base.set(key, counts); if (!none(used)) this.ran.add(bare(key)); }
       for (const entry of turn) for (const name of new Set([bare(entry.key), bare(named(entry))])) {
         const ahead = this.ahead.get(name);
         if (ahead) { this.ahead.set(name, less(ahead, entry.used)); entry.used = less(entry.used, ahead); }
@@ -293,8 +293,10 @@ export class PromptUsage {
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
-      // The name a model service answers under says nothing of the models of before.
-      allot([...rows.values()], samples, name => !this.requested && this.names.has(name));
+      // On a model service the main thread's responses are the model asked's, whatever upstream name they go by; a subagent's name is
+      // a known one only where this query used that model.
+      const chosen = this.requested?.asked;
+      allot([...rows.values()], chosen ? samples.map(sample => sample.parent ? sample : { ...sample, model: chosen }) : samples, name => (this.requested ? this.ran : this.names).has(name));
       for (const { label, used, cells } of rows.values()) spent.addModel(label, used, cells, this.query);
     } catch {}
     return spent;
