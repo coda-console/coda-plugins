@@ -101,6 +101,7 @@
     <!-- 取证核验：首次逐条核验，之后每个新提交只做窄复核；机主改过意图的，对现在的提交只核验改过的条目。结果写进产物 verify.json，这一步的详情只给用户看。 -->
     <scriptTask id="verify" name="取证核验" scriptFormat="bash" coda:timeout="120" coda:audience="user" coda:status="取证核验中">
       <extensionElements>
+        <coda:env name="CHECK_RUNS" value="=checks.runs" />
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="REVIEWERS" value="=vars.canon.reviewers" />
         <coda:env name="TEMPLATES" value="=vars.canon.templates" />
