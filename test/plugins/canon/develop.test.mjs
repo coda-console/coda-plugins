@@ -129,7 +129,7 @@ test('不是机主本人开工的意图：核验者与批准卡都写明还没�
   f.w.change(now => { now.runs[RUN].spec.origin.by = 'agent'; });
   const result = await f.go({ approve: [{ choice: 'stop' }] });
   assert.equal(result.times('approve'), 1);
-  assert.match(f.w.read().prompts[0].prompt, /## 机主确认过的意图\n\n这份意图是 Agent 写的，机主还没确认过/);
+  assert.match(f.w.read().prompts[0].prompt, /## 意图\n\n这份意图是 Agent 写的，机主还没确认过/);
   assert.match(result.cards('approve')[0].text, /^这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*没有自动签署：意图还没经你确认/);
 });
 
@@ -305,7 +305,7 @@ test('多棒意图：同一根会话里机主本人确认过的才用，对着�
   assert.deepEqual([result.end, result.times('approve'), result.context.sign.route, f.w.artifact('develop').approval.by], ['done', 1, 'card', 'user']);
   assert.match(result.cards('approve')[0].text, /合并策略这次没有自动签署：这次不是你本人开工的/);
   const [{ prompt }] = f.w.read().prompts;
-  assert.match(prompt, /## 机主确认过的意图\n\n意图全文[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*## 这一次核验的范围\n\n意图由几个仓或几棒一起做[\s\S]*不产生新条目[\s\S]*这次的分工，主 Agent 写的[\s\S]*这一棒只改 app[\s\S]*`elsewhere` 不在这次范围：它归别的仓或后面的棒次/);
+  assert.match(prompt, /## 意图\n\n意图全文[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*## 这一次核验的范围\n\n意图由几个仓或几棒一起做[\s\S]*不产生新条目[\s\S]*这次的分工，主 Agent 写的[\s\S]*这一棒只改 app[\s\S]*`elsewhere` 不在这次范围：它归别的仓或后面的棒次/);
   assert.doesNotMatch(prompt, /还没确认过/, '意图是机主确认过的，这一棒由谁发起不影响');
 
   await Promise.all(Object.entries({
@@ -503,7 +503,7 @@ test('交付成员：从交接提交开自己的本地分支、推到远端 cano
   assert.deepEqual([result.outcome, result.commit, JSON.parse(result.result)], ['ready', '', ready]);
   // 机主确认过的意图与 Agent 写的本仓分工分在两节；复核时也一样。
   for (const { prompt } of f.w.read().prompts) {
-    assert.match(prompt, /## 机主确认过的意图\n\n意图全文[\s\S]*api 加字段，app 支持五种型号[\s\S]*## 这一次核验的范围\n\n[\s\S]*确认它与别的仓接得上[\s\S]*这个仓：\n只做 app 里的五种型号/);
+    assert.match(prompt, /## 意图\n\n意图全文[\s\S]*api 加字段，app 支持五种型号[\s\S]*## 这一次核验的范围\n\n[\s\S]*确认它与别的仓接得上[\s\S]*这个仓：\n只做 app 里的五种型号/);
     assert.doesNotMatch(prompt, /这次交付：/, '交付的需求就是意图本身时不再重复一遍');
   }
   assert.deepEqual([ready.v, ready.source, ready.delivery, ready.runId, ready.projectId, ready.repo, ready.pr.number, ready.base, ready.method], [3, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', 'squash']);
