@@ -107,7 +107,7 @@
         <documentation>PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）的检查没通过。没通过的项目检查列在这次运行页的「调用的流程」里（运行 {{run.id}}）；
 GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 查看。
 
-请查明原因。是这次改动导致的就修改、验证并推送新版本，再答复 completed、choice pushed：这个版本不再重跑检查，新版本会重新检查、评审；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，项目的检查会再跑一遍，GitHub 上的其他检查要你自己重跑。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+请查明原因。是这次改动导致的就修改并推送新版本，再答复 completed、choice pushed：这个版本不再重跑检查，新版本会重新检查、评审；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，项目的检查会再跑一遍，GitHub 上的其他检查要你自己重跑。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
         <extensionElements>
           <coda:choice id="again" name="已处理，再跑检查" primary="true" />
           <coda:choice id="pushed" name="已推送新版本" />
@@ -204,7 +204,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 {{review.rules}}
 
 请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按级别的定义其实不算必须修的，都不算成立。
-成立且值得现在修的就修改、验证并推送新版本（新版本会自动重新评审，这算一轮返工），然后选「已修改并推送」。
+成立且值得现在修的就修改并推送新版本（新版本会自动重新评审，这算一轮返工），然后选「已修改并推送」。
 不改的选「不改，带问题放行」，备注必填，写明放行理由和依据的规则（次要问题可按需自行记录 issue，把链接附在理由里，流程不强制建单）：
 这一版不再评审，接着请用户确认合并，批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未关闭的必须修和你的理由；之后再推新提交会照常评审，这次放行随之作废。放行理由会直接置顶展示给用户看卡拍板，请用简明人话先给结论，再说明不修的原因与风险边界。
 {{if release-check.route = "fix" and release-check.token = review.head + ":" + string(review.count) then "\n" + release-check.feedback else ""}}</documentation>
@@ -381,7 +381,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 
 补充要求：{{if approve.note = null or approve.note = "" then "没有。" else approve.note}}
 
-请先核实意见在当前版本是否仍成立，再修改、验证并推送，然后答复 completed；新版本会重新评审，再请用户批准。做不了就答复 rejected。</documentation>
+请先核实意见在当前版本是否仍成立，再修改并推送，然后答复 completed；新版本会重新评审，再请用户批准。做不了就答复 rejected。</documentation>
         </userTask>
         <sequenceFlow id="handled" sourceRef="handed" targetRef="preparing-fixing" />
         <boundaryEvent id="not-handled" name="做不了" attachedToRef="handed"><errorEventDefinition /></boundaryEvent>
@@ -435,7 +435,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <userTask id="fix-premerge" name="合并前检查没通过：处理后答复" coda:status="合并前检查没通过：开 PR 的会话处理中">
           <documentation>用户已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但提交 {{reviewing.head}} 的合并前检查没通过，还没有合并。没通过的检查列在这次运行页的「调用的流程」里（运行 {{run.id}}）。
 
-请查明原因。是这次改动导致的就修改、验证并推送新版本，再答复 completed、choice pushed：这个版本不再跑合并前检查，新版本会重新检查、评审，通过后按用户的批准合并；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，合并前检查会再跑一遍。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+请查明原因。是这次改动导致的就修改并推送新版本，再答复 completed、choice pushed：这个版本不再跑合并前检查，新版本会重新检查、评审，通过后按用户的批准合并；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，合并前检查会再跑一遍。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
           <extensionElements>
             <coda:choice id="again" name="已处理，再跑检查" primary="true" />
             <coda:choice id="pushed" name="已推送新版本" />
@@ -506,7 +506,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <userTask id="unblock" name="合并没成功：处理后答复" coda:status="没有合并：开 PR 的会话处理中">
           <documentation>用户已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但没有合并：{{merge.reason}}
 
-- 与目标分支 {{github.event.pull_request.base.ref}} 有冲突，或要求先合入：把它合入这个 PR 的分支，解决冲突、验证并推送，再答复 completed、choice pushed。新提交照常评审，通过后按用户的批准合并。
+- 与目标分支 {{github.event.pull_request.base.ref}} 有冲突，或要求先合入：把它合入这个 PR 的分支，解决冲突并推送，再答复 completed、choice pushed。新提交照常评审，通过后按用户的批准合并。
 - PR 是草稿：确认可以评审后用 `gh pr ready` 标记，再答复 completed、choice again 重试合并。
 - 必需的检查还没通过：等它通过后答复 completed、choice again 重试；检查失败就修复并推送，再答复 completed、choice pushed。
 

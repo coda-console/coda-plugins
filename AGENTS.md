@@ -5,9 +5,8 @@
 ## 改插件前后
 
 - 改任一 `plugins/<name>/`，必须在同一 PR 递增该子包 `package.json` 的版本号（有 `package-lock.json` 的同步根 `version`）；CI 的 `node scripts/check-versions.mjs origin/<目标分支>` 强制校验。
-- 提交前跑 `npm test` 和 `node scripts/check-plugins.mjs`（清单与工作流静态校验）。前者按与 `origin/main` 分叉以来的提交和本地改动选测试，含暂存、未暂存、未跟踪文件。改了 `.bpmn` 另用 `workflow_check` 或 `coda plugin check` 过一遍。
-- `check` 挂点的 `.coda/workflows/plugin-check.bpmn` 自动检查插件版本、清单与工作流，执行 `node scripts/ci-tests.mjs --changed origin/main`，只看提交。本地和挂点检查都跑改动涉及插件的测试和改动的独立测试文件，develop 组和需要 Pi、agy 的独立测试留给 PR CI。
-- 全量测试交给 GitHub PR CI。确需本地全量复跑时用 `npm run test:all`。同一工作树一次只跑一轮，提示有测试在跑时等它结束，不要另起进程绕过互斥。
+- `plugin-check` 每版检查插件版本、清单和插件内的流程与能力，按提交改动选测。GitHub PR CI 跑全量测试。
+- [本地测试](README.md#开发)按需运行。同一工作树一次只跑一轮，提示有测试在跑时等它结束，不要另起进程绕过互斥。
 - 插件目录里的 `README.md` 是该插件的现行说明，行为变化同步写进去。
 
 ## 选接入方式

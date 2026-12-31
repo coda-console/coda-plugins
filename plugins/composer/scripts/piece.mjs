@@ -14,7 +14,7 @@ const statePath = join(env.CODA_ARTIFACTS, 'piece.json');
 // 执行者交块的格式，接在固定说明后面：审查卡上的「执行者回答」从最后一行「交付说明」起取，只放最后一条回复（coda-agent 的 answer 是这一次说过的全部话）。
 const handIn = `回答的最后一条消息以单独一行「交付说明」开头，其下固定给两段：
 1. 任务书的完成标准逐条：做到了，还是没做到及原因。
-2. 怎么把改动跑起来验的：命令或操作与结果；没跑就写「没跑」和原因。`;
+2. 验证依据、结果和未验证部分。`;
 const lastReply = answer => {
   const at = [...answer.matchAll(/^[#* \t]*交付说明[*：: \t]*$/gm)].at(-1);
   if (at) return clipReviewNote(answer.slice(at.index));
@@ -30,7 +30,7 @@ const syncTask = base => `这一块用来跟上目标分支 ${base}：先 git fe
 const syncText = (branch, files = []) => `需求分支是 ${branch}，别的块可能已经合进去了。${files.length ? `\n试合并发现这次提交与它冲突的文件：\n${files.map(file => `- ${file}`).join('\n')}` : ''}
 先 git fetch origin ${branch}，再把 origin/${branch} 合并（merge）进当前分支，不要变基：变基会改写已经审查过的提交。
 解决冲突；数据库迁移等版本号和需求分支撞号时，顺延自己这边的。
-跑和冲突相关的测试后提交，只做这件事。回报冲突了哪些文件、各自怎么解决的、跑了什么。
+提交合并结果，只做这件事。回报冲突了哪些文件、各自怎么解决的。
 需求分支没有新提交时，直接回报不需要合并。`;
 
 // execute 是运行的第一步：状态文件已在就是同一运行的重跑（恢复、重试或从头重走），以上一次的完整状态为底，只重写这一步自己的输入
