@@ -557,6 +557,44 @@ test('models heard under their own names are each told less their own', () => {
   assert.deepEqual(second, { totalTokens: 75, inputTokens: 47, outputTokens: 8, cachedReadTokens: 20, cachedWriteTokens: 0, breakdown: [row('m', 5, 1, 20), row('n', 42, 7)] });
 });
 
+// Turns one after another, each `[responses heard, result, the reset said before them]`: what each was told of, in tokens.
+const reset = trigger => ({ type: 'conversation_reset', new_conversation_id: 'n', ...(trigger ? { trigger } : {}) });
+const turns = (...turns) => {
+  const { usage } = fresh('2026-12-31T10:01:00Z');
+  return turns.map(([heard, m, before], turn) => {
+    if (before) usage.heard(before);
+    heard.forEach((counts, i) => usage.heard(answer(`${turn}-${i}`, 'm', api(...counts))));
+    const { usage: said } = told(usage, m);
+    if (said) sound(said);
+    return said?.totalTokens ?? 0;
+  });
+};
+const says = (...counts) => result({ m: model(...counts) }), nothing = result({});
+
+test('a result with no modelUsage leaves what a crash was told of to come off the next that has it', () => {
+  assert.deepEqual(turns([[[30, 3]], zeros], [[], nothing], [[[5, 1]], says(35, 4)]), [33, 0, 6]);
+});
+
+test('/clear starts the count again: what was told before it comes off nothing after', () => {
+  assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[30, 3]], zeros], [[[10, 1]], says(10, 1), reset('clear')]), [110, 33, 11]);
+  assert.deepEqual(turns([[[30, 3]], zeros], [[], nothing, reset('clear')], [[[10, 1]], says(10, 1)]), [33, 0, 11]);
+});
+
+test('after /clear the counts are the turn\'s own, though they come to what they were before it', () => {
+  assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[100, 10]], says(100, 10), reset('clear')], [[[1, 1]], says(101, 11)]), [110, 110, 2]);
+});
+
+test('what a crash after /clear was told of is in the counts after it, and comes off', () => {
+  assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[30, 3]], zeros, reset('clear')], [[[5, 1]], says(35, 4)]), [110, 33, 6]);
+});
+
+test('a reset that is not /clear\'s starts nothing again: the history is not told twice, nor what a crash was told of', () => {
+  for (const trigger of ['plan_mode_exit', 'fresh_session', 'onboarding', undefined, 'another']) {
+    assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[5, 1]], says(105, 11), reset(trigger)]), [110, 6], trigger);
+    assert.deepEqual(turns([[[30, 3]], zeros], [[[5, 1]], says(35, 4), reset(trigger)]), [33, 6], trigger);
+  }
+});
+
 test('nothing wrong with the usage reaches the turn', () => {
   const usage = new PromptUsage({ now: () => { throw new Error('no clock'); } });
   usage.restarted(false);

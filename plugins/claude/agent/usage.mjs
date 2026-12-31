@@ -15,7 +15,10 @@
 //     first result. Those are the history, not the turn: they become the base, and that turn goes by the result's `usage` (the main
 //     loop of that turn alone) and what its subagents' responses said, in place of the difference. From the second result the
 //     differences hold again.
-//   - A counter that went down is a reset (/clear): the model's turn is what it says now.
+//   - /clear starts the counters again and says so (`conversation_reset`, its `trigger` `clear`) before its result: the base is
+//     nothing again. Of the other triggers it is not known that they do, and a base let go wrongly would tell the whole history
+//     again: they change nothing here.
+//   - A counter that went down with none of that said is a reset too: the model's turn is what it says now.
 //   - A crash or startup failure says zeros with a subtype other than success: it says nothing, and the base stays as it was. What
 //     the responses heard say is told for it, and taken off the next difference, which has it as well, whatever names they said.
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
@@ -157,7 +160,8 @@ export class PromptUsage {
   heard(m) {
     try {
       const parent = m.parent_tool_use_id ?? null, { event } = m;
-      if (m.type === 'assistant') { if (!m.error && !m.isReplay) this.sample(m.message.id ?? m.uuid, parent, m.message); }
+      if (m.type === 'conversation_reset') { if (m.trigger === 'clear') { this.base = new Map(); this.ahead.clear(); } }
+      else if (m.type === 'assistant') { if (!m.error && !m.isReplay) this.sample(m.message.id ?? m.uuid, parent, m.message); }
       else if (m.type === 'stream_event' && event.type === 'message_start') { this.streaming.set(parent, event.message.id); this.sample(event.message.id, parent, event.message); }
       else if (m.type === 'stream_event' && event.type === 'message_delta') {
         const message = this.messages.get(this.streaming.get(parent)), counts = fromApiUsage(event.usage);
@@ -237,7 +241,7 @@ export class PromptUsage {
       // What each model used this turn (the results hold the whole query's totals, those of models idle now included), less what was
       // told before: off the model of its name, and what that leaves (a model service answers under names of its own) off the others,
       // the one that used most first. Whose it was may be a little off; what is told in all is what the results say. What is left
-      // then was more than they say, and is let go.
+      // then was more than they say, and is let go; a result that says no model's leaves it all for the next.
       const turn = entries.map(entry => ({ ...entry, used: increase(entry.counts, this.base.get(entry.key)) }));
       for (const { key, counts } of turn) this.base.set(key, counts);
       for (const entry of turn) for (const name of new Set([bare(entry.key), bare(named(entry))])) {
@@ -245,7 +249,7 @@ export class PromptUsage {
         if (ahead) { this.ahead.set(name, less(ahead, entry.used)); entry.used = less(entry.used, ahead); }
       }
       let left = [...this.ahead.values()].reduce(plus, zero);
-      this.ahead.clear();
+      if (entries.length) this.ahead.clear();
       if (!none(left)) for (const entry of [...turn].sort((a, b) => total(b.used) - total(a.used))) { const { used } = entry; entry.used = less(used, left); left = less(left, used); }
       const active = turn.filter(entry => !none(entry.used)), main = mainOf(active), rows = new Map();
       for (const entry of active) {
