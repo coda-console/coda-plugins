@@ -3,7 +3,7 @@
   "id": "feishu",
   "displayName": "飞书",
   "description": "以飞书 / Lark 用户或自建应用机器人的身份使用飞书，空间里一台常驻机器托管凭据并自动续期",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [

@@ -182,7 +182,7 @@ export async function run(argv, { env = process.env, request = ipcRequest, stdou
     return { code: status.online ? 0 : 1, signal: null };
   }
   const binary = binaryPath(stateDir);
-  try { accessSync(binary, constants.X_OK); } catch { return fail('本机还没装好原生 feishu-cli：请在 Coda 插件页为飞书插件重新运行准备环境，或重新安装插件'); }
+  try { accessSync(binary, constants.X_OK); } catch { return fail('本机还没装好原生 feishu-cli：去「设置 › 环境」展开「飞书」重试'); }
   let lease = null;
   if (verdict.kind === 'lease') try { lease = await ask('lease'); } catch (error) { return fail(error.message); }
   // Asked for the bot, no user's token is passed on, whatever answered.

@@ -37,7 +37,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 1. **运行机装 Antigravity CLI**：插件在清单里声明依赖的外部程序 `agy`（`contributes.tools`，需要 Coda API Level 42）：Coda 在每台机器上按 `~/.local/bin/agy`、再按 PATH 上的 `agy` 的顺序找一次，用 `--version` 查版本（清单的 `versionEnv` 只在这一次问版本时带上 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，免得问版本触发 CLI 自动更新），低于 `minimum`（1.5.20）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因；比 1.5.20 新的照常运行，不提示。
    入口、记录、登录和管理操作都不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径；入口没有收到就报错退出，不启动任何 CLI，记录写「找不到 Antigravity CLI」。装没装好、版本够不够，都由 Coda 判断。
 
-   安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`（资源页「Antigravity」的「安装」是操作 `install`，指向同一个脚本，结果 `{}`，说明写在标准错误）。脚本只做一件事，看 Coda 有没有交来 `agy`：
+   安装、更新插件，或在「设置 › 环境」里展开「Antigravity」点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`（资源页「Antigravity」的「安装」是操作 `install`，指向同一个脚本，结果 `{}`，说明写在标准错误）。脚本只做一件事，看 Coda 有没有交来 `agy`：
    没有（缺了）就用官方安装程序装上；有（太旧或跑不起来，路径仍交来）就对那一份运行 `agy update`（5 分钟超时）。官方安装程序在 `~/.local/bin/agy` 已存在时什么都不做、退出 0（它说二进制自己会在后台更新），所以不能靠它升级。
    失败时退出码非零，标准错误一行说明（退出码、结束它的信号、超时，或命令起不来的原因）。脚本退出后由 Coda 重新找、重新查版本，仍不可用就让这次准备失败。
 
@@ -64,8 +64,8 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
    登录保存在这台机器的系统钥匙串里（macOS 钥匙串，条目服务 `gemini`、账号 `antigravity`；Linux 用 Secret Service），由 Antigravity CLI 自己续期。
    未登录时 `session/new` 回 -32000「Authentication required」，Coda 提示「Antigravity 未登录」。
 
-3. **在 Coda 里装插件**：「设置 › 插件 › 从仓库添加…」，仓库填 `coda-console/coda-plugins`，读取后选「Antigravity」。
-   确认里能看到会运行的命令原文：
+3. **在 Coda 里装插件**：在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，选「从仓库或 npm 添加…」，填 `coda-console/coda-plugins` 点「读取」，再加上「Antigravity」。
+   添加前会列出要运行的命令原文：
 
    ```sh
    exec "$CODA_NODE" "$CODA_PLUGIN_PATH/agent/entry.mjs"

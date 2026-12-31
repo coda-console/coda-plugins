@@ -30,8 +30,8 @@
    也可以给后端的环境设 `CURSOR_API_KEY`（Cursor 控制台 › API Keys）。需要 Cursor 账号；Cursor 的 JetBrains 文档把付费套餐写成 ACP 的前提，
    免费账号能不能用 `cursor-agent acp`，官方没有明说。
 
-3. **在 Coda 里装插件**：「设置 › 插件 › 从仓库添加…」，仓库填 `coda-console/coda-plugins`，读取后选「Cursor」。
-   确认里能看到会运行的命令原文：
+3. **在 Coda 里装插件**：在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，选「从仓库或 npm 添加…」，填 `coda-console/coda-plugins` 点「读取」，再加上「Cursor」。
+   添加前会列出要运行的命令原文：
 
    ```sh
    if [ -x "$HOME/.local/bin/cursor-agent" ]; then exec "$HOME/.local/bin/cursor-agent" acp; else exec cursor-agent acp; fi

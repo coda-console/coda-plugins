@@ -9,7 +9,7 @@ const path = root => join(root, 'gateway-' + revision + '.cjs');
 
 function verified(bytes) {
   if (createHash('sha256').update(bytes).digest('hex') !== digest)
-    throw new Error('Gemini 网页桥文件校验不符，请在插件页重新准备');
+    throw new Error('Gemini 网页桥文件校验不符，去「设置 › 环境」展开「Gemini Bridge」重试');
   return bytes.toString('utf8');
 }
 

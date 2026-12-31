@@ -34,7 +34,7 @@ export function magpieTool(env = process.env) {
   try { return JSON.parse(env.CODA_TOOLS).magpie ?? null; } catch { return null; }
 }
 // What to do when there is none: Coda installs it as it repairs the plugin.
-export const NO_MAGPIE = '这台机器上没有可用的 magpie：到 Coda 的插件页，在 Magpie 插件上点「修复」';
+export const NO_MAGPIE = '这台机器上没有可用的 magpie：去「设置 › 环境」展开「Magpie」点「修复」';
 
 // The PATH the service keeps (magpie daemon install takes the one it is run with): the one Coda gives for programs that are
 // not Coda's, without its own folders (CODA_USER_PATH). Magpie reads every PATH folder to find the agents' CLIs; started at

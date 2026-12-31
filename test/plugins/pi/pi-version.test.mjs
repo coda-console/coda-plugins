@@ -164,7 +164,7 @@ test('Pi versions are classified against a series as unsupported, verified or un
   const [major, minor] = PI_SERIES.split('.').map(Number);
   assert.equal(unverifiedNotice(`${PI_SERIES}.2`), null);
   assert.equal(unverifiedNotice(`${major}.${minor - 1}.0`), null);
-  assert.match(unverifiedNotice(`${major}.${minor + 1}.0`), new RegExp(`^Pi ${major}\\.${minor + 1}\\.0 高于本插件验证过的 ${major}\\.${minor} 系列，仍可使用但尚未验证；建议在插件页更新 Pi 插件。$`));
+  assert.match(unverifiedNotice(`${major}.${minor + 1}.0`), new RegExp(`^Pi ${major}\\.${minor + 1}\\.0 高于本插件验证过的 ${major}\\.${minor} 系列，仍可使用但尚未验证；建议去「设置 › 环境」更新 Pi 插件。$`));
 });
 
 test('version number segments take no leading zeros: 01.5.0 is not 1.5', async () => {

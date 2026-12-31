@@ -8,7 +8,7 @@ export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
 export const BUBBLE_W = 280, CARET = 8, MIN_BUBBLE = 72, MAX_SURFACES = 8;
 export const CHAR_H = SIZE + PAD;                   // 角色所占窗口高度：角色框加脚下的 PAD
 export const DOCK_BELOW = 64;                       // 贴边窗口在脚底以下留的高度：歪着的角色框下角也在窗口里（到屏幕底边为止）
-export const SETTINGS_HINT = '前往 Coda → 设置 → 插件 → 空间管家';
+export const SETTINGS_HINT = '改 Agent 和角色：在「设置 › 环境」里打开这台电脑的页面，展开「空间管家」。浮窗开关「显示空间管家」：Mac 在「设置 › 通用」，iPhone 在「设置」首页。';
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 

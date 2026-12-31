@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 改了哪个插件就升哪个插件的版本：Coda 按清单的 version 认插件（遥测、插件页），版本不变就分不出改没改。
+// 改了哪个插件就升哪个插件的版本：Coda 按清单的 version 认插件（遥测、环境页），版本不变就分不出改没改。
 //   node scripts/check-versions.mjs <base>   与 <base> 的分叉点比较，CI 在 PR 上传 origin/<目标分支>
 // 改动了 plugins/<id>/ 下任何文件（含 package-lock.json）的插件，version 须是合法的 x.y.z 且高于分叉点上的；
 // 新加的插件不比。测试在 test/plugins/<id>/，只改测试不用升。

@@ -17,7 +17,7 @@
 
 ## 安装
 
-在「设置 › 插件」的商店里选「Pi」安装（npm 包 `@coda-console/pi`，商店里看不到时点「刷新」）。
+在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，搜「Pi」添加（npm 包 `@coda-console/pi`）。列表里没有时，选「从仓库或 npm 添加…」，填包名点「读取」。
 
 本插件在 [`coda-console/coda-plugins`](https://github.com/coda-console/coda-plugins) 的 `plugins/pi` 维护，新版本由该仓库的发布流程发布到 npm 的 `@coda-console` 下（见[发布](#发布)）。
 历史提交见原仓 [sealiu1997/coda_plugins_pi_agent](https://github.com/sealiu1997/coda_plugins_pi_agent)（已迁入本仓）。
@@ -36,7 +36,7 @@
 
 ## Provider
 
-在 Coda 的「设置 › 插件 › Pi › Provider」里加一行：在「来源」里选别的插件提供的模型服务（如 CLIProxy 插件填好地址和 Key 后提供的「CLIProxy」），
+在「设置 › 环境」里打开这台电脑的页面，展开「Pi」，在「Provider」里加一行：在「来源」里选别的插件提供的模型服务（如 CLIProxy 插件填好地址和 Key 后提供的「CLIProxy」），
 或者自己填 OpenAI 兼容的地址（如 `https://example.com/v1`）和 Key。填完点「检查可用模型」就能看到这个地址列出哪些模型：地址列声明为 Coda 的模型地址（`coda-model-url`），由 Coda 统一检查，选了来源时检查那个服务。不用手写模型：
 
 - 插件启动 Pi 时带上 `agent/providers.mjs` 扩展，它对每一行请求「地址/models」，把列出的模型注册成这个 provider 的模型；Key 从 Coda 的密文文件读（`CODA_PLUGIN_SECRETS`），不进 `models.json`。各行同时请求，按设置里的先后注册，与谁先回应无关。默认用哪个模型由 Pi 按它自己的规则选，这里的先后可能影响它选中哪个。
@@ -164,7 +164,7 @@ node plugins/pi/scripts/check-pi-compat.mjs --accept
 - 更新锁是 prefix 下只含一个 `owner-<pid>-<token>` 条目的目录，接管陈旧锁时只重命名那个确切条目，并发回收不会夺走别人新取得的锁。事务清单与插件状态目录里的外部 prefix 记录让命令入口已移走后中断的更新也能在下次准备环境时恢复；恢复失败时准备环境报失败，不按更新前的版本当作仍可用。
 - 自定义脚本、独立下载或无法识别安装来源的 Pi：可以接管，但不会覆盖；要让插件自动升级时请改用 npm、Homebrew、Bun 或 pnpm 安装（`pi.commandPath` 留为 `pi`，由插件发现并接管）；显式 `pi.commandPath` 指向的 Pi 同样不会被改动。
 
-Coda 官方 Claude SDK 和 Codex 插件把各自的 SDK/CLI 锁在插件依赖里，更新时在插件页检查和更新整个插件。Pi 插件按你的要求改成管理机器上的 Pi；Pi 插件本体的版本仍由 Coda 插件商店的「检查更新 / 更新」机制管理。更新 Pi 不会主动结束正在运行的会话，新启动的 Pi 进程使用更新后的版本。
+Coda 官方 Claude SDK 和 Codex 插件把各自的 SDK/CLI 锁在插件依赖里，要更新就更新整个插件：在「设置 › 环境」里展开它，有新版本时点「更新」。Pi 插件按你的要求改成管理机器上的 Pi；Pi 插件本体的版本也这样更新。更新 Pi 不会主动结束正在运行的会话，新启动的 Pi 进程使用更新后的版本。
 
 ## 发布
 

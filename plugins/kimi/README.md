@@ -35,6 +35,6 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 
 插件在清单里声明依赖的外部程序 `kimi`（`contributes.tools`，需要 Coda API Level 38）：Coda 在每台机器上按 `~/.kimi-code/bin/kimi`、再按 PATH 上的 `kimi` 的顺序找一次，用 `--version` 查版本，低于 `minimum`（2.1.1）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因。入口、记录、登录都不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径；入口没有收到就报错退出，不启动任何 CLI。
 
-装没装好、版本够不够，都由 Coda 判断。安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，跑完重新找、重新查版本，仍不可用就让这次准备失败。
+装没装好、版本够不够，都由 Coda 判断。安装、更新插件，或在「设置 › 环境」里展开「Kimi」点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，跑完重新找、重新查版本，仍不可用就让这次准备失败。
 
 最低版本只写在清单的 `minimum`。插件里的 `SUPPORTED`（`agent/observe.mjs`，2.1.1）是另一件事：会话文件的布局只核对过这个版本，所以只有握手报的版本恰是它时才读文件、声明 `waits`；别的版本（新的也一样）照常转发，但不读文件、不声明，后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功；这件事每个会话对接受它的 Coda 说一次（`_coda/unrecognized`，名字 `files:version`，与另外三种对不上同一句，只有原因不同：Kimi x：版本不是核对过的，不读它的会话文件（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功）。版本对而文件布局对不上时也说一次，名字按哪里对不上分。安装脚本固定装它，测试要求清单的 `minimum` 与它相同。

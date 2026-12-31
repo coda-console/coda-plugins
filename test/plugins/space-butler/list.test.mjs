@@ -19,7 +19,7 @@ test('菜单：会话、收起、设置都渲染出带 act 的按钮，设置展
   assert.deepEqual(buttons(nodes).map(node => [node.dataset.act, node.dataset.id]), [['thread', 't1'], ['tuck', undefined], ['settings', undefined]]);
   assert.deepEqual(nodes.filter(node => node.tag === 'div').map(node => node.textContent), ['2 项操作等你批准：在发起它的会话里，或在信箱里', '这个目录没有开启「控制面」插件，去它的环境页打开']);
   const open = listNodes(doc, 'menu', world, { ...ui, settingsOpen: true });
-  assert.ok(open.some(node => node.textContent === '前往 Coda → 设置 → 插件 → 空间管家'));
+  assert.ok(open.some(node => node.textContent === '改 Agent 和角色：在「设置 › 环境」里打开这台电脑的页面，展开「空间管家」。浮窗开关「显示空间管家」：Mac 在「设置 › 通用」，iPhone 在「设置」首页。'));
 });
 
 test('多候选目录：每个候选一个 select 按钮，带目录 ID', () => {

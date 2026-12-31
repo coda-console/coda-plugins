@@ -1,6 +1,6 @@
 # Coda 插件
 
-Coda 的公开插件仓库。Agent 插件（Codex、Claude、Kimi、Grok、OpenCode）和 PR 生命流程也在这里维护，用户在 Coda 的商店里安装。
+Coda 的公开插件仓库。Agent 插件（Codex、Claude、Kimi、Grok、OpenCode）和 PR 生命流程也在这里维护，用户在 Coda 的「设置 › 环境」里添加。
 
 Coda 是一个多 Agent 客户端（Mac、iPhone 与运行在你机器上的后端）。Agent 与资源页上的资源都以插件接入：
 插件是一个目录，清单就是它的 `package.json`（`contributes.agents`、`contributes.records` 等，照 VS Code 扩展的写法）；
@@ -43,21 +43,21 @@ test/                    测试；test/plugins/ 是各插件的测试（插件�
 
 ## 商店
 
-Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda-console` 下的包（Coda 的 docs/plugins.md「商店」）：
-本仓库的插件合进 main 后发布为 `@coda-console/<id>`（[npm 发布](#npm-发布)），发出来就在商店里，不用另写索引。
+在「设置 › 环境」里打开一台电脑的页面，点「插件」右边的「＋」，列表里有 Coda 自带的插件和商店（npm 上 `@coda-console` 下的包，Coda 的 docs/plugins.md「商店」）。
+本仓库的插件合进 main 后发布为 `@coda-console/<id>`（[npm 发布](#npm-发布)），发出来就在列表里，不用另写索引。
 
-- **分类**写在插件清单的 `categories` 里（照 VS Code，取第一个），只用这几个，Coda 的插件页按它分组：`Agent`、`模型与账号`、`工作流程`、`机器与资源`、`Skills 与工具`。
+- **分类**写在插件清单的 `categories` 里（照 VS Code，取第一个），只用这几个，环境页里插件多时按它分组：`Agent`、`模型与账号`、`工作流程`、`机器与资源`、`Skills 与工具`。
   `coda plugin check` 对没写的、写了别的给出提醒。
 - **下架**：给它的最新版标 `npm deprecate`，商店就不再列它。
-- 别处的插件（别的仓库、别的 npm 包）不在商店里，用户在 Coda 里填仓库地址或包名添加。
+- 别处的插件（别的仓库、别的 npm 包）不在商店里，用户在同一张列表里选「从仓库或 npm 添加…」。
 
 ## 常用的 Agent 与流程插件
 
 `codex`、`claude`、`kimi`、`grok`、`opencode`、`review` 的源码在这里维护。
-合进 main 后它们发布为 npm 包 `@coda-console/<id>`（[npm 发布](#npm-发布)）；Coda 不随安装包带它们，用户在商店里安装，装的就是 npm 上的包。
+合进 main 后它们发布为 npm 包 `@coda-console/<id>`（[npm 发布](#npm-发布)）；Coda 不随安装包带它们，用户从商店添加，装的就是 npm 上的包。
 
-- **改它们先在这里提 PR、合并**，发布流程发出新版本就完了：不用给 Coda 开改依赖的 PR，各台 Coda 自己更新（默认自动更新插件，也可在「设置 › 插件」点「检查更新」）。
-- **改了哪个插件就升哪个插件的 `version`**（`plugins/<id>/` 下任何文件，含 `package-lock.json`；只改 `test/` 不用）：Coda 的插件页与遥测按版本认插件。
+- **改它们先在这里提 PR、合并**，发布流程发出新版本就完了：不用给 Coda 开改依赖的 PR，各台 Coda 自己更新（默认自动更新插件，也可在「设置 › 环境」里展开插件，点「⋯ › 检查更新」）。
+- **改了哪个插件就升哪个插件的 `version`**（`plugins/<id>/` 下任何文件，含 `package-lock.json`；只改 `test/` 不用）：Coda 界面与遥测按版本认插件。
   CI 在 PR 上运行 `node scripts/check-versions.mjs origin/<目标分支>` 核对；Dependabot 升 CLI、SDK 的 PR 也要补一个升版本的提交。
 - Coda 自带插件的 ID 和 `coda`，外部插件不能用。
 - 测的是插件自己代码的用例在 `test/plugins/<id>/`；把 Coda 与入口合在一起测的（启动 Coda 后端、写进 Coda 的存储）留在 Coda，对它装的 npm 包跑。
@@ -321,7 +321,7 @@ Coda 工具调用直接到达 Coda，即使用户显式选了 Codex 自动审批
 其他 MCP 服务、同名 HTTP 服务，以及 codex-acp 去重时选用的已有原生配置服务不获得该例外。
 风险是 Coda 工具不再经过 Codex 的额外风险判断，因此依赖可信 ACP 宿主保留 `coda` 名称并由 Coda 正确执行权限边界。
 
-每台运行机在「设置 › 插件」更新 Codex 后，新启动的 Agent 进程才加载这些行为；正在运行的进程不变。
+每台运行机在「设置 › 环境」里更新 Codex 插件后，新启动的 Agent 进程才加载这些行为；正在运行的进程不变。
 已有会话保存了人工／自动审批模式时仍沿用，需要改变的在会话里手动选择「完全访问」。
 codex 插件 2.4.0（`engines.coda` 21）起另有真实人工审批模式 `manual`，见 `plugins/codex/README.md`。
 
@@ -406,8 +406,8 @@ Kimi 在一轮失败后暂停 goal，goal 的定时随之以 `failed` 结束，�
 
 Codex 会话、资源与登录用的 Codex CLI 就是 `codex` 插件依赖的 `@openai/codex`；Claude 的是 `claude` 插件依赖的
 `@anthropic-ai/claude-agent-sdk`。插件按包名从自己的依赖里找它们，Coda 不另给路径。升级就是改这两个版本：
-Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 `package-lock.json` 一起改；合并后在 Coda「设置 › 插件」
-对该插件点「检查更新」（默认自动更新的各台 Coda 自己会取到）。升 `@openai/codex` 时 codex-acp 经 `overrides` 跟着用新版本；合并前用真实会话跑一轮。
+Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 `package-lock.json` 一起改；合并后在 Coda「设置 › 环境」
+里展开该插件，点「⋯ › 检查更新」（默认自动更新的各台 Coda 自己会取到）。升 `@openai/codex` 时 codex-acp 经 `overrides` 跟着用新版本；合并前用真实会话跑一轮。
 升 `@openai/codex` 还要登记新 Codex 带来的东西，见 [Codex 没适配的东西](#codex-没适配的东西)。
 升 `@anthropic-ai/claude-agent-sdk` 要先把新 SDK 的消息类型与内容块登记进 `plugins/claude/agent/registry.mjs`，`npm test` 里的升级检查会列出没登记的，
 见 [plugins/claude/README.md](plugins/claude/README.md)「认不出的东西」。
@@ -415,16 +415,16 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 
 ## 在 Coda 里安装
 
-「设置 › 插件 › 从仓库添加…」：
+在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，选「从仓库或 npm 添加…」：
 
-1. **仓库**填 `coda-console/coda-plugins`（或 `https://github.com/coda-console/coda-plugins`）；**版本**留空是默认分支，也可以填分支、标签或完整的提交号。
+1. 填 `coda-console/coda-plugins`（或 `https://github.com/coda-console/coda-plugins`）。不写分支就读默认分支；要分支、标签或完整的提交号，在后面写「#」加它。
 2. **读取**：Coda 拉取那个提交，把仓库根与两层以内 `package.json` 带 `contributes` 的目录各列成一个插件——这个仓库里是 `plugins/` 下的各个插件。已装的外部插件（如商店里装的 `@coda-console/<id>`）可以用这里的同名插件替换；Coda 真正自带的插件（Coda 资源目录里的那些）的 ID 外部不能占用，装不了同名的。
-3. 选一个，确认里逐条列出它会运行的命令（Agent 的 `command`、资源的记录命令与 `act` 等命令），确认就是批准：这些命令以你的账户在空间里每台机器上运行，Coda 不做隔离，只装你信任的来源。
+3. 点要装的那个插件的「＋」，逐条列出它会运行的命令（Agent 的 `command`、资源的记录命令与 `act` 等命令），点「添加」就是批准：这些命令以你的账户在空间里每台机器上运行，Coda 不做隔离，只装你信任的来源。
 
 **Coda 只认提交**：安装时钉在读取到的那个提交上，每台机器各自取同一个提交。「检查更新」用记下的仓库与版本再读一次，提交变了才有更新；
 上一个提交留着，可以回退。清单里的 `version` 只作显示，不参与比较——改了行为就把它加一，方便人看。这个仓库不打标签、不发 release；发 npm 的方式见下面的「npm 发布」。
 
-自己的插件可以放在自己的仓库里（单插件仓库让仓库根就是插件目录），在自己的 Mac 上试的时候，仓库填本机仓库的绝对路径即可：Coda 读的是**提交**，没提交的改动它看不到。
+自己的插件可以放在自己的仓库里（单插件仓库让仓库根就是插件目录），在自己的 Mac 上试的时候，用那台的 Mac 客户端，在同一处填本机仓库顶层的绝对路径即可：Coda 读的是**提交**（默认 `main`，别的分支写「#分支」），没提交的改动它看不到。
 
 ## 写一个插件
 
@@ -435,7 +435,7 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 
 - `name` 是包名；另写 `id` 时以它为 Coda 插件 ID，否则以 `name` 为 ID。ID 只能用小写字母、数字和 `-`，以字母开头，至多 40 个字符。
   本仓库的包名是 `@coda-console/<id>`，设置名与 Agent ID 仍使用原来的插件 ID。可以与已装的外部插件同名（用别的来源替换它）；不能与 Coda 自带的插件（Coda 资源目录里的那些）同名：这是安装时的规矩，Coda 拒绝装与自带插件同 ID 的外部插件。`coda plugin check` 不因同 ID 判失败，`manifest.name` 只提示一句「Coda 也自带这个 ID」。
-- `displayName`、`description`、`version` 显示在安装确认与插件页。
+- `displayName`、`description`、`version` 显示在安装确认与环境页。
 - `contributes` 只能有 Coda 认识的贡献：`agents`、`records`、`protocolImplementations`、`configuration`、`capabilities`、`instructions`、`extensionPoints`、`extensions`、`commands`、`services`、`setup`；读不懂的键一律报错，不会被悄悄忽略。
 - `setup` 是插件的设置动作：`{ "command": "…" }`，一行、不超过 4000 字（与资源命令同样的规则），没有别的键。
 

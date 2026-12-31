@@ -23,7 +23,7 @@
 iPhone、iPad 和 Mac 由这个插件登记归属；安卓由保管方（android 插件）登记。每台设备是一个[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组)，组名都是 `device:<设备名>`，容量 1；
 排到、装 App、交给会话写在它的能力 `use-testbed`（`.coda/capabilities/use-testbed.bpmn`）里，会话借用设备的命令走它的另一个能力 `run-on-device`。
 会话里用 `testbed-sim run --kind <设备名> -- <命令>` 操作设备，用 `testbed-sim check --kind <设备名>` 检查是否已借到设备。
-从 Coda 的商店安装（npm 包 `@coda-console/testbed`）；给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
+在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，搜「测试机」添加（npm 包 `@coda-console/testbed`）。给 Agent 的用法在 Skill `testbed`（`skills/testbed/SKILL.md`）。
 需要会话操作时调用 `use-testbed`。无需会话操作但需要独占设备的流程（如预览版直装、开发流程的设备验收），先调用 `resolve-testbed`（参数 device），读返回的 group、platform、adb（iOS 为空），再用 `hold-group` 占返回的 group（capacity 1）这一段，不自行拼组名，测试机会话排在它后面；流程负责自己的操作与收尾。
 
 **设备登记**：插件在这个后端的状态目录里的 `devices.json`（[`CODA_PLUGIN_STATE`](https://github.com/coda-console/coda/blob/main/docs/plugins.md#插件进程的环境)：默认实例是 `~/.local/state/coda/data/plugins/testbed/devices.json`，

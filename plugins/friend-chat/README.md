@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字、图片、视频、文件与语音，好友发来的附件自动取回。消息是 `coda/accord@1` 签名的记录，插件把它们投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.12.1`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment', 'typing'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`，与单聊的「正在输入」端点 `typing`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.12.2`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment', 'typing'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`，与单聊的「正在输入」端点 `typing`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -59,7 +59,7 @@
 - **收的一方**：流关了、8 秒没心跳、来了他的新消息，就去掉（还在打的，下一次心跳又写上）。首行超过 1 KiB、写了别的、心跳太密的，断开；同一位好友只留最新打了招呼（写了首行）的一条，没打招呼就关的不影响正在显示的。不再是好友、换身份、关了会话投影，随即去掉。插件停掉的那段时间里，记录上可能还留着最后一次的状态，插件重新启动时去掉。
 - **拨哪几台**：对方有几台电脑时都拨，记住收下的那几台，下次只拨它们。拨不通、被对方关掉，这次算了，那台 60 秒内不再拨；对方是旧版（没有这个端点）则 10 分钟。失败都不影响收发消息。
 - **拨号途中停下**：同一台电脑同一时间至多一次拨号，不因为停下而取消，拨到有结果为止（宿主管时限，整个开通至多 15 秒），所以每次只打一两个字也照样算出冷却。拨通时正在输入（停过又开始也算）就用在这次输入上；已经不在输入、或对方此刻不再可对话，一个字节不写就关，这台记作收下过、不记冷却。关掉开关或插件停下，正在拨的立即取消，也不记冷却。
-- **开关**：设置项 `friend-chat.shareTyping`「让对方看到我正在输入」（设置 › 插件 › 好友对话），默认开。关了不再往外传，正在传的、正在拨的立即停；仍看得到对方的。
+- **开关**：设置项 `friend-chat.shareTyping`「让对方看到我正在输入」（在「设置 › 环境」里打开这台电脑的页面，展开「好友对话」），默认开。关了不再往外传，正在传的、正在拨的立即停；仍看得到对方的。
 - **对方是旧版**（0.10.0 及更早）：两边都不显示，不报错，收发照常。
 
 ## 本机开关：`friend-chat.provideSessions`

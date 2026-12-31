@@ -214,7 +214,7 @@ test('菜单：最近会话至多 5 条，设置项只是一行路径提示，�
   const model = menuModel({ threads, pendingCount: 1, project: { status: 'ready', id: 'p', missingControl: true, staleProjectId: 'gone' } });
   assert.equal(model.threads.length, 5);
   assert.equal(model.settingsHint, SETTINGS_HINT);
-  assert.equal(SETTINGS_HINT, '前往 Coda → 设置 → 插件 → 空间管家');
+  assert.equal(SETTINGS_HINT, '改 Agent 和角色：在「设置 › 环境」里打开这台电脑的页面，展开「空间管家」。浮窗开关「显示空间管家」：Mac 在「设置 › 通用」，iPhone 在「设置」首页。');
   assert.deepEqual(model.hints, ['这个目录没有开启「控制面」插件，去它的环境页打开', '设置里的管家目录已不存在']);
   assert.deepEqual(menuModel({ threads: [], pendingCount: 0, project: { status: 'ready', id: 'p', missingControl: false } }).hints, []);
   assert.deepEqual(menuModel({ project: { status: 'missing' } }).hints, []);

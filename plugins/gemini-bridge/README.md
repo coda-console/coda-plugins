@@ -6,10 +6,10 @@
 
 **托管模式会自动上传长文本。** 连接前请确认系统指令、历史、工具声明、参数、结果和问题都允许发给 Google。超过正文上限时，脚本会在点击发送前把本轮文本作为一个 TXT 文件交给 Gemini，可能消耗附件额度。即使随后取消、出错或消息未发送，Google 也可能已收到文件。不接受这一点请勿连接或开启自动连接。
 
-1. 在运行 Pi 的机器上，从 Coda 安装 npm 插件 `@coda-console/gemini-bridge`。安装会准备依赖并从 GitHub 下载固定版本的网关，无需另装命令行工具。打开「设置 › 插件 › Gemini Bridge › 启用并托管网页桥」。
-2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.20](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.20/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，并旁读网页自己收到的生成响应（见[网络捕获](#网络捕获)），仅向本机 127.0.0.1 发送桥接消息。
+1. 在「设置 › 环境」里打开运行 Pi 的那台电脑的页面，点「插件」右边的「＋」，搜「Gemini Bridge」添加（npm 包 `@coda-console/gemini-bridge`）。安装会准备依赖并从 GitHub 下载固定版本的网关，无需另装命令行工具。装好后在同一页展开「Gemini Bridge」，打开「启用并托管网页桥」。
+2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.21](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.21/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，并旁读网页自己收到的生成响应（见[网络捕获](#网络捕获)），仅向本机 127.0.0.1 发送桥接消息。
 3. 本人打开 [Gemini](https://gemini.google.com/app) 并登录，核对账号和模型。安装后先刷新页面，再打开**空白临时对话**，若沿用直连，请先选好网页模型和强度。点击右下角「连接 Coda」可手动连一次，或由本人点击「为本账号开启自动连接」。看到 **Bridge active** 后保持该页打开，刷新 Coda 资源页核对状态。不要在同一页手动发送其他消息。首次使用前，请确认该用途符合[服务条款](https://policies.google.com/terms)及[网站自动访问指令](https://gemini.google.com/robots.txt)。网页自动化可能受限制。
-4. 要在 Coda 里选档，按下文设置本机网页路由，跳过直连配置。需要直连时，在「设置 › 插件 › Pi › Provider」新增一行，名称填 `web`，来源选 Gemini Bridge。地址和 Key 留空，关闭推理和图片输入，清空图片模型。点击「检查可用模型」，再让 Pi 重新读取模型。
+4. 要在 Coda 里选档，按下文设置本机网页路由，跳过直连配置。需要直连时，在「设置 › 环境」里打开这台电脑的页面，展开「Pi」，在「Provider」新增一行，名称填 `web`，来源选 Gemini Bridge。地址和 Key 留空，关闭推理和图片输入，清空图片模型。点击「检查可用模型」，再让 Pi 重新读取模型。
 5. 新开 Pi 会话，选择 `web/gemini-web`。先用不含敏感数据的目录和只读权限测试。可以让 Pi 读取指定文件中的测试短句，再请它复述结果，核对 Coda 的工具调用、回传和网页回复。
 
 ## 自动连接与升级到 0.2.20
@@ -63,7 +63,7 @@
 
 - **托管**使用固定的 `127.0.0.1:3182`。退出后插件会自动重启网关，连续启动失败时延长间隔，最长 30 秒。若端口被占用，请先核对并停掉自己的旧网关。插件不会接管已有服务。关闭托管会停止其子进程，浏览器和用户脚本仍由本人管理。
 - **外置**沿用旧版开关和端口。关闭托管后，「使用外置网页桥」开启时才会连接你独立运行的网关。两个开关都开时优先托管。只需要托管时请保持外置关闭。外置网关的网络设置由你管理，务必只监听本机。上游日志里的地址不能证明实际监听范围，可在 Mac 用 `lsof -nP -iTCP:3182 -sTCP:LISTEN` 核对。
-- **排查**时在资源页刷新，或查看 `http://127.0.0.1:3182/health`。托管时应有 `codaManaged: true`，`connected: true` 表示近期有网页连接。安装准备失败时检查 GitHub 连接并在插件页重试。如果切换模式后 Pi 仍显示缓存的旧模型，请重新读取模型并新建会话。
+- **排查**时在资源页刷新，或查看 `http://127.0.0.1:3182/health`。托管时应有 `codaManaged: true`，`connected: true` 表示近期有网页连接。安装准备失败时检查 GitHub 连接，再去「设置 › 环境」展开「Gemini Bridge」点「重试」。如果切换模式后 Pi 仍显示缓存的旧模型，请重新读取模型并新建会话。
 
 ## 数据与额度
 

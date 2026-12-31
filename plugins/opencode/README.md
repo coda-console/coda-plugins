@@ -61,4 +61,4 @@ OpenCode 的 ACP 在前台命令结束前不发输出。入口借原生事件 `s
 
 插件在清单里声明依赖的外部程序 `opencode`（`contributes.tools`，需要 Coda API Level 38）：Coda 在每台机器上按 `~/.opencode/bin/opencode`、再按 PATH 上的 `opencode` 的顺序找一次，用 `--version` 查版本，低于 `minimum`（2.1.4）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因；比 2.1.4 新的照常运行，不提示。入口不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径，没有交来就报错退出。
 
-装没装好、版本够不够，都由 Coda 判断。安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，它只做一件事：运行 OpenCode 官方的 OpenCode 2 安装器（`https://opencode.ai/v2/install`，`--no-modify-path`，装到 `~/.opencode/bin`，不改 shell 配置），安装器的输出写到标准错误；安装器失败时退出码非零并在标准错误说明。脚本退出后由 Coda 重新找、重新查版本，仍不可用就让这次准备失败。
+装没装好、版本够不够，都由 Coda 判断。安装、更新插件，或在「设置 › 环境」里展开「OpenCode」点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，它只做一件事：运行 OpenCode 官方的 OpenCode 2 安装器（`https://opencode.ai/v2/install`，`--no-modify-path`，装到 `~/.opencode/bin`，不改 shell 配置），安装器的输出写到标准错误；安装器失败时退出码非零并在标准错误说明。脚本退出后由 Coda 重新找、重新查版本，仍不可用就让这次准备失败。

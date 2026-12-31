@@ -16,7 +16,7 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 模型列表来自网关的 `/models`，模型 ID 写作 `<Magpie 的 provider>/<模型>`（如 `deepseek/deepseek-v4-pro`），路由组是 `group/<id>`。
 接口之间的翻译（流式、工具调用、推理）由 Magpie 做，所以选哪个服务都能用全部模型；一般选 OpenAI Chat。
 
-在 Pi 里用：「设置 › 插件 › Pi › Provider」添加一行（行名如 `magpie`），「来源」选「Magpie · OpenAI Chat」，地址和 Key 都不用填。
+在 Pi 里用：在「设置 › 环境」里打开这台电脑的页面，展开「Pi」，在「Provider」添加一行（行名如 `magpie`），「来源」选「Magpie · OpenAI Chat」，地址和 Key 都不用填。
 
 ## 额度
 
@@ -73,14 +73,14 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 
 ## 安装
 
-在「设置 › 插件」的商店里选「Magpie」安装（要 Coda API Level 108 及以上）。
+在「设置 › 环境」里打开这台电脑的页面，点「插件」右边的「＋」，搜「Magpie」添加（要 Coda API Level 108 及以上）。
 
 **`magpie` 程序归 Coda 管**：插件在清单里把它声明为依赖的外部程序（`contributes.tools.magpie`），由 Coda 在每台机器上按顺序找
 `~/.local/bin/magpie`、PATH 上的 `magpie`、`/Applications/magpie.app/Contents/MacOS/magpie`、`~/Applications/magpie.app/Contents/MacOS/magpie`，
 第一份能运行的就是用的那份，问版本时带 `MAGPIE_NO_ACCOUNTS=1`（不读 Agent 的登录）。插件的脚本只用 Coda 交来的这一份（`CODA_TOOLS`），自己不找；
-Coda 没交来时，设置动作报错「这台机器上没有可用的 magpie：到 Coda 的插件页，在 Magpie 插件上点「修复」」，同型号映射读不了手建组（标准错误说同一句）。
+Coda 没交来时，设置动作报错「这台机器上没有可用的 magpie：去「设置 › 环境」展开「Magpie」点「修复」」，同型号映射读不了手建组（标准错误说同一句）。
 
-**谁装、谁升**：只在你安装、更新插件或在插件页点「修复」时，由 Coda 运行插件的安装脚本（`scripts/install.mjs`）。它只管把程序装上、升上去，不碰正在跑的网关：
+**谁装、谁升**：只在你安装、更新插件或点「修复」时，由 Coda 运行插件的安装脚本（`scripts/install.mjs`）。它只管把程序装上、升上去，不碰正在跑的网关：
 
 - 找不到 `magpie`：用官方安装程序装上（`curl -fsSL https://usemagpie.ai/install.sh | sh`）：Mac 上把 magpie.app 放进 `/Applications`
   （不可写时 `~/Applications`），命令链接到 `~/.local/bin/magpie`；Linux 上明确装终端版（`--tui`），只装命令。

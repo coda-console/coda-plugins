@@ -37,7 +37,7 @@ Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的�
 
 插件在清单里声明依赖的外部程序 `grok`（`contributes.tools`，需要 Coda API Level 38）：Coda 在每台机器上按 `~/.grok/bin/grok`、再按 PATH 上的 `grok` 的顺序找一次，用 `--version` 查版本，低于 `minimum`（1.0.52，审批模式通知核对过的版本）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因；比 1.0.52 新的照常运行，不提示。入口、记录、登录都不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径；入口没有收到就报错退出，不启动任何 CLI。
 
-装没装好、版本够不够，都由 Coda 判断。安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，跑完重新找、重新查版本，仍不可用就让这次准备失败。
+装没装好、版本够不够，都由 Coda 判断。安装、更新插件，或在「设置 › 环境」里展开「Grok」点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，跑完重新找、重新查版本，仍不可用就让这次准备失败。
 
 ## 提问
 

@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { IDENTITIES, MAX_LINE, said, toJSON } from './wire.mjs';
 
 export const ADDRESS = 'ipc.json';
-const DOWN = '这台机器的飞书插件没有运行：请在 Coda 的插件页确认飞书插件已启用';
+const DOWN = '这台机器的飞书插件没有运行：去「设置 › 环境」确认「飞书」已打开';
 const CUT = '这台机器的飞书插件中途断开了';
 const bad = () => said('请求不对', 'invalid_input');
 

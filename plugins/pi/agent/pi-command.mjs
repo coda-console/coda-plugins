@@ -35,7 +35,7 @@ export const supportedVersion = version => piVersionStatus(version) !== 'unsuppo
 
 // The setup line for a Pi that runs but is newer than the verified series; null when verified.
 export const unverifiedNotice = version => piVersionStatus(version) === 'unverified'
-  ? `Pi ${version} 高于本插件验证过的 ${PI_SERIES} 系列，仍可使用但尚未验证；建议在插件页更新 Pi 插件。`
+  ? `Pi ${version} 高于本插件验证过的 ${PI_SERIES} 系列，仍可使用但尚未验证；建议去「设置 › 环境」更新 Pi 插件。`
   : null;
 
 export function normalizePiLaunch(value) {

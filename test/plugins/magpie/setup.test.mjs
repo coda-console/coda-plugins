@@ -73,7 +73,7 @@ test('with no magpie handed over, setup says to repair the plugin, whether a gat
     assert.deepEqual([ran.code, ran.stderr.trim()], [1, NO_MAGPIE]);
   }
   assert.equal(said(log), '');
-  assert.equal(NO_MAGPIE, '这台机器上没有可用的 magpie：到 Coda 的插件页，在 Magpie 插件上点「修复」');
+  assert.equal(NO_MAGPIE, '这台机器上没有可用的 magpie：去「设置 › 环境」展开「Magpie」点「修复」');
 });
 
 test('without a gateway, the machine\'s magpie is told the setting and made a service, and setup waits for it to answer', async t => {
