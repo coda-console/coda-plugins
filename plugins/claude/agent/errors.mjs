@@ -36,6 +36,10 @@ const waited = message => {
   return number === undefined ? undefined : Math.round(Number(number) * (ms || unit ? 1 : 1000));
 };
 
+// The error with what the turn used before it (usage.mjs) beside its failure; itself where nothing was.
+export const withUsage = (error, usage) => !usage ? error : new RequestError(error.code, error.message,
+  { ...error.data, _meta: { ...error.data?._meta, coda: { ...error.data?._meta?.coda, usage } } });
+
 export function claudeFailure(message, { error, limits, window } = {}) {
   const quota = (!error || ['rate_limit', 'billing_error'].includes(error)) &&
     (exhausted(message) || (error === 'rate_limit' && limits?.status === 'rejected'));

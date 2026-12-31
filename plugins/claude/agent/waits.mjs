@@ -218,26 +218,29 @@ export class ClaudeWaits {
     this.own.add(own);
     this.report(own, 'handling', { kind: 'task', title: 'Claude 自主继续', stoppable: false });
   }
-  // That turn's end: what it handled ended with it, a recurring wakeup waits for its next time.
-  finished({ error, title } = {}) {
+  // That turn's end: what it handled ended with it, a recurring wakeup waits for its next time. `usage`: takes what that turn used and
+  // no answer tells (usage.mjs), told in one of the reports said now, the main session's first; with none it is not taken.
+  finished({ error, title, usage = () => undefined } = {}) {
     // Processing a successful task's result can fail. Give that failure its own activity instead of changing the task's
     // outcome, and leave recurring wakeups scheduled. There may already be a turn-owned activity (hold).
     this.unclaimed = false;
     if (error && !this.own.size) this.hold();
-    for (const task of this.tasks.values()) if (task.state === 'handling') { this.report(task, task.final ?? 'done'); task.final = undefined; }
-    for (const cron of this.crons.values()) if (cron.state === 'handling') this.rearm(cron);
+    const leaving = [...this.tasks.values(), ...this.crons.values(), ...this.own].filter(wait => wait.state === 'handling' && !wait.held);
+    const telling = leaving.find(wait => !wait.sessionId) ?? leaving[0], used = wait => wait === telling ? { usage: usage() } : {};
+    for (const task of this.tasks.values()) if (task.state === 'handling') { this.report(task, task.final ?? 'done', used(task)); task.final = undefined; }
+    for (const cron of this.crons.values()) if (cron.state === 'handling') this.rearm(cron, used(cron));
     for (const own of this.own) {
-      const fields = error ? { title, detail: cut(error, 4000) } : {};
+      const fields = { ...(error ? { title, detail: cut(error, 4000) } : {}), ...used(own) };
       this.report(own, error ? 'failed' : 'done', fields);
       this.keep(own, fields.detail);
     }
     this.own.clear();
   }
   // A wakeup handled: one that recurs waits for its next time, any other is done.
-  rearm(cron) {
-    if (cron.final !== undefined || !cron.recurring) return this.report(cron, 'done');
+  rearm(cron, fields = {}) {
+    if (cron.final !== undefined || !cron.recurring) return this.report(cron, 'done', fields);
     cron.at = nextRun(cron.schedule, this.now());
-    this.report(cron, 'waiting', { at: cron.at === null ? undefined : new Date(cron.at).toISOString() });
+    this.report(cron, 'waiting', { at: cron.at === null ? undefined : new Date(cron.at).toISOString(), ...fields });
   }
   // The native loop has wholly exited (idle) with no turn of Coda's going: nothing is handled any more, whatever turn missed its
   // end, in the session each is of. A task whose end was told says how (one that only left the list does not), a wakeup that

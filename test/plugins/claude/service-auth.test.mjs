@@ -69,8 +69,8 @@ test('the real Claude Code identifies as Coda and sends the service only its own
   const { usage, ...ended } = await session.prompt({ prompt: [{ type: 'text', text: 'hi' }] });
   assert.deepEqual(ended, { stopReason: 'end_turn' });
   // The SDK names the service's model (a name Claude Code was asked for, which it may call canonical): no model that ran, and one model
-  // is no breakdown. This address is not of Coda's injected shape, so no service either.
-  assert.deepEqual([usage.breakdown, usage.service, usage.asked], [undefined, undefined, undefined]);
+  // is no breakdown. This address is not of Coda's injected shape, so no service either: the model asked is the session's as Coda has it.
+  assert.deepEqual([usage.breakdown, usage.service, usage.asked], [undefined, undefined, 'magpie/anthropic/fake/alpha']);
   assert.ok(usage.totalTokens > 0, 'what the turn used is told at the top level');
   const sent = asked.filter(request => request.path.startsWith('/service/v1/messages'));
   assert.ok(sent.length, JSON.stringify(asked));

@@ -499,6 +499,76 @@ test('an isolated SDK that ends in a turn ends the ACP session', { timeout: 5000
 const told = (notifications, kind) => notifications.map(({ params }) => params.update).filter(update => update?.sessionUpdate === kind);
 const given = query => query.received.map(m => m.message.content);
 
+test('an isolated session tells when a turn used what it did, a failed one in its error; a compaction whose CLI died tells nothing', { timeout: 5000 }, async t => {
+  const at = { ms: Date.parse('2026-12-31T10:01:00Z') }, { session, sessionId, launches, turn } = await isolatedSession(t, { now: () => at.ms });
+  const say = (query, id, input_tokens) => query.emit({ type: 'assistant', message: { id, model: 'm', content: [], usage: { input_tokens, output_tokens: 1 } } });
+  const end = (query, inputTokens, outputTokens, more) => query.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', user_message_uuids: [query.inputId],
+    usage: {}, modelUsage: { m: { inputTokens, outputTokens } }, total_cost_usd: 0, ...more });
+  const [{ query }] = launches, times = usage => usage.breakdown.map(part => [part.at?.slice(11, 15), part.inputTokens]);
+  const heard = id => until(t, () => session.usage.messages.has(id));
+  const first = turn('manual');
+  await until(t, () => query.inputId);
+  say(query, 'a', 10); await heard('a');
+  at.ms += 600_000; say(query, 'b', 5); end(query, 15, 2);
+  assert.deepEqual(times((await first).usage), [['10:0', 10], ['10:1', 5]]);
+  const before = query.inputId, failing = turn('manual').then(() => assert.fail(), error => error);
+  await until(t, () => query.inputId !== before);
+  end(query, 22, 3, { is_error: true, result: 'API Error: 529' });
+  const { failure, usage } = (await failing).data._meta.coda;
+  assert.deepEqual([failure.kind, usage.totalTokens], ['service_unavailable', 8]);
+  query.system('session_state_changed', { state: 'idle' });
+  await until(t, () => session.sessionState({ sessionId }).execution === 'idle');
+  query.compactManual = true;
+  const compacted = session.compact({ sessionId });
+  await until(t, () => query.inputId === session.compacting?.id);
+  say(query, 'summary', 9000); await heard('summary');
+  query.close();
+  assert.equal((await compacted).compacted, false);
+  at.ms += 600_000;
+  const next = turn('manual');
+  await until(t, () => launches[1]?.query.inputId);
+  end(launches[1].query, 90_000, 90_000, { usage: { input_tokens: 4, output_tokens: 1 } });
+  assert.deepEqual((await next).usage, { totalTokens: 5, inputTokens: 4, outputTokens: 1 });
+});
+
+test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s own tells what that used, in a report that begins no wait, before it ends', { timeout: 5000 }, async t => {
+  for (const isolated of [true, false]) {
+    const directory = await mkdtemp(join(tmpdir(), 'claude-own-exit-')), fixture = fixtureSdk(), said = [], ended = Promise.withResolvers();
+    let query;
+    const session = new ClaudeSession({ sdk: { ...fixture, query: options => query = fixture.query(options) }, onEnded: () => { said.push('ended'); ended.resolve(); },
+      borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' }, ...(isolated && { isolated: { signal: new AbortController().signal } }) } });
+    t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
+    session.client = { notify: async (method, { waitId, state, usage }) => { if (method === '_coda/wait') said.push([waitId, state, usage?.totalTokens]); } };
+    await session.open({ cwd: isolated ? '/project' : directory, mcpServers: [] });
+    query.system('task_started', { task_id: 'bg', task_type: 'local_bash', is_backgrounded: true });
+    query.system('task_notification', { task_id: 'bg', status: 'completed' });
+    query.init();
+    query.emit({ type: 'assistant', message: { id: 'a', model: 'm', content: [], usage: { input_tokens: 10, output_tokens: 1 } } });
+    await until(t, () => session.usage.messages.has('a'));
+    query.close();
+    await ended.promise;
+    const [handling, [waitId, ...told], last] = said.slice(-3);
+    assert.deepEqual([handling, told, last], [['bg', 'handling', undefined], ['done', 11], 'ended'], `isolated ${isolated}`);
+    assert.notEqual(waitId, 'bg');
+  }
+});
+
+test('an isolated session whose CLI ends at rest tells at once what a subagent used since the last answer', { timeout: 5000 }, async t => {
+  const { session, launches, turn, notifications } = await isolatedSession(t), [{ query }] = launches;
+  query.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' });
+  query.emit({ type: 'assistant', parent_tool_use_id: 'call', message: { id: 'a', model: 'm', content: [], usage: { input_tokens: 6, output_tokens: 1 } } });
+  query.system('task_notification', { task_id: 'agent', status: 'completed' });
+  query.system('session_state_changed', { state: 'idle' });
+  await until(t, () => session.resting && session.usage.messages.has('a'));
+  query.close();
+  await until(t, () => session.phase === 'sleeping');
+  assert.deepEqual(notifications.filter(({ params }) => params.usage).map(({ method, params: { state, usage } }) => [method, state, usage.totalTokens]), [['_coda/wait', 'done', 7]]);
+  const next = turn('manual');
+  await until(t, () => launches[1]?.query.inputId);
+  launches[1].query.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', user_message_uuids: [launches[1].query.inputId], usage: { input_tokens: 4, output_tokens: 1 }, modelUsage: { m: { inputTokens: 900, outputTokens: 90 } }, total_cost_usd: 0 });
+  assert.equal((await next).usage.totalTokens, 5);
+});
+
 test('asked by Coda, an isolated session compacts in the CLI it has, what is given meanwhile coming after', { timeout: 5000 }, async t => {
   const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
   const [{ query }] = launches;

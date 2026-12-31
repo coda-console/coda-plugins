@@ -23,7 +23,7 @@ import { codexOptionsAsShown } from './options.mjs';
 import { instructedCodexThreads } from './instructions.mjs';
 import { promptRequiredCodexSteering } from './steering.mjs';
 import { servedCodexModels } from './providers.mjs';
-import { countedCodexUsage } from './usage.mjs';
+import { countedCodexUsage, usage } from './usage.mjs';
 import { input, listen, relayedCodexStreams } from './relay.mjs';
 import { CodexWaits } from './waits.mjs';
 import { CodexReviews } from './reviews.mjs';
@@ -89,7 +89,7 @@ listenExit(exit => {
   if (waits.stopping) return;
   const message = describeExit(exit);
   process.stderr.write(`${message}\n`);
-  for (const each of waits.fail(message)) say(each);
+  for (const each of waits.fail(message, usage.ended)) say(each);
 }, () => { for (const each of waits.endTasks(waits.stopping ? 'cancelled' : 'failed')) say(each); });
 listenUnrecognized(report => { for (const each of unrecognized.report({ ...report, sessionId: report.sessionId ?? waits.root })) say(each); });
 readLines(process.stdin).on('line', line => {

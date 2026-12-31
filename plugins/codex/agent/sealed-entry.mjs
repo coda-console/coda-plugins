@@ -35,7 +35,7 @@ import { services, servedCodexModels } from './providers.mjs';
 import { input, listen, relayedCodexStreams } from './relay.mjs';
 import { sealRuntime, sealedCodexAdapter } from './sealed-adapter.mjs';
 import { promptRequiredCodexSteering } from './steering.mjs';
-import { countedCodexUsage } from './usage.mjs';
+import { countedCodexUsage, usage } from './usage.mjs';
 import { CodexWaits } from './waits.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
@@ -305,7 +305,9 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
     if (mounted && message?.error) {
       const { fault, refreshError } = runtime.lend;
       if ((fault || refreshError) && (opening?.id === message.id || waits.asked.get(message.id)?.prompt)) {
-        message.error = { code: -32603, message: fault ?? refreshError.message };
+        // What the turn used (usage.mjs) is told all the same.
+        const used = message.error.data?._meta?.coda?.usage;
+        message.error = { code: -32603, message: fault ?? refreshError.message, ...(used && { data: { _meta: { coda: { usage: used } } } }) };
         runtime.lend.refreshError = null;
       } else message.error = borrowedError(message.error);
     }
@@ -352,7 +354,7 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
     if (mounted && (opening?.open || waits.asked.has(initializing)))
       say({ jsonrpc: '2.0', id: opening?.id ?? initializing, error: { code: -32603, message } });
     process.stderr.write(`${message}\n`);
-    for (const each of waits.fail(message)) say(each);
+    for (const each of waits.fail(message, usage.ended)) say(each);
   }, () => { for (const each of waits.endTasks(waits.stopping ? 'cancelled' : 'failed')) say(each); });
 
   const NAMED = new Set(['session/load', 'session/resume', 'session/close']);
