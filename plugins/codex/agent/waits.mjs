@@ -6,6 +6,7 @@
 // for a command in the background: it is awaited inside Coda's turn, let go (`awaited: false`) as the turn ends normally or
 // when it is told outside one, and ended as its session is closed or the process is gone, whichever came first. What a command
 // prints as it runs, which codex-acp tells a piece at a time in `_meta`, is said to Coda as the content of its call (output-tail.mjs).
+import { randomUUID } from 'node:crypto';
 import { INSTRUCTIONS, sessionInstructions } from './instructions.mjs';
 import { sleepTitle } from './sleep.mjs';
 import { endedError } from './process-exit.mjs';
@@ -116,13 +117,16 @@ export class CodexWaits {
     return { agent: [], coda: [{ jsonrpc: '2.0', id, error: { code: -32602, message: '没有可以停止的等待项' } }] };
   }
   // The Codex process is gone: answer every prompt still waiting with the error `message`, as a session that ended. A later answer of codex-acp's own to one of them (its pending requests failing
-  // as the connection closes) is dropped. `used`: takes what a session used that no answer told (usage.mjs), null for none.
+  // as the connection closes) is dropped. `used`: takes what a session used that no answer told (usage.mjs), null for none. With
+  // no prompt to tell it, it is told in a report first told ended, which Coda counts and begins no wait of.
   fail(message, used = () => null) {
     const answers = [];
     for (const [id, asked] of this.asked) if (asked?.prompt) {
       answers.push(...this.finishSleeps(base(asked.prompt), 'failed'), { jsonrpc: '2.0', id, error: endedError(message, used(base(asked.prompt))) });
       this.asked.set(id, 'failed');
     }
+    const usage = this.root && used(this.root);
+    if (usage) answers.push({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId: this.root, waitId: `usage-${randomUUID()}`, state: 'done', usage } });
     return answers;
   }
   // What codex-acp says, as said to Coda.

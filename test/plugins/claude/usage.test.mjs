@@ -512,10 +512,11 @@ const two = (parts, results, requested = service) => {
   return byName(said);
 };
 
-test('a service that answers under names of its own for two models used: its responses are parted between them by what each has left, count by count', () => {
+test('a service that answers under names of its own for two models used: its responses are parted between them by what each has left, count by count, to the last token', () => {
   assert.deepEqual(two([['10:01', 'upstream-flash', 100, 20], ['10:11', 'upstream-small', 40, 4]], { [service.asked]: [100, 20], small: [40, 4] }), [
-    [service.asked, '10:0', 71, 16], [service.asked, '10:1', 28, 3], [service.asked, undefined, 1, 1],
-    ['small', '10:0', 28, 3], ['small', '10:1', 11, 0], ['small', undefined, 1, 1]]);
+    [service.asked, '10:0', 71, 16], [service.asked, '10:1', 29, 4], ['small', '10:0', 29, 4], ['small', '10:1', 11, 0]]);
+  // One token at a time, with room for one in each.
+  assert.deepEqual(two([['10:01', 'up', 1, 0], ['10:11', 'up', 1, 0]], { [service.asked]: [1, 0], small: [1, 0] }).map(([, slot, input]) => [slot, input]).sort(), [['10:0', 1], ['10:1', 1]]);
 });
 
 test('a response under a known name is that model\'s; one under none goes by what the known ones leave', () => {
@@ -528,8 +529,7 @@ test('a response under a known name is that model\'s; one under none goes by wha
 
 test('responses under no known name that say more than the results are brought down to them, in the proportion of their times', () => {
   assert.deepEqual(two([['10:01', 'up-1', 60, 6], ['10:11', 'up-2', 20, 2]], { [service.asked]: [30, 3], small: [10, 1] }), [
-    [service.asked, '10:0', 22, 2], [service.asked, '10:1', 7, 0], [service.asked, undefined, 1, 1],
-    ['small', '10:0', 7, 0], ['small', '10:1', 2, 0], ['small', undefined, 1, 1]]);
+    [service.asked, '10:0', 22, 2], [service.asked, '10:1', 8, 1], ['small', '10:0', 8, 1], ['small', '10:1', 2, 0]]);
 });
 
 test('what a named response says beyond its model is let go, never another\'s time, and no response is told for two models', () => {
@@ -540,15 +540,13 @@ test('what a named response says beyond its model is let go, never another\'s ti
   assert.deepEqual(two([['10:01', 'm', 60, 6]], { m: [60, 6], 'm[1m]': [60, 6] }, null), [['m', '10:0', 30, 3], ['m', undefined, 30, 3], ['m[1m]', '10:0', 30, 3], ['m[1m]', undefined, 30, 3]]);
 });
 
-test('a response under the name of a model that used nothing this turn is not the one model\'s that did', () => {
-  for (const requested of [null, service]) {
-    const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested), main = requested ? service.asked : 'a';
+test('a response under the name of a model that used nothing this turn is not the one\'s that did, but on a model service, whose names say nothing', () => {
+  for (const [requested, main, times] of [[null, 'a', [[undefined, 50, 5]]], [service, service.asked, [['10:0', 40, 4], [undefined, 10, 1]]]]) {
+    const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested);
     told(usage, result({ [main]: model(10, 1), b: model(10, 1) }));
     usage.heard(answer('late', 'b', api(40, 4), 'tool'));
     at.set('2026-12-31T10:21:00Z');
-    assert.deepEqual(top(told(usage, result({ [main]: model(60, 6), b: model(10, 1) })).usage), { inputTokens: 50, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 });
-    usage.heard(answer('later', 'b', api(40, 4), 'tool')); at.set('2026-12-31T10:41:00Z');
-    assert.equal(told(usage, result({ [main]: model(110, 11), b: model(10, 1) })).usage.breakdown?.some(part => part.at), requested ? undefined : false, 'none of the times');
+    assert.deepEqual(slots(told(usage, result({ [main]: model(60, 6), b: model(10, 1) })).usage).map(([, ...part]) => part), times);
   }
 });
 
@@ -659,6 +657,28 @@ test('a result with no modelUsage leaves what a crash was told of to come off th
   assert.deepEqual(turns([[[30, 3]], zeros], [[], nothing], [[[5, 1]], says(35, 4)]), [33, 0, 6]);
 });
 
+test('a loaded session\'s first result with no modelUsage leaves its history to be told of: the next is its turn\'s alone', () => {
+  const { usage } = fresh('2026-12-31T10:01:00Z', true);
+  usage.heard(answer('a', 'm', api(3, 0))); usage.heard(answer('s', 'm', api(3, 0), 'tool'));
+  assert.equal(told(usage, result({}, { usage: api(3, 0) })).usage.totalTokens, 6);
+  usage.heard(answer('b', 'm', api(3, 0)));
+  assert.equal(told(usage, result({ m: model(209, 0) }, { usage: api(3, 0) })).usage.totalTokens, 3);
+  assert.equal(told(usage, result({ m: model(211, 0) })).usage.totalTokens, 2);
+});
+
+test('a result whose counts are all zero says nothing, whatever it says of how it ended', () => {
+  for (const more of [{ is_error: true }, {}, { subtype: 'error_during_execution', is_error: true }]) {
+    const { usage } = fresh('2026-12-31T10:01:00Z');
+    told(usage, says(12, 0));
+    usage.heard(answer('a', 'm', api(6, 0)));
+    assert.equal(told(usage, result({ m: model(0, 0) }, more)).usage?.totalTokens, 6);
+    assert.equal(told(usage, says(21, 0)).usage.totalTokens, 3);
+    const loaded = fresh('2026-12-31T10:01:00Z', true).usage;
+    assert.deepEqual(told(loaded, result({ m: model(0, 0) }, more)), {});
+    assert.equal(told(loaded, result({ m: model(9000, 0) }, { usage: api(3, 0) })).usage.totalTokens, 3);
+  }
+});
+
 test('/clear starts the count again: what was told before it comes off nothing after', () => {
   assert.deepEqual(turns([[[100, 10]], says(100, 10)], [[[30, 3]], zeros], [[[10, 1]], says(10, 1), reset('clear')]), [110, 33, 11]);
   assert.deepEqual(turns([[[30, 3]], zeros], [[], nothing, reset('clear')], [[[10, 1]], says(10, 1)]), [33, 0, 11]);
@@ -732,17 +752,22 @@ test('a turn of Claude\'s own that fails tells what it used in the report that s
   assert.deepEqual(c.used()[0].slice(1), ['failed', 110]);
 });
 
-test('a turn of Claude\'s own with no report to tell it leaves what it used to the next answer, with its time', async t => {
+test('a turn of Claude\'s own with no report to tell it tells what it used at once, in one that begins no wait; the next prompt tells its own', async t => {
   const c = await timed(t);
   // It said nothing and handled nothing known: Coda is told of no such turn.
-  await c.say(c.init(), answer('a', 'fixture-model-v1', api(100, 10)), result({ 'fixture-model-v1': model(100, 10) }));
-  assert.deepEqual(c.waits, []);
-  c.at.set('2026-12-31T10:32:00Z');
+  await c.say(c.init(), answer('a', 'fixture-model-v1', api(10, 1)), result({ 'fixture-model-v1': model(10, 1) }));
+  assert.deepEqual(c.waits.map(({ waitId, usage, ...rest }) => [rest, usage.totalTokens]), [[{ sessionId: c.s.sessionId, state: 'done' }, 11]]);
   const turn = await manual(c.s);
-  await turn.emit(result({ 'fixture-model-v1': model(107, 13) }, of(turn)));
-  const { usage } = await turn.pending;
-  assert.equal(usage.totalTokens, 120);
-  assert.deepEqual(slots(usage).map(([, ...part]) => part), [['10:0', 100, 10], [undefined, 7, 3]]);
+  await turn.emit(result({ 'fixture-model-v1': model(12, 2) }, of(turn)));
+  assert.equal((await turn.pending).usage.totalTokens, 3);
+  // One given while the turn goes is told none of it either.
+  await c.say(c.init(), answer('b', 'fixture-model-v1', api(5, 0)));
+  const release = c.query.pause(), behind = ask(c.s, 'manual');
+  await c.say(result({ 'fixture-model-v1': model(17, 2) }));
+  assert.deepEqual(c.waits.map(({ usage }) => usage.totalTokens), [11, 5]);
+  release(); await until(() => c.query.inputId !== turn.id);
+  await c.say(result({ 'fixture-model-v1': model(18, 2) }, of({ id: c.query.inputId })));
+  assert.equal((await behind).usage.totalTokens, 1);
 });
 
 test('a failed turn tells what it used beside its failure, whichever way it failed; the next tells only its own', async t => {
@@ -820,11 +845,6 @@ test('Claude Code ending where nothing is told of the turn going, or none goes, 
   assert.equal((await turn.pending).usage.totalTokens, 11);
   await after.say(answer('s', 'fixture-model-v1', api(40, 4), 'call'));
   assert.deepEqual(gone(after), DONE(44));
-  // A turn of Claude's own that ended with no report to tell it.
-  const late = await timed(t);
-  await late.say(late.init(), answer('a', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
-  assert.deepEqual(late.waits, []);
-  assert.deepEqual(gone(late), DONE(8));
 });
 
 test('a prompt that waits behind a turn of Claude\'s own is told nothing of it as Claude Code ends; one it was running is told all, and no report', async t => {
@@ -835,14 +855,14 @@ test('a prompt that waits behind a turn of Claude\'s own is told nothing of it a
   assert.equal(spent(await behind), undefined);
   release();
   const other = await timed(t);
-  await other.say(other.init(), answer('own', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
+  await other.say(answer('early', 'fixture-model-v1', api(7, 1), 'call'));
   const turn = await manual(other.s), failed = turn.pending.then(() => assert.fail(), error => error);
   await other.say(other.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), answer('a', 'fixture-model-v1', api(100, 10)), answer('s', 'fixture-model-v1', api(40, 4), 'call'));
   assert.deepEqual(gone(other), []);
   assert.equal(spent(await failed).totalTokens, 162);
 });
 
-test('Claude Code ending tells nothing where nothing was used, where Coda closed it, nor of a compaction going, but what came before that', async t => {
+test('Claude Code ending tells nothing where nothing was used, where Coda closed it, nor of a compaction going', async t => {
   const none = await timed(t);
   await none.say(...background(none, 'bg-1'), none.init());
   assert.deepEqual(gone(none), []);
@@ -851,16 +871,13 @@ test('Claude Code ending tells nothing where nothing was used, where Coda closed
   const from = closed.waits.length;
   await closed.s.close();
   assert.equal(closed.waits.length, from);
-  for (const before of [false, true]) {
-    const c = await timed(t);
-    if (before) await c.say(c.init(), answer('own', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
-    c.query.compactManual = true;
-    const compacted = c.s.compact({ sessionId: c.s.sessionId });
-    await until(() => c.query.inputId === c.s.compacting?.id);
-    await c.say(answer('a', 'fixture-model-v1', api(9000, 900)));
-    assert.deepEqual(gone(c), before ? DONE(8) : [], `before ${before}`);
-    assert.equal((await compacted).compacted, false);
-  }
+  const c = await timed(t);
+  c.query.compactManual = true;
+  const compacted = c.s.compact({ sessionId: c.s.sessionId });
+  await until(() => c.query.inputId === c.s.compacting?.id);
+  await c.say(answer('a', 'fixture-model-v1', api(9000, 900)));
+  assert.deepEqual(gone(c), []);
+  assert.equal((await compacted).compacted, false);
 });
 
 test('a compaction Coda asked for tells nothing of what it used, nor does the turn after it', async t => {

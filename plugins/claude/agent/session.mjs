@@ -221,8 +221,8 @@ export class ClaudeSession {
     // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
     this.execution = null;
     // What the prompts use, from the SDK's cumulative modelUsage, and when, from the responses heard (usage.mjs): told in the prompt's
-    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled; what is left as
-    // the process ends, in a report of its own (end).
+    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled; what neither
+    // can tell, in a report of its own (tellUsage).
     this.usage = new PromptUsage({ now });
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
@@ -531,8 +531,7 @@ export class ClaudeSession {
     // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
     const reference = service && serviceReference(service.url);
     this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
-    // What the last query's responses said after its last result, a compaction's left out: no result of this one says it.
-    if (this.compacting) this.usage.forget(); else this.usage.defer(this.usage.known(this.turnAsked, [...this.turnModels]));
+    this.unsaidUsage(this.compacting);
     this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
@@ -1104,11 +1103,11 @@ export class ClaudeSession {
     const { compacting } = this, compactingOnly = compacting && !this.prompts.size && !this.waits.pending && !this.waits.handling && !this.waits.unclaimed;
     if (!this.pendingInputs || !this.resting && !compactingOnly) return this.end(query, error);
     process.stderr.write(`Claude 进程在${compacting ? '压缩' : '空闲'}时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
+    this.unsaidUsage(compacting); this.tellUsage();
     this.phase = 'sleeping';
     for (const wait of this.titleWaits) wait.abort();
     if (!compacting) return;
     this.compacting = null; this.turnCompaction = {}; this.turning = false; this.opening = null; this.aside = [];
-    this.usage.forget();
     if (this.compaction?.active) this.update(this.sessionId, { sessionUpdate: 'compaction_update', compactionId: this.compaction.id, status: 'failed', error: null });
     this.compaction = null;
     compacting.answer({ compacted: false, reason: `压缩时 Claude 进程退出${error ? `：${error.message}` : ''}` });
@@ -1134,13 +1133,10 @@ export class ClaudeSession {
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
     // that waits (compact), and the turn going is its: those prompts have not run.
     const running = !compacting && this.turning && !this.opening && !this.waits.handling && !this.waits.unclaimed;
-    // What was used and no result says is as the responses said, a compaction's not told. It is told, with all else not told yet, on
-    // the prompt it was running alone; with none, unless Coda closed the session, in a report first told ended, which Coda counts
-    // and begins no wait of (docs/agent-protocol.md「_coda/wait」).
-    if (compacting && !this.waits.handling && !this.waits.unclaimed) this.usage.forget();
-    else this.usage.hold(this.usage.known(this.turnAsked, [...this.turnModels]));
-    let first = true, { usage: used } = this.usage.take();
-    if (used && !intended && !this.prompts.has(held) && !(running && this.prompts.size)) this.notify('_coda/wait', { sessionId: this.sessionId, waitId: `usage-${randomUUID()}`, state: 'done', usage: used });
+    // What was used and not told yet is told on the prompt it was running alone; with none, on its own, unless Coda closed the session.
+    this.unsaidUsage(compacting); this.usage.release();
+    let first = true, used;
+    if (this.prompts.has(held) || running && this.prompts.size) used = this.usage.take().usage; else if (!intended) this.tellUsage();
     for (const [id, { reject }] of this.prompts) {
       const input = id === held || running && first ? 'accepted' : running || held || compacting ? 'not_accepted' : undefined;
       first = false;
@@ -1151,6 +1147,17 @@ export class ClaudeSession {
     try { query?.close(); } catch {}
     if (!this.pendingInputs) this.dropMcpConfig();
     if (!intended) this.onEnded(error);
+  }
+  // What the query's responses said after its last result, which none will say as it ends; a compaction's (`compacting`) is let go.
+  unsaidUsage(compacting) {
+    if (compacting && !this.waits.handling && !this.waits.unclaimed) this.usage.forget();
+    else this.usage.defer(this.usage.known(this.turnAsked, [...this.turnModels]));
+  }
+  // What was used that no prompt or wait is there to tell: in a report first told ended, which Coda counts and begins no wait of
+  // (docs/agent-protocol.md「_coda/wait」).
+  tellUsage() {
+    const usage = this.usage.takeLate();
+    if (usage) this.notify('_coda/wait', { sessionId: this.sessionId, waitId: `usage-${randomUUID()}`, state: 'done', usage });
   }
   // `again`: a message kept aside until its turn was known (begin), heard already.
   receive(m, again = false) {
@@ -1468,6 +1475,7 @@ export class ClaudeSession {
       for (const prompt of this.prompts.values()) prompt.reject(withUsage(unsent, this.usage.take().usage));
       this.prompts.clear();
     }
+    this.tellUsage();
     if (!failed && !cancelled) this.sandbox?.recorded(this.sessionId);
     const titled = this.title?.refresh(!failed && !cancelled);
     // A borrowed session holds the prompt just answered (runIsolatedInput) and the next input (advanceIsolated) until the title

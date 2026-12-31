@@ -216,6 +216,16 @@ test('parts add up to the turn\'s total, none below 0, where Codex tells more ca
   assert.ok(told.breakdown.every(part => FOUR.every(field => part[field] >= 0)));
 });
 
+test('the parts are the total in the ten minutes it is told in too, where Codex tells more cached than input', () => {
+  const usage = new SessionUsage({ now: clock('2026-12-31T10:01:00Z').now }), root = thread('root'), child = thread('child');
+  feed(usage, root.started('t1'), root.call('t1', response({ input: 100, cached: 150, output: 10 })), { method: 'item/started', params: { threadId: 'root', item: { type: 'subAgentActivity', agentThreadId: 'child', model: 'mini' } } },
+    child.started('c1'), child.call('c1', response({ input: 80, output: 5 })));
+  const told = usage.take('root', own);
+  assert.equal(told.inputTokens, 30);
+  assert.deepEqual(told.breakdown.map(part => [part.model, part.at, part.inputTokens]), [['gpt-5.5', undefined, 0], ['mini', undefined, 30]]);
+  assert.deepEqual(summed(told.breakdown), four(told));
+});
+
 test('what a thread said before its parent told of it is counted at the time it said it', () => {
   const at = clock('2026-12-31T10:01:00Z'), usages = codexUsage({ now: at.now }), root = thread('r'), child = thread('c');
   usages.notice('r', root.started('t1'));

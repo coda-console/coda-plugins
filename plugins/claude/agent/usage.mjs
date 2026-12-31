@@ -14,12 +14,12 @@
 //   - A resumed one (session/load, or a query started again for another model's service) carries its transcript's totals in its
 //     first result. Those are the history, not the turn: they become the base, and that turn goes by the result's `usage` (the main
 //     loop of that turn alone) and what its subagents' responses said, in place of the difference. From the second result the
-//     differences hold again.
+//     differences hold again. A first result with no `modelUsage` leaves the base to the next.
 //   - /clear starts the counters again and says so (`conversation_reset`, its `trigger` `clear`) before its result: the base is
 //     nothing again, and what was heard since the last result, which none will say, is told as heard. Of the other triggers it is
 //     not known that they do, and a base let go wrongly would tell the whole history again: they change nothing here.
 //   - A counter that went down with none of that said is a reset too: the model's turn is what it says now.
-//   - A crash or startup failure says zeros with a subtype other than success: it says nothing, and the base stays as it was. What
+//   - A result whose counts are all zero (a crash, a startup failure) says nothing, and the base stays as it was. What
 //     the responses heard say is told for it, and taken off the next difference, which has it as well, whatever names they said.
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
@@ -30,9 +30,9 @@
 // else the usage is told by model alone.
 // What a prompt used is held from its results until it is answered (steering may take several results to answer one prompt), with its
 // error where it fails. What no prompt used (a turn Claude began on its own) is told in the report that ends what the turn handled
-// (waits.mjs), or, with none, in the next answer of any kind. A compaction Coda asked for moves the base and is not told, nor are its
+// (waits.mjs), or, with none, at once in one of its own (session.mjs tellUsage). A compaction Coda asked for moves the base and is not told, nor are its
 // responses (`forget`). A process that ends in a turn has no result: that turn is what its responses said (`known`), told on the
-// prompt it was running, or, with none, in a report of its own (session.mjs end).
+// prompt it was running, or, with none, in such a report.
 const FIELDS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const total = counts => FIELDS.reduce((sum, field) => sum + (counts[field] ?? 0), 0);
@@ -103,16 +103,18 @@ function allot(rows, samples, known) {
   for (const { of, samples } of [...named.values()].sort((a, b) => a.of.length - b.of.length)) share(of, samples);
   share(rows, others);
 }
-// `samples` parted between `rows` by what each has left, count by count; what does not divide is left of no time.
+// `samples` parted between `rows`, ten minutes by ten minutes, by what each has left then, count by count and to the last token.
 function share(rows, samples) {
   if (!rows.length || !samples.length) return;
-  const room = rows.map(({ left }) => left), all = room.reduce(plus), cells = spread(all, samples);
-  rows.forEach((row, i) => {
-    const part = new Map([...cells].map(([slot, { at, counts }]) => [slot, { at, counts: Object.fromEntries(FIELDS.map(field =>
-      [field, all[field] ? Number(BigInt(counts[field]) * BigInt(room[i][field]) / BigInt(all[field])) : 0])) }]));
-    row.cells = joined(row.cells, part);
-    row.left = [...part.values()].reduce((left, { counts }) => less(left, counts), row.left);
-  });
+  for (const [slot, { at, counts }] of spread(rows.map(({ left }) => left).reduce(plus), samples)) {
+    const parts = rows.map(() => ({ ...zero }));
+    for (const field of FIELDS) {
+      const all = rows.reduce((sum, { left }) => sum + left[field], 0);
+      let room = 0, given = 0;
+      if (all) rows.forEach(({ left }, i) => { room += left[field]; const upTo = Number(BigInt(counts[field]) * BigInt(room) / BigInt(all)); parts[i][field] = upTo - given; given = upTo; });
+    }
+    rows.forEach((row, i) => { row.cells = joined(row.cells, new Map([[slot, { at, counts: parts[i] }]])); row.left = less(row.left, parts[i]); });
+  }
 }
 
 // What was used, by model (its `label`: `served` for the model the SDK says ran, else the SDK's own name as `model`; on a service the
@@ -173,16 +175,16 @@ const joined = (a, b) => {
 const TOLD_LIMIT = 512;
 export class PromptUsage {
   // `held`: what the prompt going used; `late`: what no prompt used and no report has told yet. `messages`: the responses heard, by
-  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ran`: the
-  // names of those this query used; `ahead`: what was told of a model before its result said it.
+  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ahead`: what
+  // was told of a model before its result said it.
   base = new Map(); held = new Spent(); late = new Spent(); requested = null; query = 0;
-  messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map();
+  messages = new Map(); streaming = new Map(); names = new Map(); ahead = new Map();
   constructor({ now = Date.now } = {}) { this.now = now; }
   // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: the
   // `{ service, asked }` of the model service it runs on (`{}` for a service whose address gives no reference), null on Claude's own models.
   restarted(resumed, requested = null) {
     this.base = resumed ? null : new Map(); this.requested = requested; this.query++;
-    this.drop(); this.forget(); this.names.clear(); this.ran.clear(); this.ahead.clear();
+    this.drop(); this.forget(); this.names.clear(); this.ahead.clear();
   }
   // A message of the SDK's (never throws): a model response's usage, as its stream and its complete form say it. Its form comes once
   // for each block, the last the whole; the stream's end has its final counts, which stand over those (Claude Code reads them so too:
@@ -250,7 +252,7 @@ export class PromptUsage {
     const spent = new Spent(), samples = this.samples();
     try {
       const entries = Object.entries(m.modelUsage ?? {}).map(([key, usage]) => ({ key, usage, counts: fromModelUsage(usage) })).filter(entry => entry.counts);
-      if (m.subtype !== 'success' && entries.every(entry => none(entry.counts))) {
+      if ((entries.length || m.subtype !== 'success') && entries.every(entry => none(entry.counts))) {
         for (const { model, counts } of samples) this.ahead.set(bare(model), plus(this.ahead.get(bare(model)) ?? zero, counts));
         return this.told(samples, asked, confirmed);
       }
@@ -260,7 +262,7 @@ export class PromptUsage {
       const is = names => entry => named(entry) && [entry.key, named(entry)].some(name => names.map(bare).includes(bare(name)));
       const mainOf = entries => !this.requested && typeof asked === 'string' && asked ? entries.find(is([asked])) ?? entries.find(is([...confirmed])) : undefined;
       if (this.base === null) {
-        this.base = new Map(entries.map(entry => [entry.key, entry.counts])); this.ahead.clear();
+        if (entries.length) { this.base = new Map(entries.map(entry => [entry.key, entry.counts])); this.ahead.clear(); }
         const main = samples.filter(({ parent }) => !parent), rest = samples.filter(({ parent }) => parent);
         const counts = fromApiUsage(m.usage) ?? (main.length ? main.map(({ counts }) => counts).reduce(plus) : null);
         if (counts) {
@@ -291,16 +293,15 @@ export class PromptUsage {
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
-      // A model service may answer under the name of a model that only the session's history has, which it is not.
-      allot([...rows.values()], samples, name => (this.requested ? this.ran : this.names).has(name));
-      for (const { names } of rows.values()) for (const name of names) this.ran.add(name);
+      // The name a model service answers under says nothing of the models of before.
+      allot([...rows.values()], samples, name => !this.requested && this.names.has(name));
       for (const { label, used, cells } of rows.values()) spent.addModel(label, used, cells, this.query);
     } catch {}
     return spent;
   }
   // The turn of a prompt of Coda's used this; told when the prompt is answered.
   hold(spent) { this.held.merge(spent); }
-  // No prompt of Coda's used this: told in the next report or answer there is.
+  // No prompt of Coda's used this: told in the next report, or answer, there is.
   defer(spent) { this.late.merge(spent); }
   // The prompt ended with no answer to tell what it used in: the next does.
   release() { this.defer(this.held); this.drop(); }

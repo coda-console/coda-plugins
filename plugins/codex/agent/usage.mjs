@@ -10,6 +10,7 @@
 // codex-acp's `thread/resume` replays (below), adds nothing twice. What is counted is held until a prompt is answered and told then,
 // so a subagent still running when its parent's turn is answered is told by the answer that comes after it. An answer that is an error
 // (`failed`, and `ended` as the Codex process ends) tells it too, in its data's `_meta.coda.usage`: what cannot be told so is held on.
+// As the process ends with no prompt waiting, it is told in a report of its own (waits.mjs fail).
 // Each increase is of the ten minutes (UTC) it was told in. Where all of an answer's is of the ten minutes it is answered in, it is told
 // as one count; else the breakdown tells each model's of each ten minutes, with the time (`at`) and the model as the one asked for.
 //   - Codex may start a subagent's turn before the parent tells of the subagent (its thread ID), when the subagent has no handler yet and
@@ -81,10 +82,8 @@ export class SessionUsage {
     const named = [...buckets.values()], parts = named.map(({ value }) => told(value));
     // Where Codex tells more cached than input, a part would be below 0 and is told as 0: what it lacks is taken off the others, for
     // the parts to be the total.
-    if (timed) {
-      let lack = named.reduce((sum, { value }) => sum + Math.max(0, -input(value)), 0);
-      for (const part of parts) { const less = Math.min(lack, part.inputTokens); part.inputTokens -= less; lack -= less; }
-    }
+    let lack = named.reduce((sum, { value }) => sum + Math.max(0, -input(value)), 0);
+    for (const part of parts) { const less = Math.min(lack, part.inputTokens); part.inputTokens -= less; lack -= less; }
     const breakdown = (timed || named.length > 1) && named.every(({ label }) => label)
       ? named.map(({ label, at }, i) => ({ ...label, ...(timed ? { at: new Date(at).toISOString() } : {}), ...parts[i] })).filter(part => !timed || Object.keys(four).some(field => part[field] > 0)) : [];
     this.spent = new Map();

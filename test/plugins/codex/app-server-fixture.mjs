@@ -229,6 +229,18 @@ process.stdin.on('data', chunk => {
       send(told(3));
       send({ method: 'turn/completed', params: { threadId: child, turn: { ...childTurn, status: 'completed' } } });
     }
+    // A subagent that has another turn after its parent's: it tells its count once that is answered, and then the app-server ends.
+    if (input.includes('late children')) {
+      const child = 'late-child', childTurn = { id: `child-${turn.id}`, items: [], status: 'inProgress', error: null };
+      send({ method: 'item/started', params: { threadId: thread.id, turnId: turn.id, item: { type: 'subAgentActivity', id: 'activity-1', agentThreadId: child, agentPath: '/root/late_check', kind: 'started' } } });
+      for (const [method, status] of [['turn/started', 'inProgress'], ['turn/completed', 'completed']]) send({ method, params: { threadId: child, turn: { ...childTurn, status } } });
+      setTimeout(() => {
+        childTurn.id += '-again';
+        send({ method: 'turn/started', params: { threadId: child, turn: childTurn } });
+        send({ method: 'thread/tokenUsage/updated', params: { threadId: child, turnId: childTurn.id, tokenUsage: { last: count, total: count, modelContextWindow: 1000 } } });
+        setTimeout(() => process.exit(7), 200);
+      }, 200);
+    }
     // The checker's question about the session instructions, answered from the developer instructions as a model would.
     if (input.includes('What is the Coda check word?')) {
       const word = /reply with exactly (\S+) and nothing else/.exec(instructions)?.[1] ?? '不知道';

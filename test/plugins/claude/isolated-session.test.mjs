@@ -553,6 +553,22 @@ test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s
   }
 });
 
+test('an isolated session whose CLI ends at rest tells at once what a subagent used since the last answer', { timeout: 5000 }, async t => {
+  const { session, launches, turn, notifications } = await isolatedSession(t), [{ query }] = launches;
+  query.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' });
+  query.emit({ type: 'assistant', parent_tool_use_id: 'call', message: { id: 'a', model: 'm', content: [], usage: { input_tokens: 6, output_tokens: 1 } } });
+  query.system('task_notification', { task_id: 'agent', status: 'completed' });
+  query.system('session_state_changed', { state: 'idle' });
+  await until(t, () => session.resting && session.usage.messages.has('a'));
+  query.close();
+  await until(t, () => session.phase === 'sleeping');
+  assert.deepEqual(notifications.filter(({ params }) => params.usage).map(({ method, params: { state, usage } }) => [method, state, usage.totalTokens]), [['_coda/wait', 'done', 7]]);
+  const next = turn('manual');
+  await until(t, () => launches[1]?.query.inputId);
+  launches[1].query.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', user_message_uuids: [launches[1].query.inputId], usage: { input_tokens: 4, output_tokens: 1 }, modelUsage: { m: { inputTokens: 900, outputTokens: 90 } }, total_cost_usd: 0 });
+  assert.equal((await next).usage.totalTokens, 5);
+});
+
 test('asked by Coda, an isolated session compacts in the CLI it has, what is given meanwhile coming after', { timeout: 5000 }, async t => {
   const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
   const [{ query }] = launches;
