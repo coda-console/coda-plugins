@@ -1459,9 +1459,9 @@ test('a service that counts a response only at its end has that count told, turn
   assert.equal((await turn({ input_tokens: 100 }, { input_tokens: 900 }))[0], 100);
 });
 
-test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says neither', async t => {
+test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says the session\'s model alone', async t => {
   const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
-  for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', {}]]) {
+  for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', { asked: 'magpie/anthropic/fake/alpha' }]]) {
     const service = await modelService(t, { path });
     const c = await setup(t, { env: service.env });
     await c.open();
@@ -1504,7 +1504,7 @@ test('a turn stopped while the session moves to the service\'s query ends cancel
   assert.deepEqual((await stopped).result, { stopReason: 'cancelled' });
   assert.equal(c.said().includes('hello'), false, 'the input of a stopped turn is not given');
   // The next turn runs on the service's query, as chosen (its transcript was resumed: the main loop's usage says what it used).
-  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0 } });
+  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0, asked: 'magpie/anthropic/fake/alpha' } });
   assert.equal(queries.get(c.sessionId).options.model, 'fake/alpha');
 });
 

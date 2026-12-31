@@ -12,7 +12,8 @@
 // (`failed`, and `ended` as the Codex process ends) tells it too, in its data's `_meta.coda.usage`: what cannot be told so is held on.
 // As the process ends with no prompt waiting, it is told in a report of its own (waits.mjs fail).
 // Each increase is of the ten minutes (UTC) it was told in. Where all of an answer's is of the ten minutes it is answered in, it is told
-// as one count; else the breakdown tells each model's of each ten minutes, with the time (`at`) and the model as the one asked for.
+// as one count; else the breakdown tells each model's of each ten minutes, with the time (`at`) and the model as the one asked for: the
+// session's as Coda has it where its service is not known, the row Coda counts a total alone on.
 //   - Codex may start a subagent's turn before the parent tells of the subagent (its thread ID), when the subagent has no handler yet and
 //     the client drops what it says. The turn's start and its count are kept (the first and the latest of them, which is all the increase
 //     needs) until the parent tells of the thread, and counted then, in the session that tells of it; one never told of is never counted
@@ -63,19 +64,20 @@ export class SessionUsage {
     slots.set(slot, { at, value: sum(slots.get(slot)?.value ?? counts(), increase) });
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
-  // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known.
-  take(rootThreadId, own) {
+  // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
+  // model as Coda has it, with times alone.
+  take(rootThreadId, own, chosen) {
     const spent = [...this.spent].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
     if (!spent.length) return null;
     const now = slotOf(this.now()), timed = spent.some(({ slot }) => slot !== now);
     const all = spent.map(({ value }) => value).reduce(sum), four = told(all);
-    const ownModel = own?.asked ?? own?.model, buckets = new Map();
+    const ownModel = own?.asked ?? own?.model ?? (timed ? chosen : null), buckets = new Map();
     // Usage by model, where a subagent runs on another model than its parent: each bucket needs a name to be told, as the parent's
     // is known, and a subagent's is on the parent's service when the parent is on one (a thread runs on one provider). With times,
     // Codex's own models are told as asked: the row Coda counts the turn on (its `countUsage`), so that its tokens and turns stay one row.
     for (const { threadId, slot, at, value } of spent) {
       const asked = threadId === rootThreadId ? ownModel : this.models.get(threadId) ?? ownModel;
-      const label = !own ? null : own.service ? { service: own.service, asked } : timed ? { asked } : { model: asked };
+      const label = !ownModel ? null : own?.service ? { service: own.service, asked } : timed ? { asked } : { model: asked };
       const key = JSON.stringify([label, timed ? slot : null]), before = buckets.get(key);
       buckets.set(key, { label, at: Math.max(at, before?.at ?? at), value: before ? sum(before.value, value) : value });
     }
@@ -100,7 +102,7 @@ export function codexUsage({ now = Date.now } = {}) {
   const safely = (work, fallback = null) => { try { return work(); } catch (error) { process.stderr.write(`Codex 用量统计出错：${error.message}\n`); return fallback; } };
   const take = sessionState => {
     const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
-    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null));
+    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model);
   };
   return {
     notice: (rootThreadId, notification) => safely(() => of(rootThreadId).notice(notification)),

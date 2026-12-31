@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { servedCodexModels } from '../../../plugins/codex/agent/providers.mjs';
+import { servedCodexModels, services } from '../../../plugins/codex/agent/providers.mjs';
 import { SessionUsage, codexUsage, countedCodexUsage, usage as sessions } from '../../../plugins/codex/agent/usage.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
@@ -192,7 +192,7 @@ test('what was used before the ten minutes it is told in is told with its time t
   assert.deepEqual(slots(usage.take('root', own).breakdown), [['gpt-5.5', '2026-12-31T10:1', 40, 4]]);
 });
 
-test('over several ten minutes a subagent on another model is told apart, each part on the service when there is one; an unknown model tells the total alone', () => {
+test('over several ten minutes a subagent on another model is told apart, each part on the service when there is one', () => {
   const run = parent => {
     const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root'), child = thread('child');
     feed(usage, root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), { method: 'item/started', params: { threadId: 'root', item: { type: 'subAgentActivity', agentThreadId: 'child', model: 'mini' } } }, child.started('c1'));
@@ -202,8 +202,21 @@ test('over several ten minutes a subagent on another model is told apart, each p
   assert.deepEqual(slots(run(own).breakdown), [['gpt-5.5', '2026-12-31T10:0', 100, 10], ['gpt-5.5', '2026-12-31T10:1', 7, 3], ['mini', '2026-12-31T10:1', 40, 4]]);
   const service = { service: 'coda://openai-responses/6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13', asked: 'group/ds-flash' };
   assert.deepEqual(run(service).breakdown.map(({ service, asked }) => [service, asked]), [[service.service, 'group/ds-flash'], [service.service, 'group/ds-flash'], [service.service, 'mini']]);
-  const unknown = run(null);
-  assert.deepEqual([unknown.totalTokens, unknown.breakdown], [164, undefined]);
+});
+
+test('over several ten minutes a service\'s model with no service bound (`/review`, an address of another shape) is told as the session\'s model asked, a subagent\'s own as its own', t => {
+  services.models.push({ id: 'magpie/responses/ds-flash', model: 'ds-flash', codaService: 'magpie/responses' }); t.after(() => services.models.pop());
+  const at = clock('2026-12-31T10:01:00Z'), usages = codexUsage({ now: at.now }), state = { sessionId: 'r', codaModel: 'magpie/responses/ds-flash[high]', codaRequested: null };
+  const root = thread('r'), child = thread('child'), other = thread('other'), hear = (...events) => events.forEach(event => usages.notice('r', event));
+  const spawn = (id, model) => ({ method: 'item/started', params: { threadId: 'r', item: { type: 'subAgentActivity', agentThreadId: id, model } } });
+  hear(root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), spawn('child', 'mini'), child.started('c1'), spawn('other', null), other.started('o1'));
+  at.set('2026-12-31T10:11:00Z'); hear(child.call('c1', response({ input: 40, output: 4 })), other.call('o1', response({ input: 7, output: 3 })));
+  const told = usages.take(state), part = (asked, inputTokens, outputTokens) => ({ asked, inputTokens, outputTokens, cachedReadTokens: 0, cachedWriteTokens: 0 });
+  assert.deepEqual([told.totalTokens, told.service, told.asked], [164, undefined, undefined]);
+  assert.deepEqual(told.breakdown.map(({ at, ...part }) => [at.slice(11, 15), part]), [['10:0', part('magpie/responses/ds-flash', 100, 10)], ['10:1', part('mini', 40, 4)], ['10:1', part('magpie/responses/ds-flash', 7, 3)]]);
+  // In the ten minutes it is told in, the total alone as before.
+  hear(root.call('t1', response({ input: 5, output: 1 })), child.call('c1', response({ input: 2, output: 1 })));
+  assert.deepEqual(usages.take(state), { totalTokens: 9, inputTokens: 7, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 });
 });
 
 test('parts add up to the turn\'s total, none below 0, where Codex tells more cached than input', () => {

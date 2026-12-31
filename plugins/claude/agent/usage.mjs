@@ -24,7 +24,7 @@
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
 // what they do not cover (a request of Claude Code's own) is of no time, which Coda counts as the turn ends. A response's input was
-// used as it began and its output as it ended. It is the model's of its name alone; one under no model's name (a model service's
+// used as it began, and its output as it grew. It is the model's of its name alone; one under no model's name (a model service's
 // subagent answers under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the
 // difference are brought down to it. A part has a time (`at`) only where some of what is told was used in other ten minutes than it is told in;
 // else the usage is told by model alone.
@@ -138,9 +138,10 @@ class Spent {
     this.parted ||= other.parted;
     return this;
   }
-  // `usage` for the response, or nothing where no token was used, told at `now`. `requested`: the `{ service, asked }` of the model
-  // service the query (`query`) runs on (`{}` for a service without a reference, null on Claude's own), told at the top level.
-  report(requested, now, query) {
+  // `usage` for the response, or nothing where no token was used, told at `now`. `requested`: the model asked where the query (`query`)
+  // runs on a model service (restarted), null on Claude's own, told at the top level. `chosen`: the session's model as Coda has it,
+  // which what has times and no label is told as asked on: Coda counts the turn, and a total alone, on that row.
+  report(requested, now, query, chosen) {
     const models = [...this.models.values()].filter(({ counts }) => !none(counts)), loose = this.loose && !none(this.loose.counts) ? this.loose : null;
     const all = [...models, ...(loose ? [loose] : [])];
     if (!all.length) return {};
@@ -149,10 +150,11 @@ class Spent {
       ...(sum.cachedReadTokens === null ? {} : { cachedReadTokens: sum.cachedReadTokens }),
       ...(sum.cachedWriteTokens === null ? {} : { cachedWriteTokens: sum.cachedWriteTokens }), ...requested };
     const timed = all.some(({ cells }) => [...cells].some(([slot, { counts }]) => slot !== slotOf(now) && !none(counts)));
+    if (timed && loose && !loose.label && (requested || chosen)) loose.label = requested ?? { asked: chosen };
     // The breakdown is all that Coda counts when it is there: one that leaves out a part is not told. A service's one model is no
     // breakdown (the SDK's name for it is only the name asked, not the model that ran), unless it has times, or is of a query before.
     const parted = timed || this.parted || all.some(each => each.query !== query && JSON.stringify(each.label) !== JSON.stringify(requested));
-    if (loose ? !parted || !loose.label : requested && models.length === 1 && (!parted || !Object.keys(requested).length)) return { usage };
+    if (loose ? !parted || !loose.label : requested && models.length === 1 && !parted) return { usage };
     const rows = new Spent();
     for (const { label, counts, cells } of all) rows.addModel(label, counts, cells);
     usage.breakdown = [...rows.models.values()].flatMap(({ label, counts, cells }) => {
@@ -176,14 +178,15 @@ const TOLD_LIMIT = 512;
 export class PromptUsage {
   // `held`: what the prompt going used; `late`: what no prompt used and no report has told yet. `messages`: the responses heard, by
   // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ran`: those
-  // the query used; `ahead`: what was told of a model before its result said it.
-  base = new Map(); held = new Spent(); late = new Spent(); requested = null; query = 0;
+  // the query used; `ahead`: what was told of a model before its result said it; `chosen`: the session's model as last given.
+  base = new Map(); held = new Spent(); late = new Spent(); requested = null; askedAs = null; chosen = null; query = 0;
   messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map();
   constructor({ now = Date.now } = {}) { this.now = now; }
-  // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: the
-  // `{ service, asked }` of the model service it runs on (`{}` for a service whose address gives no reference), null on Claude's own models.
-  restarted(resumed, requested = null) {
-    this.base = resumed ? null : new Map(); this.requested = requested; this.query++;
+  // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: on a model
+  // service its `{ service, asked }` (`{ asked }` alone, the session's model as Coda has it, for one whose address gives no reference),
+  // null on Claude's own models; `askedAs`: the SDK's name for that model.
+  restarted(resumed, requested = null, askedAs = requested?.asked) {
+    this.base = resumed ? null : new Map(); this.requested = requested; this.askedAs = askedAs; this.query++;
     this.drop(); this.forget(); this.names.clear(); this.ran.clear(); this.ahead.clear();
   }
   // A message of the SDK's (never throws): a model response's usage, as its stream and its complete form say it. Its form comes once
@@ -198,27 +201,38 @@ export class PromptUsage {
       else if (m.type === 'stream_event' && event.type === 'message_delta') {
         const message = this.messages.get(this.streaming.get(parent)), counts = fromApiUsage(event.usage);
         if (!message || !counts) return;
-        const before = message.counts ?? zero;
-        const at = this.now(), output = count(event.usage.output_tokens);
-        Object.assign(message, { at, final: true, counts: { ...Object.fromEntries(FIELDS.map(field => [field, counts[field] || before[field]])), outputTokens: output ?? before.outputTokens } });
+        const before = message.counts;
+        this.grown(message, { ...Object.fromEntries(FIELDS.map(field => [field, counts[field] || before[field]])), outputTokens: count(event.usage.output_tokens) ?? before.outputTokens });
+        message.final = true;
       }
     } catch {}
   }
   sample(id, parent, { model, usage }) {
     if (typeof id !== 'string' || model === '<synthetic>') return;
-    const counts = fromApiUsage(usage), at = this.now(), before = this.messages.get(id);
-    if (before?.final) return;
-    this.messages.set(id, { parent, model: model ?? before?.model, began: before?.began ?? at, at, final: false, counts: counts ? { ...counts, cachedReadTokens: counts.cachedReadTokens ?? 0, cachedWriteTokens: counts.cachedWriteTokens ?? 0 } : before?.counts ?? null, told: before?.told ?? null });
+    const counts = fromApiUsage(usage), message = this.messages.get(id) ?? { parent, began: this.now(), outputs: new Map(), final: false, counts: zero, told: zero };
+    if (message.final) return;
+    message.model = model ?? message.model;
+    if (counts) this.grown(message, { ...counts, cachedReadTokens: counts.cachedReadTokens ?? 0, cachedWriteTokens: counts.cachedWriteTokens ?? 0 });
+    this.messages.set(id, message);
   }
-  // The responses heard and not told yet, taken: each counts from here only what it says more. One over the end of a ten minutes is
-  // two: its input as it was first heard, whatever put that right since, and its output as it was last.
+  // The response says `counts` now; `outputs`: the output it had said by the end of each ten minutes since it was last told of.
+  grown(message, counts) {
+    const at = this.now();
+    message.counts = counts; message.outputs.set(slotOf(at), { at, output: counts.outputTokens });
+  }
+  // The responses heard and not told yet, taken: each counts from here only what it says more. Its input is of when it was first
+  // heard, whatever put that right since, and its output of each ten minutes it grew in, to what it said last at most.
   samples() {
     const samples = [];
     for (const [id, message] of this.messages) {
-      const { parent, model, began, at, counts, told } = message, more = counts && less(counts, told ?? zero);
-      const parts = !more ? [] : slotOf(began) === slotOf(at) ? [[at, more]] : [[began, { ...more, outputTokens: 0 }], [at, { ...zero, outputTokens: more.outputTokens }]];
-      for (const [at, counts] of parts) if (!none(counts)) samples.push({ parent, model, at, counts });
-      message.told = counts;
+      const { parent, model, began, outputs, counts, told } = message, parts = new Map([[slotOf(began), { at: began, counts: { ...less(counts, told), outputTokens: 0 } }]]);
+      let said = told.outputTokens;
+      for (const [slot, { at, output }] of outputs) {
+        const upTo = Math.max(said, Math.min(output, counts.outputTokens));
+        parts.set(slot, { at, counts: { ...(parts.get(slot)?.counts ?? zero), outputTokens: upTo - said } }); said = upTo;
+      }
+      for (const { at, counts } of parts.values()) if (!none(counts)) samples.push({ parent, model, at, counts });
+      message.told = counts; outputs.clear();
       if (this.messages.size > TOLD_LIMIT && ![...this.streaming.values()].includes(id)) this.messages.delete(id);
     }
     return samples;
@@ -228,7 +242,7 @@ export class PromptUsage {
   // What a response of `model` is told as, null where it has no name to be told by. `main`: of the main thread.
   labelOf({ model, main, asked, confirmed }) {
     const entry = this.names.get(bare(model));
-    if (this.requested) return entry && bare(entry.key) !== bare(this.requested.asked) ? { model: entry.key } : Object.keys(this.requested).length ? this.requested : null;
+    if (this.requested) return entry && bare(entry.key) !== bare(this.askedAs) ? { model: entry.key } : this.requested;
     if (entry && !entry.canonical) return { model: entry.key };
     const served = entry?.canonical ?? bare(model);
     if (typeof served !== 'string' || !served) return null;
@@ -237,7 +251,7 @@ export class PromptUsage {
   // What the responses heard say was used, where no result says it: as `measure`.
   known(asked = null, confirmed = []) { return this.told(this.samples(), asked, confirmed); }
   told(samples, asked, confirmed) {
-    const spent = new Spent();
+    const spent = new Spent(); this.chosen = asked ?? this.chosen;
     try {
       for (const { parent, model, at, counts } of samples) {
         const label = this.labelOf({ model, main: !parent, asked, confirmed }), cells = spread(counts, [{ at, counts }]);
@@ -249,7 +263,7 @@ export class PromptUsage {
   // What this result's turn used (never throws: the result is handled whatever this makes of it). `asked`: the model the turn ran as
   // chosen, on Claude's own models; `confirmed`: the models its main thread said it ran on (never a subagent's).
   measure(m, asked = null, confirmed = []) {
-    const spent = new Spent(), samples = this.samples();
+    const spent = new Spent(), samples = this.samples(); this.chosen = asked ?? this.chosen;
     try {
       const entries = Object.entries(m.modelUsage ?? {}).map(([key, usage]) => ({ key, usage, counts: fromModelUsage(usage) })).filter(entry => entry.counts);
       if ((entries.length || m.subtype !== 'success') && entries.every(entry => none(entry.counts))) {
@@ -289,14 +303,13 @@ export class PromptUsage {
       for (const entry of active) {
         const { key, used } = entry, canonical = named(entry);
         // A service's model is told by the name the SDK has it asked as, which is no model that ran; Claude's own by the canonical one.
-        const label = !canonical ? this.requested && key === this.requested.asked ? this.requested : { model: key } : main && canonical === named(main) ? { asked, served: canonical } : { served: canonical };
+        const label = !canonical ? this.requested && key === this.askedAs ? this.requested : { model: key } : main && canonical === named(main) ? { asked, served: canonical } : { served: canonical };
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
       // On a model service the main thread's responses are the model asked's, whatever upstream name they go by; a subagent's name is
       // a known one only where this query used that model.
-      const chosen = this.requested?.asked;
-      allot([...rows.values()], chosen ? samples.map(sample => sample.parent ? sample : { ...sample, model: chosen }) : samples, name => (this.requested ? this.ran : this.names).has(name));
+      allot([...rows.values()], this.requested ? samples.map(sample => sample.parent ? sample : { ...sample, model: this.askedAs }) : samples, name => (this.requested ? this.ran : this.names).has(name));
       for (const { label, used, cells } of rows.values()) spent.addModel(label, used, cells, this.query);
     } catch {}
     return spent;
@@ -311,7 +324,7 @@ export class PromptUsage {
   // stays for the next.
   take() {
     try {
-      const usage = new Spent().merge(this.held).merge(this.late).report(this.requested, this.now(), this.query);
+      const usage = new Spent().merge(this.held).merge(this.late).report(this.requested, this.now(), this.query, this.chosen);
       this.drop(); this.late = new Spent();
       return usage;
     } catch { return {}; }
@@ -319,7 +332,7 @@ export class PromptUsage {
   // What is late alone, for the report of a wait.
   takeLate() {
     try {
-      const { usage } = this.late.report(this.requested, this.now(), this.query);
+      const { usage } = this.late.report(this.requested, this.now(), this.query, this.chosen);
       this.late = new Spent();
       return usage;
     } catch { return undefined; }
