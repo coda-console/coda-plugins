@@ -531,7 +531,7 @@ test('an isolated session tells when a turn used what it did, a failed one in it
   assert.deepEqual((await next).usage, { totalTokens: 5, inputTokens: 4, outputTokens: 1 });
 });
 
-test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s own says again what it handles, with what that used, before it ends', { timeout: 5000 }, async t => {
+test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s own tells what that used, in a report that begins no wait, before it ends', { timeout: 5000 }, async t => {
   for (const isolated of [true, false]) {
     const directory = await mkdtemp(join(tmpdir(), 'claude-own-exit-')), fixture = fixtureSdk(), said = [], ended = Promise.withResolvers();
     let query;
@@ -547,7 +547,9 @@ test('a borrowed session, isolated or not, whose CLI ends in a turn of Claude\'s
     await until(t, () => session.usage.messages.has('a'));
     query.close();
     await ended.promise;
-    assert.deepEqual(said.slice(-3), [['bg', 'handling', undefined], ['bg', 'handling', 11], 'ended'], `isolated ${isolated}`);
+    const [handling, [waitId, ...told], last] = said.slice(-3);
+    assert.deepEqual([handling, told, last], [['bg', 'handling', undefined], ['done', 11], 'ended'], `isolated ${isolated}`);
+    assert.notEqual(waitId, 'bg');
   }
 });
 

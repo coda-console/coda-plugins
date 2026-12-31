@@ -225,7 +225,8 @@ export class ClaudeWaits {
     // outcome, and leave recurring wakeups scheduled. There may already be a turn-owned activity (hold).
     this.unclaimed = false;
     if (error && !this.own.size) this.hold();
-    const telling = this.telling(), used = wait => wait === telling ? { usage: usage() } : {};
+    const leaving = [...this.tasks.values(), ...this.crons.values(), ...this.own].filter(wait => wait.state === 'handling' && !wait.held);
+    const telling = leaving.find(wait => !wait.sessionId) ?? leaving[0], used = wait => wait === telling ? { usage: usage() } : {};
     for (const task of this.tasks.values()) if (task.state === 'handling') { this.report(task, task.final ?? 'done', used(task)); task.final = undefined; }
     for (const cron of this.crons.values()) if (cron.state === 'handling') this.rearm(cron, used(cron));
     for (const own of this.own) {
@@ -234,17 +235,6 @@ export class ClaudeWaits {
       this.keep(own, fields.detail);
     }
     this.own.clear();
-  }
-  // The one wait handled whose report tells what the turn used, the main session's first; none where no session of theirs is told.
-  telling() {
-    const handled = [...this.tasks.values(), ...this.crons.values(), ...this.own].filter(wait => wait.state === 'handling' && !wait.held);
-    return handled.find(wait => !wait.sessionId) ?? handled[0];
-  }
-  // The process ends in the turn that handles: how that came out is not known, and Coda, which sees the process gone, ends it as
-  // that. What the turn used is told on one of what it handles, still handled as it was.
-  interrupted(usage) {
-    const telling = this.telling(), used = telling && usage();
-    if (used) this.report(telling, 'handling', { usage: used });
   }
   // A wakeup handled: one that recurs waits for its next time, any other is done.
   rearm(cron, fields = {}) {

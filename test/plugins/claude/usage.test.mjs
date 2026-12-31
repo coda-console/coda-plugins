@@ -532,11 +532,32 @@ test('responses under no known name that say more than the results are brought d
     ['small', '10:0', 7, 0], ['small', '10:1', 2, 0], ['small', undefined, 1, 1]]);
 });
 
-test('what a named response says beyond its model is another\'s time, and no response is told for two models', () => {
-  // The service's names are crossed.
-  assert.deepEqual(two([['10:01', 'b', 100, 20], ['10:11', 'a', 10, 2]], { a: [100, 20], b: [10, 2] }, null), [['a', '10:0', 90, 18], ['a', '10:1', 10, 2], ['b', '10:0', 10, 2]]);
+test('what a named response says beyond its model is let go, never another\'s time, and no response is told for two models', () => {
+  assert.deepEqual(two([['10:01', 'a', 100, 20]], { a: [100, 10], b: [0, 10] }, null), [['a', '10:0', 100, 10], ['b', undefined, 0, 10]]);
+  // Beside one under no name, which is of what is left alone.
+  assert.deepEqual(two([['10:01', 'a', 100, 20], ['10:11', 'z', 0, 6]], { a: [100, 10], b: [0, 10] }, null), [['a', '10:0', 100, 10], ['b', '10:1', 0, 6], ['b', undefined, 0, 4]]);
   // Two rows go by one name but for its window.
   assert.deepEqual(two([['10:01', 'm', 60, 6]], { m: [60, 6], 'm[1m]': [60, 6] }, null), [['m', '10:0', 30, 3], ['m', undefined, 30, 3], ['m[1m]', '10:0', 30, 3], ['m[1m]', undefined, 30, 3]]);
+});
+
+test('a response under the name of a model that used nothing this turn is not the one model\'s that did', () => {
+  for (const requested of [null, service]) {
+    const { at, usage } = fresh('2026-12-31T10:01:00Z', false, requested), main = requested ? service.asked : 'a';
+    told(usage, result({ [main]: model(10, 1), b: model(10, 1) }));
+    usage.heard(answer('late', 'b', api(40, 4), 'tool'));
+    at.set('2026-12-31T10:21:00Z');
+    assert.deepEqual(top(told(usage, result({ [main]: model(60, 6), b: model(10, 1) })).usage), { inputTokens: 50, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    usage.heard(answer('later', 'b', api(40, 4), 'tool')); at.set('2026-12-31T10:41:00Z');
+    assert.equal(told(usage, result({ [main]: model(110, 11), b: model(10, 1) })).usage.breakdown?.some(part => part.at), requested ? undefined : false, 'none of the times');
+  }
+});
+
+test('a service that answers under the name of a model of the session\'s history has its times all the same', () => {
+  const { at, usage } = fresh('2026-12-31T10:01:00Z', true, service), history = { 'claude-opus-x': model(9000, 900) };
+  told(usage, result({ ...history, [service.asked]: model(10, 1) }, { usage: api(10, 1) }));
+  usage.heard(answer('a', 'claude-opus-x', api(40, 4)));
+  at.set('2026-12-31T10:21:00Z');
+  assert.deepEqual(slots(told(usage, result({ ...history, [service.asked]: model(50, 5) })).usage), [[service.asked, '10:0', 40, 4]]);
 });
 
 test('a response over a ten minutes\' end, or a day\'s, has its input where it began and its output where it ended', () => {
@@ -756,52 +777,90 @@ test('Claude Code ending in a turn tells what the responses heard say, on the pr
   assert.deepEqual(queued.data._meta.coda, { failure: { kind: 'session_ended', input: 'not_accepted' } });
 });
 
-// What was said of the waits from `from` on: the wait, its state, its session where that is a subagent's, and what it was told used.
-const since = (c, from) => c.waits.slice(from).map(({ waitId, state, sessionId, usage, ...rest }) => [waitId, state, sessionId === c.s.sessionId ? 'main' : sessionId, usage?.totalTokens, Object.keys(rest).length]);
-const gone = c => { const from = c.waits.length; c.s.end(c.query, new Error('gone')); return since(c, from); };
+// What is said of waits as Claude Code ends: each report's state and session, what it was told used, and what else it says. Its wait is one
+// never told of before.
+const gone = (c, end = () => c.s.end(c.query, new Error('gone'))) => {
+  const from = c.waits.length, before = new Set(c.waits.map(wait => wait.waitId));
+  end();
+  return c.waits.slice(from).map(({ waitId, state, sessionId, usage, ...rest }) => {
+    assert.ok(waitId && !before.has(waitId), 'a wait of its own');
+    return [state, sessionId === c.s.sessionId ? 'main' : sessionId, usage?.totalTokens, Object.keys(rest).length];
+  });
+};
 const background = (c, id, more) => [c.system('task_started', { task_id: id, task_type: 'local_bash', is_backgrounded: true, ...more }), c.system('task_notification', { task_id: id, status: 'completed' })];
+const DONE = tokens => [['done', 'main', tokens, 0]];
 
-test('Claude Code ending in a turn of Claude\'s own says again what it handles, still handled, with what the turn used: once, the main session\'s first', async t => {
+test('Claude Code ending in a turn of Claude\'s own tells what it used once, in a report that begins no wait; what it handles is told nothing of it', async t => {
   const c = await timed(t);
   await c.say(c.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), ...background(c, 'below', { parent_task_id: 'agent' }), ...background(c, 'bg-1'), ...background(c, 'bg-2'),
     c.init(), answer('a', 'fixture-model-v1', api(100, 10)), answer('s', 'claude-haiku-x', api(40, 4), 'call'));
   assert.deepEqual(c.waits.filter(wait => wait.state === 'handling').map(wait => wait.waitId), ['below', 'bg-1', 'bg-2']);
   c.at.set('2026-12-31T10:12:00Z');
   await c.say(answer('b', 'fixture-model-v1', api(20, 5)));
-  assert.deepEqual(gone(c), [['bg-1', 'handling', 'main', 179, 0]]);
+  assert.deepEqual(gone(c), DONE(179));
   assert.deepEqual(byName(c.waits.at(-1).usage), [['claude-haiku-x', '10:0', 40, 4], ['fixture-model-v1', '10:0', 100, 10], ['fixture-model-v1', '10:1', 20, 5]]);
   assert.deepEqual(gone(c), []);
 });
 
-test('with only a subagent\'s wait handled it is told in that session; a turn told of by a wait of its own, on that', async t => {
-  const c = await timed(t);
-  await c.say(c.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), ...background(c, 'below', { parent_task_id: 'agent' }), c.init(), answer('a', 'fixture-model-v1', api(100, 10)));
-  assert.deepEqual(gone(c), [['below', 'handling', 'call', 110, 0]]);
-  const own = await timed(t);
-  await own.say(own.init(), { type: 'assistant', message: { id: 'said', model: 'fixture-model-v1', usage: api(7, 3), content: [{ type: 'text', text: '继续' }] } });
-  assert.deepEqual(gone(own), [['turn-1', 'handling', 'main', 10, 0]]);
+test('Claude Code ending where nothing is told of the turn going, or none goes, tells what was used all the same', async t => {
+  // A turn of Claude's own that has said nothing yet (unclaimed).
+  const unclaimed = await timed(t);
+  await unclaimed.say(unclaimed.init(), event({ type: 'message_start', message: { id: 'a', model: 'fixture-model-v1', usage: api(100, 1) } }));
+  assert.deepEqual([unclaimed.s.waits.unclaimed, unclaimed.waits], [true, []]);
+  assert.deepEqual(gone(unclaimed), DONE(101));
+  // One just opened.
+  const opening = await timed(t);
+  await opening.say(answer('s', 'fixture-model-v1', api(40, 4), 'call'), opening.init());
+  assert.ok(opening.s.opening);
+  assert.deepEqual(gone(opening), DONE(44));
+  // No turn: a subagent in the background goes on after the prompt that began it.
+  const after = await timed(t), turn = await manual(after.s);
+  await after.say(after.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }));
+  await turn.emit(result({ 'fixture-model-v1': model(10, 1) }, of(turn)));
+  assert.equal((await turn.pending).usage.totalTokens, 11);
+  await after.say(answer('s', 'fixture-model-v1', api(40, 4), 'call'));
+  assert.deepEqual(gone(after), DONE(44));
+  // A turn of Claude's own that ended with no report to tell it.
+  const late = await timed(t);
+  await late.say(late.init(), answer('a', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
+  assert.deepEqual(late.waits, []);
+  assert.deepEqual(gone(late), DONE(8));
 });
 
-test('a prompt that waits behind a turn of Claude\'s own is told nothing of it as Claude Code ends; one it was running is told its own, and no wait', async t => {
+test('a prompt that waits behind a turn of Claude\'s own is told nothing of it as Claude Code ends; one it was running is told all, and no report', async t => {
   const c = await timed(t);
   await c.say(...background(c, 'bg-1'), c.init(), answer('a', 'fixture-model-v1', api(100, 10)));
   const release = c.query.pause(), behind = ask(c.s, 'behind').then(() => assert.fail(), error => error);
-  assert.deepEqual(gone(c), [['bg-1', 'handling', 'main', 110, 0]]);
+  assert.deepEqual(gone(c), DONE(110));
   assert.equal(spent(await behind), undefined);
   release();
-  const other = await timed(t), turn = await manual(other.s), failed = turn.pending.then(() => assert.fail(), error => error);
-  await other.say(other.system('task_started', { task_id: 'bg-1', task_type: 'local_bash', is_backgrounded: true }), answer('a', 'fixture-model-v1', api(100, 10)));
+  const other = await timed(t);
+  await other.say(other.init(), answer('own', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
+  const turn = await manual(other.s), failed = turn.pending.then(() => assert.fail(), error => error);
+  await other.say(other.system('task_started', { task_id: 'agent', tool_use_id: 'call', task_type: 'local_agent' }), answer('a', 'fixture-model-v1', api(100, 10)), answer('s', 'fixture-model-v1', api(40, 4), 'call'));
   assert.deepEqual(gone(other), []);
-  assert.equal(spent(await failed).totalTokens, 110);
+  assert.equal(spent(await failed).totalTokens, 162);
 });
 
-test('Claude Code ending says nothing again of a wait where nothing was used, nor where none is handled', async t => {
-  const c = await timed(t);
-  await c.say(...background(c, 'bg-1'), c.init());
-  assert.deepEqual(gone(c), []);
-  const waiting = await timed(t);
-  await waiting.say(waiting.system('task_started', { task_id: 'bg-1', task_type: 'local_bash', is_backgrounded: true }), waiting.init(), answer('a', 'fixture-model-v1', api(100, 10)));
-  assert.deepEqual(gone(waiting), []);
+test('Claude Code ending tells nothing where nothing was used, where Coda closed it, nor of a compaction going, but what came before that', async t => {
+  const none = await timed(t);
+  await none.say(...background(none, 'bg-1'), none.init());
+  assert.deepEqual(gone(none), []);
+  const closed = await timed(t);
+  await closed.say(...background(closed, 'bg-1'), closed.init(), answer('a', 'fixture-model-v1', api(100, 10)));
+  const from = closed.waits.length;
+  await closed.s.close();
+  assert.equal(closed.waits.length, from);
+  for (const before of [false, true]) {
+    const c = await timed(t);
+    if (before) await c.say(c.init(), answer('own', 'fixture-model-v1', api(7, 1)), result({ 'fixture-model-v1': model(7, 1) }));
+    c.query.compactManual = true;
+    const compacted = c.s.compact({ sessionId: c.s.sessionId });
+    await until(() => c.query.inputId === c.s.compacting?.id);
+    await c.say(answer('a', 'fixture-model-v1', api(9000, 900)));
+    assert.deepEqual(gone(c), before ? DONE(8) : [], `before ${before}`);
+    assert.equal((await compacted).compacted, false);
+  }
 });
 
 test('a compaction Coda asked for tells nothing of what it used, nor does the turn after it', async t => {

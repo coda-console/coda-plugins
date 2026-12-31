@@ -24,15 +24,15 @@
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
 // what they do not cover (a request of Claude Code's own) is of no time, which Coda counts as the turn ends. A response's input was
-// used as it began and its output as it ended. It is the model's of its name; one under none of the names (a model service answers
-// under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the difference
-// are brought down to it. A part has a time (`at`) only where some of what is told was used in other ten minutes than it is told in;
+// used as it began and its output as it ended. It is the model's of its name alone; one under no model's name (a model service
+// answers under its upstream's) is parted between the models by what each has left (`allot`). Responses that say more than the
+// difference are brought down to it. A part has a time (`at`) only where some of what is told was used in other ten minutes than it is told in;
 // else the usage is told by model alone.
 // What a prompt used is held from its results until it is answered (steering may take several results to answer one prompt), with its
 // error where it fails. What no prompt used (a turn Claude began on its own) is told in the report that ends what the turn handled
 // (waits.mjs), or, with none, in the next answer of any kind. A compaction Coda asked for moves the base and is not told, nor are its
 // responses (`forget`). A process that ends in a turn has no result: that turn is what its responses said (`known`), told on the
-// prompt it was running or on a wait it handled.
+// prompt it was running, or, with none, in a report of its own (session.mjs end).
 const FIELDS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const total = counts => FIELDS.reduce((sum, field) => sum + (counts[field] ?? 0), 0);
@@ -88,26 +88,24 @@ function spread(counts, samples) {
   return new Map(cells);
 }
 
-// The responses given to the models they are of, as each one's `cells`. `rows`: the models, `{ used, names }`. A response is of the
-// models that go by its name, and of a lone model whatever its name; what those have no room for, and one under no model's name, are
-// of whichever has some left. No model comes to more than it used, and no response is given twice; whose a time was may be a
-// little off, the times in all are not.
-function allot(rows, samples) {
+// The responses given to the models they are of, as each one's `cells`. `rows`: the models used, `{ used, names }`. A response is of
+// the models that go by its name, which take of it what they have room for: the rest is let go, no other's, as is all of one whose
+// model (`known` by its name) used nothing. One under no model's name is of whichever has some left. No model comes to more than it
+// used, and no response is given twice.
+function allot(rows, samples, known) {
   for (const row of rows) Object.assign(row, { left: row.used, cells: new Map() });
   const named = new Map(), others = [];
   for (const sample of samples) {
-    const of = rows.filter(({ names }) => rows.length === 1 || sample.model && names.has(bare(sample.model)));
-    if (!of.length) { others.push(sample); continue; }
-    const key = of.map(row => rows.indexOf(row)).join();
-    (named.get(key) ?? named.set(key, { of, samples: [] }).get(key)).samples.push(sample);
+    const name = bare(sample.model), of = rows.filter(({ names }) => name && names.has(name)), key = of.map(row => rows.indexOf(row)).join();
+    if (of.length) (named.get(key) ?? named.set(key, { of, samples: [] }).get(key)).samples.push(sample);
+    else if (!known(name)) others.push(sample);
   }
-  for (const { of, samples } of [...named.values()].sort((a, b) => a.of.length - b.of.length)) others.push(...share(of, samples));
+  for (const { of, samples } of [...named.values()].sort((a, b) => a.of.length - b.of.length)) share(of, samples);
   share(rows, others);
 }
-// `samples` parted between `rows` by what each has left, count by count, what does not divide left of no time; answers what they
-// had no room for.
+// `samples` parted between `rows` by what each has left, count by count; what does not divide is left of no time.
 function share(rows, samples) {
-  if (!samples.length) return [];
+  if (!rows.length || !samples.length) return;
   const room = rows.map(({ left }) => left), all = room.reduce(plus), cells = spread(all, samples);
   rows.forEach((row, i) => {
     const part = new Map([...cells].map(([slot, { at, counts }]) => [slot, { at, counts: Object.fromEntries(FIELDS.map(field =>
@@ -115,9 +113,6 @@ function share(rows, samples) {
     row.cells = joined(row.cells, part);
     row.left = [...part.values()].reduce((left, { counts }) => less(left, counts), row.left);
   });
-  const over = new Map();
-  for (const { at, counts } of samples) { const slot = slotOf(at); over.set(slot, { at: Math.max(at, over.get(slot)?.at ?? at), counts: plus(over.get(slot)?.counts ?? zero, counts) }); }
-  return [...over].map(([slot, { at, counts }]) => ({ at, counts: less(counts, cells.get(slot).counts) })).filter(({ counts }) => !none(counts));
 }
 
 // What was used, by model (its `label`: `served` for the model the SDK says ran, else the SDK's own name as `model`; on a service the
@@ -178,16 +173,16 @@ const joined = (a, b) => {
 const TOLD_LIMIT = 512;
 export class PromptUsage {
   // `held`: what the prompt going used; `late`: what no prompt used and no report has told yet. `messages`: the responses heard, by
-  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ahead`: what
-  // was told of a model before its result said it.
+  // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ran`: the
+  // names of those this query used; `ahead`: what was told of a model before its result said it.
   base = new Map(); held = new Spent(); late = new Spent(); requested = null; query = 0;
-  messages = new Map(); streaming = new Map(); names = new Map(); ahead = new Map();
+  messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map();
   constructor({ now = Date.now } = {}) { this.now = now; }
   // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: the
   // `{ service, asked }` of the model service it runs on (`{}` for a service whose address gives no reference), null on Claude's own models.
   restarted(resumed, requested = null) {
     this.base = resumed ? null : new Map(); this.requested = requested; this.query++;
-    this.drop(); this.forget(); this.names.clear(); this.ahead.clear();
+    this.drop(); this.forget(); this.names.clear(); this.ran.clear(); this.ahead.clear();
   }
   // A message of the SDK's (never throws): a model response's usage, as its stream and its complete form say it. Its form comes once
   // for each block, the last the whole; the stream's end has its final counts, which stand over those (Claude Code reads them so too:
@@ -296,7 +291,9 @@ export class PromptUsage {
         const id = JSON.stringify(label), row = rows.get(id) ?? rows.set(id, { label, used: zero, names: new Set() }).get(id);
         row.used = plus(row.used, used); row.names.add(bare(key)).add(bare(canonical));
       }
-      allot([...rows.values()], samples);
+      // A model service may answer under the name of a model that only the session's history has, which it is not.
+      allot([...rows.values()], samples, name => (this.requested ? this.ran : this.names).has(name));
+      for (const { names } of rows.values()) for (const name of names) this.ran.add(name);
       for (const { label, used, cells } of rows.values()) spent.addModel(label, used, cells, this.query);
     } catch {}
     return spent;
