@@ -79,7 +79,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。下一条输入也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话不再重新生成。
 
-1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
+1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话另算：Linux 出借机上固定为客体的 `/bin/bash`；Mac 出借机上由运行器设成项目机的登录 shell，它不是 bash、zsh、sh 或没给时用 `/bin/sh`。见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.354 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台、shell 和系统版本。其中 Shell 一行跟着 `SHELL` 和 `CLAUDE_CODE_SHELL` 变；Platform 和 OS Version 用自定义系统提示、`--exclude-dynamic-system-prompt-sections`、`CLAUDE_CODE_DISABLE_ATTACHMENTS`、`CLAUDE_CODE_HOST_PLATFORM`、`CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT` 都改不了，也去不掉。改写这段说明的宿主选项 `toolsMachine` 这个名字仍在 CLI 程序里，SDK 类型到 0.3.358 都没有它。唯一能整段关掉它的是 `--bare`，但该模式不读原生登录，借用无法使用。所以拿到项目机信息时，插件在系统提示里另起一行写明：「Claude Code 自己写的环境说明里，Platform、Shell 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。」不经 Nocturne 且项目机给了登录 shell 时，CLI 的 `SHELL` 就是它，这句不提 Shell；项目机没给时，CLI 报的仍是出借机的 shell，这句照样提到 Shell。官方开放入口后删掉这句。本机原生会话、封装会话和旧好友流借用不受影响。
 
 ### 隔离借用的压缩
 
@@ -118,7 +118,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，以裸名 `zsh` 启动时，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
 
-- 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。
+- 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。以上是 Linux 出借机的情况。Mac 出借机上，运行器把 `SHELL` 换成项目机的登录 shell，没写进规则的程序也默认转到项目机，所以这两次探测在项目机上执行。
 - 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <临时目录里的文件>`，临时目录在客体私有 HOME 里时项目机上没有这个路径，在项目机上时也用不着写。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
@@ -195,7 +195,7 @@ Mac 上只有项目机声明了 `git` 时，预检才会多读一次运行器的
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`，看得到整台项目机时换成 `sessionTmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
-- `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
+- `SHELL` 固定写 `/bin/bash`，Mac 出借机的运行器会换成项目机的登录 shell。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/skills`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
 - `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell；git 由项目机运行时不去掉，见上文「客体的 `git`」）。客体不能访问项目机的钥匙串。

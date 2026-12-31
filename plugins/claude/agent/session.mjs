@@ -327,6 +327,11 @@ export class ClaudeSession {
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
+      // Claude Code's own environment notes speak of the machine it runs on, and it has no public option to change them. Outside
+      // Nocturne with a login shell from the project machine its `SHELL` is that one (below), so the Shell it names is right. In
+      // Nocturne only a Mac lender's can be (a Linux one's is the guest's), so the Shell is always named there.
+      // Remove this once Claude Code officially lets a host say which machine the notes are of.
+      if (facts) context += `\nClaude Code 自己写的环境说明里，${this.lent || !facts.loginShell ? 'Platform、Shell 和 OS Version' : 'Platform 和 OS Version'} 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。`;
       // The project machine searches the workspace alone (layer.mjs RG); elsewhere on its tree Grep and Glob go over the mount.
       if (this.layer?.tmp) context += '\n文件工具可以直接读写这台机器上的其他目录。搜索工作区以外的目录请在 Bash 里用 rg、grep 或 find，Grep 和 Glob 在那里很慢。';
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
@@ -412,7 +417,8 @@ export class ClaudeSession {
         // Use the project machine's time zone for Claude Code's date, including at day changes.
         if (this.borrowed.initializeProvider) {
           this.launch.env.TZ = facts?.timeZone ?? 'UTC';
-          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs).
+          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs), until a
+          // Mac lender's runner puts the project machine's in its place.
           if (this.lent) this.launch.env.SHELL = '/bin/bash';
           else if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
           // A recorded prompt would keep telling a resumed session the facts and date it was first opened with.
