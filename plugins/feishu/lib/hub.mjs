@@ -23,7 +23,7 @@ export const NOT_HOSTED = '这台机器没有打开「托管飞书登录」（fe
 const HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: HEADERS });
 const refuse = error => reply(error.status, { error: toJSON(error) });
-const SIGN_IN = '请到托管机 Coda「资源」页';
+const SIGN_IN = '请到托管机的「设置 › 环境 › 飞书」';
 // What a renewal's failure says (oauth.mjs `reason`), and its HTTP status: fixed words, the account's alias their only part.
 const AUTH_FAILURES = {
   not_signed_in: [401, alias => `飞书账号「${alias}」还没有登录：${SIGN_IN}登录`],

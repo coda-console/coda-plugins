@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.27.5",
+  "version": "1.27.6",
   "engines": {
     "coda": 108
   },
@@ -39,7 +39,7 @@
         "configFiles": [
           "~/.gemini/antigravity-cli/settings.json"
         ],
-        "setupHint": "请在「资源」里为运行机添加 Antigravity。"
+        "setupHint": "请在运行机的「设置 › 环境 › Antigravity」安装并登录。"
       }
     ],
     "protocols": [

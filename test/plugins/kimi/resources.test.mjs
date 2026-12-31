@@ -106,7 +106,7 @@ test('the type shows the login and its quota, asks who it is once per state of t
     assert.deepEqual(record.spec.signIn, { installed: true, installable: true, note: record.spec.signIn.note });
     return record.spec.resources;
   };
-  assert.deepEqual(await read(), [], 'no login here: offered under「添加资源」');
+  assert.deepEqual(await read(), [], 'no login here: offered under「设置 › 环境 › Kimi」');
   const file = join(m.kimiHome, 'credentials/kimi-code.json');
   await mkdir(dirname(file)); await writeFile(file, '{}');
   assert.deepEqual(await read(), [{ name: '登月者0448', identity: 'kimi:u1', values: [

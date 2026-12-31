@@ -1,6 +1,6 @@
 # Claude
 
-Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
+Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；在「设置 › 环境」展开 Claude，点「登录与账号管理」登录。资源页的「Claude」显示会话报告的额度。
 
 Coda 启动 Claude Code 时关闭自动记忆与后台记忆整理（`autoMemoryEnabled`、`autoDreamEnabled` 和 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`），并禁用能摘录其他会话的 `SendToProjectContext`。这些限制同样适用于恢复、切换模型、封装与借用。原有会话保存和恢复方式、`CLAUDE.md` 项目指令以及 Coda 研究记忆保持不变。
 
@@ -67,7 +67,7 @@ Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP �
 没有轮次和后台工作时，下列情况会换一个 CLI。新进程用原生历史恢复，沿用会话指令、MCP 定义、模型、强度、审批模式和主控的本会话审批：
 
 - CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话，只有 Coda 请的压缩例外（见「[隔离借用的压缩](#隔离借用的压缩)」）。
-- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#资源页额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。当前沙箱里的 CLI 自己续期并成功写回出借机的凭据已在它手里，不因此换进程。
+- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。当前沙箱里的 CLI 自己续期并成功写回出借机的凭据已在它手里，不因此换进程。
 - Linux 上的 Nocturne 还是要求写时长的旧版本（运行器没有 `timeout-optional`），而这次运行已超过 1 小时。旧运行器给一次运行 4 小时，到时不管是否在用都会停掉，提前换过之后，一轮至少还有 3 小时。新运行器不限时，不因此换；Mac 和内置 MCP 也不。
 - 必选 MCP 服务没连上，见上一节。
 
@@ -365,9 +365,9 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 
 `sdk-registry.mjs` 检查无新增消息或内容块类型。真实会话 init 新增原生工具 `SavePlugin`，补进 `known-tools.json`，沿用通用工具调用及结果，不误报未适配；未在 `tools.mjs` 单列归类。
 
-## 资源页：额度与登录
+## 额度与登录
 
-另带资源页上的资源类型「Claude」：会话报告的套餐额度，以及从 Coda 登录。
+环境设置负责登录，资源页的「Claude」显示会话报告的套餐额度。
 
 - **额度从哪来**：只来自这台机器上 Claude SDK 会话自己的报告，不看本机 Claude CLI 的登录（不读 `~/.claude` 的凭据与钥匙串，也不临时启动 CLI 问 `/usage`）。
   Coda 的 Claude 会话常用 setup token，它没有 profile 权限，问不到 `/usage`，也不一定与本机 CLI 是同一个账号；
@@ -382,7 +382,7 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
   使用 setup token 等方式时，SDK 可能给出读数却没有邮箱。这时资源页按上报的机器单独显示额度，标识保存在这台后端的插件状态里，由该后端的 Claude 会话共用。
 - 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
   后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。换了 CLI 后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
-- **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
+- **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；即使还没有额度读数，也可以在环境设置登录。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，用的是插件依赖的 Claude SDK 自带的 CLI（与会话用的是同一个，不用 `PATH` 上另一份 Claude）。
   1.38.0 起先选登录方式（`signIn.methods`，要 API Level 110 的 Coda），所选的 `id` 作操作的输入 `method`，不带时按「用户登录」：
 

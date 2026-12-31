@@ -183,7 +183,7 @@ test('a refresh_token Feishu ends for good (20073) turns the account to needs_si
   const s = await space(t, { logins: { company: login('company', { expiresAt: Date.now() + 120_000 }), personal: login('personal') }, apps: { company: { revoked: true } } });
   const failed = await s.cli('company-dir', ['doc', 'get', 'x'], { account: 'company' });
   assert.equal(failed.code, 1); assert.equal(failed.seen, null, 'the native CLI did not run');
-  assert.match(failed.stderr, /^feishu-cli：飞书账号「company」的登录已失效：请到托管机 Coda「资源」页重新登录/);
+  assert.match(failed.stderr, /^feishu-cli：飞书账号「company」的登录已失效：请到托管机的「设置 › 环境 › 飞书」重新登录/);
   assert.deepEqual(leaks(failed.stdout + failed.stderr), []);
   assert.equal(s.feishu.calls.length, 1);
   assert.equal((await s.records()).company.spec.state, 'needs_sign_in', 'the record turns at once, without waiting for the records command');

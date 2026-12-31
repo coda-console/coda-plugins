@@ -208,7 +208,7 @@ export function isolatedLogin({ host, executable, config, slot, label, opensSign
       if (lend) lend.refreshError = null;
       try {
         const selected = await accounts.selected();
-        if (!selected) throw new SignInAgain(accounts.missing ?? '还没有选定账号，请在「资源」选择或登录一个');
+        if (!selected) throw new SignInAgain(accounts.missing ?? '还没有选定账号，请在「设置 › 环境 › Codex」选择或登录一个');
         if (same(selected, state.applied) && (!selected.generation || selected.generation === state.generation)) return;
         const lease = leased(await accounts.tokens(selected.id)), request = (name, given) => connection.sendRequest(name, given);
         state.applied = null;

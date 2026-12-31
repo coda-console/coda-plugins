@@ -3,7 +3,7 @@
   "id": "grok",
   "displayName": "Grok",
   "description": "用 Grok CLI 跑会话",
-  "version": "1.11.2",
+  "version": "1.11.3",
   "engines": {
     "coda": 38
   },
@@ -34,7 +34,7 @@
         "configFiles": [
           "${GROK_HOME:-~/.grok}/config.toml"
         ],
-        "setupHint": "请在「资源」里为运行机添加 Grok。"
+        "setupHint": "请在运行机的「设置 › 环境 › Grok」安装并登录。"
       }
     ],
     "protocolImplementations": [

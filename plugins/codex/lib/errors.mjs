@@ -40,7 +40,7 @@ export class Fault extends Error {
 }
 // A failure that only signing in again cures, of a managed account: its login missing, expired, unreadable or another's.
 export class SignInAgain extends Fault {
-  static text = '账号登录已失效，请在「资源」重新登录该账号';
+  static text = '账号登录已失效，请在「设置 › 环境 › Codex」重新登录该账号';
   code = 'sign_in_again';
   constructor(message, { refreshCode } = {}) {
     super(message);

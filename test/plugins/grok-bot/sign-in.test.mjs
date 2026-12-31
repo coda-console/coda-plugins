@@ -108,7 +108,7 @@ test('a login the server refuses fails with its own line, after the link has bee
   const login = operation(t, 'grok-bot', 'scripts/sign-in.mjs', coda.env);
   assert.equal(await login.ended, 1);
   assert.equal(login.stdout, '');
-  assert.equal(lastLine(login.stderr), '登录失败 HTTP 500；请在资源页重试');
+  assert.equal(lastLine(login.stderr), '登录失败 HTTP 500；请在「设置 › 环境 › Grok Bot」重试');
   assert.equal((await coda.calls()).length, 1);
 });
 

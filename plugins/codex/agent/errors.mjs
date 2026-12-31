@@ -25,8 +25,8 @@ const loginLost = /^Your access token could not be refreshed\b[^\n]*\bsign in ag
 function borrowedReason(error, fault = faultOf(error)) {
   const rejection = fault?.refreshCode;
   if (rejection) return `服务端拒绝刷新（${rejection}），请在出借机重新登录`;
-  if (error.code === 'no_selection') return '出借机未选定可用的 Codex 账号，请在「资源」选择账号';
-  if (error.code === 'no_account') return '托管机未选定可用的 Codex 账号，请在托管机的「资源」选择账号';
+  if (error.code === 'no_selection') return '出借机未选定可用的 Codex 账号，请在「设置 › 环境 › Codex」选择账号';
+  if (error.code === 'no_account') return '托管机未选定可用的 Codex 账号，请在托管机的「设置 › 环境 › Codex」选择账号';
   if (error.code === 'sign_in_again') return '出借机的 Codex 账号已删除或登录不可用';
   return error.message;
 }

@@ -25,8 +25,8 @@ const botLease = ({ account, baseUrl, appId, appSecret, ownerEmail, host }, at) 
   ownerEmail: typeof ownerEmail === 'string' ? ownerEmail : '', userName: '', host: text(host) ? host : at });
 const MISMATCH = '飞书托管机的回答不对：两台机器的飞书插件版本可能对不上';
 const NOT_READY = {
-  signed_out: (alias, at) => `飞书账号「${alias}」还没有登录或已退出：请到托管机「${at}」的 Coda「资源」页登录`,
-  needs_sign_in: (alias, at) => `飞书账号「${alias}」的登录已失效：请到托管机「${at}」的 Coda「资源」页重新登录`,
+  signed_out: (alias, at) => `飞书账号「${alias}」还没有登录或已退出：请到托管机「${at}」的「设置 › 环境 › 飞书」登录`,
+  needs_sign_in: (alias, at) => `飞书账号「${alias}」的登录已失效：请到托管机「${at}」的「设置 › 环境 › 飞书」重新登录`,
   unconfigured: (alias, at) => `飞书账号「${alias}」在托管机「${at}」上的设置不完整：请在那台的飞书插件设置里补齐 App ID 与 App Secret`,
 };
 // The state of a record's user as of `now`: one `ready` past its `usableUntil` (a login with no refresh_token) needs signing in again.
@@ -72,7 +72,7 @@ export class FeishuRouter {
       if (ready.length > 1)
         throw said(`空间里有多个飞书账号（${ready.map(entry => `${entry.spec.account}@${entry.location}`).join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里点选要用的账号，可按目录或环境覆盖`, 'ambiguous_account', 409);
       if (!ready.length)
-        throw said(aliases.length ? `空间里的飞书账号（${aliases.join('、')}）都还不能用：请到托管机的「资源」页登录，或在「默认账号」（feishu.account）里点选一个`
+        throw said(aliases.length ? `空间里的飞书账号（${aliases.join('、')}）都还不能用：请到托管机的「设置 › 环境 › 飞书」登录，或在「默认账号」（feishu.account）里点选一个`
           : '空间里没有托管飞书账号的机器：请先在一台常驻机器的飞书插件设置里打开「托管飞书登录」并添加账号', 'no_account', 404);
       return { alias: ready[0].spec.account, record: ready[0] };
     }

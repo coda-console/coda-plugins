@@ -7,7 +7,7 @@ export const KIND = 'codex/account-pool@1', KEY = 'pool', PLUGIN = 'codex';
 // The most a request of the `tokens` stream may say, and the most a line of the local socket may be.
 export const MAX_BODY = 16 * 1024, MAX_LINE = 64 * 1024;
 // No account is chosen, or the chosen one is gone from the centre.
-export class NoAccount extends Fault { static text = '托管机上没有可用的所选账号：请在托管机的「资源」添加、选择或重新登录一个 Codex 账号'; code = 'no_account'; }
+export class NoAccount extends Fault { static text = '托管机上没有可用的所选账号：请在托管机的「设置 › 环境 › Codex」添加、选择或重新登录一个 Codex 账号'; code = 'no_account'; }
 export const restoreFault = error => error?.code === 'no_account' ? new NoAccount() : faultFromJSON(error ?? undefined);
 // An error whose words are this plugin's own, safe to say to anyone who asked.
 export const said = (message, code) => Object.assign(new Error(message), { safe: true, ...(code ? { code } : {}) });
