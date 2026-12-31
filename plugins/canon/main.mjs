@@ -218,7 +218,7 @@ export async function activate(coda) {
       const found = await coda.get({ kind: RUN, id: run });
       if (!found) return { found: false };
       const { id, local, spec, status } = found;
-      return { found: true, id, local, project: spec.project ?? null, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
+      return { found: true, id, local, project: spec.project ?? null, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status };
     }),
     // 同一交付、同一项目以前的运行留下的核验状态，给替换运行接着用。
     coda.self.handle('prior-develop', async ({ delivery, excludeRun, candidates } = {}) => {
