@@ -71,7 +71,7 @@ export class NativeAuth {
       });
       const renewed = await response.json().catch(() => null);
       if ([400, 401, 403].includes(response.status) || renewed?.shouldLogout)
-        throw Object.assign(new Error('Grok 登录续期失败，请在资源页重新登录'), { status: 401 });
+        throw Object.assign(new Error('Grok 登录续期失败，请在「设置 › 环境 › Grok Bot」重新登录'), { status: 401 });
       if (!response.ok) throw Object.assign(new Error(`Grok 登录续期失败：HTTP ${response.status}`), { status: response.status });
       if (typeof renewed?.access_token !== 'string' || !renewed.access_token) throw new Error('续期的响应读不懂');
       if (this.credentials !== auth) return; // A completed login supersedes an old refresh.
@@ -95,7 +95,7 @@ export class NativeAuth {
         for (;;) {
           const response = await this.fetcher(url, { headers: clientHeaders(), redirect: 'error', signal: controller.signal });
           if (response.status === 404) { await pause(this.clock, 2000, controller.signal); continue; }
-          if (!response.ok) throw new Error(`登录失败 HTTP ${response.status}；请在资源页重试`);
+          if (!response.ok) throw new Error(`登录失败 HTTP ${response.status}；请在「设置 › 环境 › Grok Bot」重试`);
           const auth = await response.json();
           if (typeof auth.accessToken !== 'string' || !auth.accessToken) throw new Error('登录响应缺少 accessToken');
           writePrivate(this.root, this.file, auth);

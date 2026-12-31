@@ -3,7 +3,7 @@
 Nocturne 需要 Coda Core API Level 96 或更高版本。后端启动时加载 `main.mjs`，由模块在本机维护两条键为 `nocturne` 的记录。
 
 - `coda/agent-sandbox@1` 记录隔离方式、工作区、特性、制品位置和就绪状态。插件只报告本机有没有可用的沙箱能力，不决定哪个 Agent 借用它：`status.enabled` 固定为 `true`，插件没有设置项。
-- `coda/resource@1` 在资源页显示沙箱状态、平台包和运行器版本、协议、特性、制品核验和 harness 登记情况。点击「重新检查」和调用沙箱的 `recheck` 都会依次重新探测并刷新两条记录。
+- `coda/resource@1` 在资源页显示沙箱状态、平台包和运行器版本、协议、特性、制品核验和 harness 登记情况。在「设置 › 环境 › Nocturne › 管理资源」点击「重新检查」和调用沙箱的 `recheck` 都会依次重新探测并刷新两条记录。
 
 插件按平台安装精确锁定的可选依赖。两端的运行器都支持 `timeout-optional`，出借会话可省略时长限制。
 

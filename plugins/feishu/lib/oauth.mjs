@@ -20,7 +20,7 @@ const RETRY_CODE = 20050, RETRY_AFTER_MS = 300;
 export class FeishuAuthError extends Error {
   constructor(message, code, reason = code) { super(message); this.code = code; this.reason = reason; }
 }
-const SIGN_IN_AGAIN = '请到「资源」页重新登录该飞书账号';
+const SIGN_IN_AGAIN = '请到「设置 › 环境 › 飞书」重新登录该飞书账号';
 const notSignedIn = account => new FeishuAuthError(`飞书账号「${account.alias}」还没有登录，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'not_signed_in');
 
 // Why a login can give no lease now, in `FeishuAuthError`'s reasons: `not_signed_in`, `account_changed`, `no_refresh_token` (its

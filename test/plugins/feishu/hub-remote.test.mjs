@@ -114,7 +114,7 @@ test('an account not there, not configured, not signed in or whose renewal is re
     assert.equal(error.code, code, account); assert.match(error.message, /[一-鿿]/); assert.deepEqual(leaks(answer.text), [], account);
     assert.ok(!answer.text.includes(MARKER), 'nothing Feishu wrote is passed on');
   }
-  assert.equal(JSON.parse((await json(await h.post({ account: 'old' }))).text).error.message, '飞书账号「old」的登录已失效：请到托管机 Coda「资源」页重新登录');
+  assert.equal(JSON.parse((await json(await h.post({ account: 'old' }))).text).error.message, '飞书账号「old」的登录已失效：请到托管机的「设置 › 环境 › 飞书」重新登录');
   assert.equal(terminal.calls.length, 1);
   assert.equal(readToken('old', h.state).refreshFailure.generation, generation(REFRESH), 'the dead refresh_token is marked');
   // A renewal that failed for a while, or was refused, says so in fixed words too.

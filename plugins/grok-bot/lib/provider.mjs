@@ -83,7 +83,7 @@ export class Provider {
       }
       return true;
     } catch (e) {
-      for (const id of this.records.keys()) await this.write(id, { ...this.records.get(id).status, state: 'unreachable', reason: e.status === 401 ? '请在资源页重新登录' : e.message });
+      for (const id of this.records.keys()) await this.write(id, { ...this.records.get(id).status, state: 'unreachable', reason: e.status === 401 ? '请在「设置 › 环境 › Grok Bot」重新登录' : e.message });
     }
   }
   async write(id, status) {
@@ -215,7 +215,7 @@ export class Provider {
   async read(id, { after, before, limit = 50 } = {}) {
     if (after && before) throw new Error('after 与 before 不能同时使用');
     const mirror = this.mirrors.get(id);
-    if (!mirror) throw new Error('会话不可用，请在资源页登录');
+    if (!mirror) throw new Error('会话不可用，请在「设置 › 环境 › Grok Bot」登录');
     const head = this.records.get(id).status.head;
     for (const c of [after, before]) if (c && !c.startsWith(`${mirror.generation}:`)) throw new Error('Grok 历史已重置，请重新读取');
     const rows = this.visible(id).filter(m => head?.startsWith(`${mirror.generation}:`) && position(m.cursor) <= position(head)
@@ -247,7 +247,7 @@ export class Provider {
       catch (e) {
         if (e.renewalFailed && !e.status) throw none(`Grok 登录续期失败：${e.message}`, 'unauthorized');
         if (e.renewalFailed || e.status === 403) throw none(e.message, 'unauthorized');
-        if (e.status === 401) throw none(`Grok 登录已失效，请在资源页重新登录（${e.message}）`, 'unauthorized');
+        if (e.status === 401) throw none(`Grok 登录已失效，请在「设置 › 环境 › Grok Bot」重新登录（${e.message}）`, 'unauthorized');
         throw unknown(e);
       }
     };

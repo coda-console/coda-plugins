@@ -88,7 +88,7 @@ function classifyWords(argv, [first, second], flags) {
   if (first === 'auth' && second === 'status')
     return { kind: 'status', json: flags.get('-o') === 'json' || flags.get('--output') === 'json' || flags.has('--json') };
   if (first === 'auth' && ['login', 'refresh', 'logout'].includes(second))
-    return blocked(`feishu-cli auth ${second} 不可用：${MANAGED}，登录、续期与退出请到托管机 Coda「资源」页的飞书账号操作`);
+    return blocked(`feishu-cli auth ${second} 不可用：${MANAGED}，登录、续期与退出请到托管机的「设置 › 环境 › 飞书」操作`);
   if (first === 'auth' && second === 'token') return blocked(`feishu-cli auth token 不可用：${MANAGED}，令牌只注入给 feishu-cli 自己，不导出`);
   if (first === 'profile') return blocked(`feishu-cli profile 不可用：${MANAGED}，${SETTINGS}`);
   if (first === 'config')

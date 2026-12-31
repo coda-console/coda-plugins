@@ -3,7 +3,7 @@
   "id": "kimi",
   "displayName": "Kimi Code",
   "description": "用 Kimi Code 跑会话",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "engines": {
     "coda": 38
   },
@@ -33,7 +33,7 @@
         "configFiles": [
           "${KIMI_CODE_HOME:-~/.kimi-code}/config.toml"
         ],
-        "setupHint": "请在「资源」里为运行机添加 Kimi。"
+        "setupHint": "请在运行机的「设置 › 环境 › Kimi」安装并登录。"
       }
     ],
     "protocolImplementations": [

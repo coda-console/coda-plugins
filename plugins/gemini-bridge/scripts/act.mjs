@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 资源页按钮（coda/resource@1 的 act 操作），标准输入为 { action, args }。
+// 环境设置里的资源按钮（coda/resource@1 的 act 操作），标准输入为 { action, args }。
 import { readFileSync } from 'node:fs';
 import { clearBlackbox } from './blackbox.mjs';
 
