@@ -8,7 +8,7 @@
 //                  同时清掉所有 Agent 行里历史残留的 `shareQuota`；非 UUID `agent` 的极老行保持原样（v4 行要求 UUID），只清残留的 `shareQuota`。无变化不写盘，幂等。
 //                  exec 一侧的接口（listGrants、getGrant、addGrant、revokeGrant、setRestrict、endGrants、markGrantRetracted）看不见 Agent 行，Agent 行另有一组接口。
 //                  写操作带了请求号（requestId）的，`requests` 一项记下请求号、操作、参数指纹与结果（lib/request-log.mjs），与授权行同一次原子写入；旧版读到它不认，写回时丢掉。
-//   agent-participants.sqlite  隔离会话的参与者映射（lib/participant-store.mjs），按键查单条；首次使用时导入旧的 agent-participants.json。
+//   agent-participants.sqlite  隔离会话的参与者映射（lib/participant-store.mjs）。
 //   inflight.json  在途与去重表（持有方）：键是 (调用方作者, 请求号)，状态只进不退，终态先落盘。
 //   outgoing.json  发出表（调用方）：本人查账用；也存着请求正文与核对回答要的各项（发出时的作者、持有方、授权号、摘要），重启后收尾、补发取消、撤回都照它。
 //   ledger-YYYY-MM.jsonl  操作记录（持有方）：每个请求一行，拒绝按「作者、原因、分钟」合并成一行，留 90 天。
@@ -102,13 +102,14 @@ const outgoingOk = entry => isPlain(entry) && isText(entry.request) && isText(en
   && (entry.parent === null || isText(entry.parent)) && isTime(entry.expiresAt) && OUT_STATES.includes(entry.state)
   && isAuthor(entry.author) && isAuthor(entry.holder) && isText(entry.grant) && isText(entry.digest) && isPlain(entry.body) && optional(entry.settled, value => value === true);
 
-// 参与者映射的旧表，只在首次导入 SQLite（lib/participant-store.mjs）时整份校验；`ok` 也用来校验新写的行与按键读到的行。
-const PARTICIPANTS = { file: LEGACY_PARTICIPANTS, field: 'entries',
+// 参与者绑定一项的形状：旧表导入、SQLite 读到的行与新写的绑定都按它校验。
+const participantOk = entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
+  && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
+    && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped));
+// 参与者映射的旧表，只在首次导入 SQLite 时整份校验。
+const PARTICIPANTS = { file: LEGACY_PARTICIPANTS, field: 'entries', ok: participantOk,
   keyOf: ({ grant, target, participant, delegated }) => delegated ? `${target}/${participant}` : `${grant}/${target}/${participant}`,
-  version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1,
-  ok: entry => isPlain(entry) && ['grant', 'target', 'participant'].every(key => uuid(entry[key]))
-    && (entry.delegated === true ? entry.mapped === undefined && optional(entry.isolation, peer => isPlain(peer)
-      && isAuthor(peer.machine) && optional(peer.rootAuthor, isAuthor)) : entry.delegated === undefined && uuid(entry.mapped)) };
+  version: entries => Object.values(entries).some(entry => entry?.delegated === true) ? 2 : 1 };
 const TABLES = {
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, requests: true,
     version: entries => {
@@ -222,10 +223,10 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
   let participantStore = null, closed = false;
   const participants = () => {
     if (closed) throw new Error('好友调用的状态已关闭');
-    return participantStore ??= openParticipantStore(dir, { parseLegacy: text => Object.values(parseTable(PARTICIPANTS, text).entries), valid: PARTICIPANTS.ok, corrupt });
+    return participantStore ??= openParticipantStore(dir, { parseLegacy: text => Object.values(parseTable(PARTICIPANTS, text).entries), valid: participantOk, corrupt });
   };
   const checkedParticipant = entry => {
-    if (!PARTICIPANTS.ok(entry)) throw invalid('参与者映射的各项不合格');
+    if (!participantOk(entry)) throw invalid('参与者映射的各项不合格');
     return entry;
   };
   // 带请求号的写：已有同号记录给回它（同号不同参数抛 conflict，超窗抛 request_expired）；`remember` 把这次的结果记进去，随下一次 save 落盘。
