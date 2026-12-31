@@ -54,11 +54,13 @@ test('through the real entry: Codex gets instructions and usage attribution, and
   // The fixture's first turn in a state directory dies; here it has died already.
   writeFileSync(join(root, 'died'), '');
   const codex = join(root, 'codex');
-  writeFileSync(codex, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url)))}\n`);
+  writeFileSync(codex, `#!/bin/sh\nif [ "$1" = app-server ]; then echo "$@" > startup; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url)))}\n`);
   chmodSync(codex, 0o755);
   const entry = fileURLToPath(new URL('../../../plugins/codex/agent/entry.mjs', import.meta.url));
   const child = spawn(process.execPath, [entry], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'],
-    env: pluginEnv('codex', { CODEX_PATH: codex, FAKE_CODEX_STATE: root, CODEX_HOME: join(root, 'home') }) });
+    env: pluginEnv('codex', { CODEX_PATH: codex, FAKE_CODEX_STATE: root,
+      CODEX_CONFIG: JSON.stringify({ features: { memories: true, shell_tool: true, external_agent_memory_import: true },
+        memories: { generate_memories: true, use_memories: true }, 'features.memories': true, 'memories.use_memories': true }), CODEX_HOME: join(root, 'home') }) });
   t.after(() => child.kill('SIGKILL'));
   const out = [];
   let rest = '', next = 0;
@@ -77,6 +79,9 @@ test('through the real entry: Codex gets instructions and usage attribution, and
   const threads = () => read('threads.ndjson').filter(t => !t.params.ephemeral), turns = () => read('prompts.ndjson').filter(p => !p.outputSchema).length;
 
   const init = (await request('initialize', { protocolVersion: 1, clientCapabilities: {} })).result;
+  const startup = readFileSync(join(root, 'startup'), 'utf8');
+  for (const key of ['features.memories', 'features.external_agent_memory_import', 'memories.generate_memories', 'memories.use_memories'])
+    assert.ok(startup.includes('-c ' + key + '=false'), startup);
   assert.deepEqual(init.agentCapabilities.sessionCapabilities.systemPrompt, {});
   assert.equal(init._meta.steering.supported, true);
   const opened = (await request('session/new', { cwd: root, mcpServers: [], systemPrompt: systemPrompt('# Coda client\n\nReplies are shown in Coda.') })).result;
@@ -101,5 +106,14 @@ test('through the real entry: Codex gets instructions and usage attribution, and
   // Without instructions of Coda's, Codex's own are left to Codex.
   await request('session/load', { sessionId: opened.sessionId, cwd: root, mcpServers: [] });
   assert.deepEqual(threads().map(t => [t.method, 'developerInstructions' in t.params]).at(-1), ['thread/resume', false]);
-  for (const { params } of threads()) assert.equal(params.config?.include_environment_context, undefined);
+  for (const { params } of threads()) {
+    assert.equal(params.config.include_environment_context, undefined);
+    assert.equal(params.config.features.shell_tool, true);
+    assert.equal(params.config.features.memories, false);
+    assert.equal(params.config.features.external_agent_memory_import, false);
+    assert.deepEqual(params.config.memories, { use_memories: false, generate_memories: false, dedicated_tools: false });
+    assert.equal(params.config.history.persistence, 'none');
+    assert.equal(params.config['features.memories'], undefined);
+    assert.equal(params.config['memories.use_memories'], undefined);
+  }
 });

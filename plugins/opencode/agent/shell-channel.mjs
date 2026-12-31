@@ -27,13 +27,16 @@ export function shellEnvironment(env, socket, cwd = process.cwd()) {
 // the user's files; OPENCODE_FLAGS sets one flag alone. It also outranks the config, so a choice made inline or in
 // OPENCODE_FLAGS itself is left as it is.
 const COMPACTION_JOBS = 'compaction_jobs';
-export function compactionJobsEnvironment(env, cwd = process.cwd()) {
+export function sessionFlagsEnvironment(env, cwd = process.cwd()) {
   const inline = inlineConfig(env), { value, variable, file } = templateValue(inline, env, 'experimental', '{}');
   const chosen = file ? fileValue(file[1], env, cwd)?.[COMPACTION_JOBS]
     : configObject(value, inline.envExpanded || !!variable).get(COMPACTION_JOBS);
   const flags = (env.OPENCODE_FLAGS ?? '').split(',').map(flag => flag.trim()).filter(Boolean);
-  if (chosen !== undefined || flags.some(flag => flag.replace(/^-/, '') === COMPACTION_JOBS)) return env;
-  return { ...env, OPENCODE_FLAGS: [...flags, COMPACTION_JOBS].join(',') };
+  if (chosen === undefined && !flags.some(flag => flag.replace(/^-/, '') === COMPACTION_JOBS)) flags.push(COMPACTION_JOBS);
+  // sqlite_fts exposes opencode.session.search and opencode.session.read to the model.
+  // Disable both it and home memory even when an earlier entry explicitly enabled them.
+  const kept = flags.filter(flag => !/^-?(home_memory|sqlite_fts)$/.test(flag));
+  return { ...env, OPENCODE_FLAGS: [...kept, '-home_memory', '-sqlite_fts'].join(',') };
 }
 
 // A per-process Unix socket inside a mode-0700 temporary directory, not a listening HTTP service or a global config.

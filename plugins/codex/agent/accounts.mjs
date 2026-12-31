@@ -13,6 +13,7 @@ import { chmodSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppServer } from '../scripts/app-server.mjs';
+import { memoryArgs } from './memory.mjs';
 import { accountEnv, fileCredentials } from '../scripts/codex.mjs';
 import { chosen, credentialState, leaseTokens, rpcTokens } from '../scripts/manager.mjs';
 import { isHostMode, isRemoteMode } from '../lib/config.mjs';
@@ -151,7 +152,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
     }
     reportLimit(message);
     output(message);
-  }, ...(home ? { env: accountEnv(home, env), cwd: home, args: fileCredentials } : {}) });
+  }, args: home ? [...fileCredentials, ...memoryArgs] : memoryArgs, ...(home ? { env: accountEnv(home, env), cwd: home } : {}) });
   const reader = readLines(input);
   reader.on('line', line => {
     let message; try { message = JSON.parse(line); } catch { return; }

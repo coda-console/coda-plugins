@@ -94,7 +94,7 @@ test('a default list is filled with the older models of its families, named with
   assert.deepEqual(c.result.configOptions.find(option => option.id === 'model').options.map(option => option.value), c.ids);
   const picker = { options: c.session.models.map(({ id, shortName }) => ({ model: id, label: shortName })) };
   assert.deepEqual(pickers(c.query), [picker]);
-  assert.deepEqual(c.session.launch.settings, { crossSessionInbound: 'refuse', modelPicker: picker });
+  assert.deepEqual(c.session.launch.settings, { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false, modelPicker: picker });
   await c.set('model', 'claude-opus-4-6');
   assert.equal(c.query.model, 'claude-opus-4-6');
   assert.equal(c.fetch.mock.callCount(), 0);

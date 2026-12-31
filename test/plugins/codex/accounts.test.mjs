@@ -35,7 +35,12 @@ async function bridgeFixture(t, chosen = null) {
       return {};
     },
     exited: new Promise(resolve => { closeServer = resolve; }), close: async () => { closed = true; closeServer(); } };
-  const bridge = startAccountBridge({ source, input, output: value => outputs.push(value), makeServer: ({ onMessage }) => { incoming = onMessage; return fake; } });
+  const bridge = startAccountBridge({ source, input, output: value => outputs.push(value), makeServer: ({ onMessage, args }) => {
+    assert.ok(args.includes('features.memories=false'));
+    assert.ok(args.includes('memories.generate_memories=false'));
+    assert.ok(args.includes('memories.use_memories=false'));
+    incoming = onMessage; return fake;
+  } });
   t.after(() => bridge.close());
   const send = async (method, params = {}, id = method) => { input.write(JSON.stringify({ id, method, params }) + '\n'); await bridge.settled(); };
   await send('initialize'); incoming({ id: 'initialize', result: {} }); await bridge.settled();

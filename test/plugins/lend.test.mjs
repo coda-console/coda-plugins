@@ -185,6 +185,29 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
 });
 
+// The entry adds the global memory flag after selecting the runner.
+function isolatedDescriptor() {
+  const { descriptor } = agy();
+  descriptor.harness.argv = ['--disable-memory', ...descriptor.harness.argv];
+  return descriptor;
+}
+
+test('Antigravity keeps the original ACP arguments when an older agy rejects the memory flag', async t => {
+  const f = await release(t, [running]);
+  const binary = join(f.directory, 'agy');
+  await writeFile(binary, `#!/bin/sh
+[ "$*" = "--disable-memory acp --help" ] || exit 1
+echo "flag provided but not defined: -disable-memory" >&2
+exit 2
+`, { mode: 0o700 });
+  const entry = isolated(f, { CODA_TOOLS: JSON.stringify({ agy: binary }), CODA_AGENT_POLICY: 'packaged' });
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await entry;
+  const expected = agy().descriptor;
+  expected.harness.source = binary;
+  assert.deepEqual(await f.descriptor(), expected);
+});
+
 // Without startup-files and project-root.
 const oldRunner = { version: { features: ['workspace', 'credentials', 'mcp-forward', 'credential-writeback'] } };
 
@@ -193,12 +216,12 @@ for (const [name, options, env, omitted = []] of [
   ['packaged', {}, { CODA_AGENT_POLICY: 'packaged' }],
   ['sealed', {}, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
   ['offline profile', {}, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
-]) test(`Antigravity keeps the original descriptor for ${name}`, async t => {
+]) test(`Antigravity disables memory and preserves the remaining descriptor for ${name}`, async t => {
   const f = await release(t, [running], options);
   const entry = isolated(f, env);
   entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
   await entry;
-  const sent = await f.descriptor(), expected = agy().descriptor;
+  const sent = await f.descriptor(), expected = isolatedDescriptor();
   for (const field of omitted) {
     assert.ok(!(field in sent), field);
     delete expected[field];
@@ -225,7 +248,7 @@ for (const fileScope of ['project-root', undefined]) test(`Antigravity requests 
   entry.child.stdin.write('{"jsonrpc":"2.0","id":"init","method":"initialize"}\n');
   entry.child.stdin.end(methods.map((method, id) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n').join(''));
   const [, ...messages] = (await entry).stdout.trim().split('\n').map(JSON.parse);
-  const { descriptor } = agy();
+  const descriptor = isolatedDescriptor();
   const requested = await f.descriptor();
   assert.ok(requested.requires.includes('project-root'));
   assert.deepEqual(requested, { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true });

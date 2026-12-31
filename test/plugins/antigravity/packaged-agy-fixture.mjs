@@ -10,6 +10,7 @@ const sessionFile = home => join(home, 'fake-history');
 const CAPACITY = 'UNAVAILABLE (code 503): No capacity available for this model';
 
 export function agy(testDir) {
+  if (process.argv.includes('--help')) return;
   const scenario = JSON.parse(readFileSync(join(testDir, 'scenario.json'), 'utf8'));
   const home = process.env.HOME;
   const config = join(home, '.gemini/config/mcp_config.json');

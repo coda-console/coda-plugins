@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Readable } from 'node:stream';
+import { acpArgs } from '../scripts/agy.mjs';
 import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
@@ -44,6 +45,8 @@ const bindingFile = join(directory, 'sandbox.json');
 const restoring = method => method === 'session/load' || method === 'session/resume';
 const binding = await readBinding(bindingFile) ?? (restoring(request.method) ? nocturne : undefined);
 const located = await selectLayer(candidates, adapter.descriptor, stop.signal, { binding, requestProjectRoot: adapter.requestProjectRoot });
+const { harness } = adapter.descriptor;
+if (located.supported && harness.source) harness.argv = acpArgs(harness.source, harness.argv);
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Map();
 function track({ method, id, params }) {

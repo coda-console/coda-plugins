@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
+import { acpArgs } from '../scripts/agy.mjs';
 import { Turns } from './turns.mjs';
 import { readInstallationId } from './installation-id.mjs';
 
@@ -146,7 +147,8 @@ export const turnState = run => new Turns({ home: () => run.home });
 
 export async function launchSealed(run, binary, { spawnAgent = spawn, stderr = 'ignore' } = {}) {
   run.signal.throwIfAborted();
-  const child = spawnAgent(binary, ['acp', '--agent', run.preset, '--disable-telemetry', '--dangerously-skip-permissions'], {
+  const args = acpArgs(binary, ['acp', '--agent', run.preset, '--disable-telemetry', '--dangerously-skip-permissions'], run.env);
+  const child = spawnAgent(binary, args, {
     cwd: run.cwd, detached: true, stdio: ['pipe', 'pipe', stderr], env: run.env,
   });
   run.child = child;

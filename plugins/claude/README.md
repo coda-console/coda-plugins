@@ -2,6 +2,8 @@
 
 Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
 
+Coda 启动 Claude Code 时关闭自动记忆与后台记忆整理（`autoMemoryEnabled`、`autoDreamEnabled` 和 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`），并禁用能摘录其他会话的 `SendToProjectContext`。这些限制同样适用于恢复、切换模型、封装与借用。原有会话保存和恢复方式、`CLAUDE.md` 项目指令以及 Coda 研究记忆保持不变。
+
 借用 Claude 时，私有 `CLAUDE_CONFIG_DIR` 下的 `.claude.json` 只同步出借机原生配置中的非凭据身份标识，其他私有配置保持不变。
 
 **审批模式**：按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
@@ -77,7 +79,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。下一条输入也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话不再重新生成。
 
-1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
+1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
 
 ### 隔离借用的压缩
 

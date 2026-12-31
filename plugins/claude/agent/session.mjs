@@ -373,14 +373,16 @@ export class ClaudeSession {
         systemPrompt: { type: 'preset', preset: 'claude_code', ...(append ? { append } : {}) },
         // Sessions reach each other through Coda's send, which the user approves and both threads show. A native peer
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
-        settings: { crossSessionInbound: 'refuse' },
+        settings: { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false },
+        // The native project context tool can quote past sessions. Keep the current transcript for resume.
+        disallowedTools: ['SendToProjectContext'],
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
         // A packaged session always has its own list, empty or not, so that Claude Code never looks for another.
         ...(Object.keys(servers).length || this.packaged || this.borrowed ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
-        env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+        env: { ...environment, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
           ...(shell ? { CLAUDE_CODE_SHELL: shell } : {}),
           ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}), ...this.layout?.env },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
@@ -407,9 +409,8 @@ export class ClaudeSession {
           allowedTools: [...(this.lent ? READING_TOOLS : []), ...Object.keys(servers).flatMap(name => name === 'controller'
             ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`])], permissionMode: this.nativeMode(),
         });
-        // Claude Code's own notes are of the lender: its memory folder, and the date by its clock's zone (also when the day changes).
+        // Use the project machine's time zone for Claude Code's date, including at day changes.
         if (this.borrowed.initializeProvider) {
-          this.launch.settings = { ...this.launch.settings, autoMemoryEnabled: false };
           this.launch.env.TZ = facts?.timeZone ?? 'UTC';
           // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs).
           if (this.lent) this.launch.env.SHELL = '/bin/bash';
