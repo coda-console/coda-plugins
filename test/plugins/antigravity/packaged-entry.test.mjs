@@ -157,6 +157,7 @@ for (const packaged of [false, true]) test(`sealed open uses the ${packaged ? 'd
   assert.equal(proc.empty, true);
   assert.deepEqual(result.received, { cwd: join(f.root, 'workspace'), mcpServers: [],
     _meta: { antigravity: { systemPrompt: { append: 'host directions' } } } });
+  assert.deepEqual(proc.args.slice(0, 2), ['--disable-memory', 'acp']);
   assert.deepEqual(proc.settings, { disableTelemetry: true });
   for (const field of ['mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []'])
     assert.ok(proc.preset.split('\n').includes(field));

@@ -6,12 +6,23 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { acpArgs } from '../../../plugins/antigravity/scripts/agy.mjs';
 import { install } from '../../../plugins/antigravity/scripts/install.mjs';
 import { manifest, operation, pluginEnv } from '../command.mjs';
 import { relaysInstructions } from '../relay.mjs';
 
+test('only an older agy rejecting the memory flag runs without it', () => {
+  const args = ['acp', '--agent', 'fixture'];
+  const probe = result => acpArgs('agy', args, {}, (binary, argv) => {
+    assert.deepEqual(argv, ['--disable-memory', 'acp', '--help']);
+    return result;
+  });
+  assert.deepEqual(probe({ status: 2, stderr: 'flags provided but not defined: -disable-memory\nUsage of agy:' }), args);
+  for (const status of [0, 1, null]) assert.deepEqual(probe({ status }), ['--disable-memory', ...args]);
+});
+
 test('the entry relays agy acp from the CLI in CODA_TOOLS and forwards Coda instructions unchanged', t =>
-  relaysInstructions(t, 'antigravity', 'bin/agy', ['acp'], { list: {}, delete: {} }, { tool: 'agy' }));
+  relaysInstructions(t, 'antigravity', 'bin/agy', ['--disable-memory', 'acp'], { list: {}, delete: {} }, { tool: 'agy' }));
 
 test('the manifest declares the agy tool, found where Google\'s installer puts it and then on the PATH, asked its version with auto-update off, and the Antigravity agent needs it', () => {
   const { engines, contributes } = manifest('antigravity');

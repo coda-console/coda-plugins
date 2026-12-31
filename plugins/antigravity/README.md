@@ -2,6 +2,8 @@
 
 借用和封装会话会从运行机原生 HOME 只读 `.gemini/antigravity-cli/installation_id`。文件必须是普通文件且内容为规范 UUID，符合时以 `0600` 写入私有 HOME 的同一路径。缺失、无效或不安全的源文件会安静跳过，私有 HOME 已有的有效值会在原生值有效时覆盖，原生值无效时保留。
 
+普通、封装和隔离借用会话启动时，插件先用 `agy --disable-memory acp --help` 检查参数支持，再以 `agy --disable-memory acp` 关闭原生记忆。只有明确拒绝这个参数的老版本（如 1.5.21）沿用原启动参数。保留同一会话的保存与恢复，不清理历史文件或更改全局设置。
+
 把 [Google Antigravity](https://antigravity.google/cli) 的 Agent 接进 Coda。清单经一个薄转发入口（`agent/entry.mjs`）启动运行机上的 `agy acp`（Antigravity CLI 的 ACP 服务），
 用的是 Coda 经 `CODA_TOOLS` 交来的 `agy` 路径（见「安装」）。每个会话一个进程。
 
