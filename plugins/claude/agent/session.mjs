@@ -417,7 +417,8 @@ export class ClaudeSession {
         // Use the project machine's time zone for Claude Code's date, including at day changes.
         if (this.borrowed.initializeProvider) {
           this.launch.env.TZ = facts?.timeZone ?? 'UTC';
-          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs).
+          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs), until a
+          // Mac lender's runner puts the project machine's in its place.
           if (this.lent) this.launch.env.SHELL = '/bin/bash';
           else if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
           // A recorded prompt would keep telling a resumed session the facts and date it was first opened with.
