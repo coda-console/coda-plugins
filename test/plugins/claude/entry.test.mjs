@@ -1470,6 +1470,14 @@ test('a turn on a model service reached through Coda\'s injected address says th
   }
 });
 
+test('the session\'s model told as asked is no longer than Coda takes, however long the service names it', async t => {
+  const name = 'x'.repeat(190), service = await modelService(t, { path: '/v1', models: [name] });
+  const c = await setup(t, { env: service.env });
+  await c.open();
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: `magpie/anthropic/${name}` });
+  assert.deepEqual((await c.prompt('hello')).result.usage, { totalTokens: 10, inputTokens: 10, outputTokens: 0, asked: `magpie/anthropic/${name}`.slice(0, 200) });
+});
+
 test('a session with nothing said yet starts afresh on the service\'s model, and no model of another service is chosen while what Claude runs goes on', async t => {
   const service = await modelService(t);
   const c = await setup(t, { env: service.env });

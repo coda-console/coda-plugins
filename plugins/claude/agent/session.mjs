@@ -528,11 +528,12 @@ export class ClaudeSession {
     // The window of a service's model, which Claude Code would else take to be 1M. In the environment, not the flag settings:
     // one the user set there, or in the `env` of their settings, stands over it.
     const env = entry?.contextWindow ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(entry.contextWindow), ...this.launch.env } : this.launch.env;
-    // On a service its usage says the service and the model asked of it, when its address gives a reference (providers.mjs); else the model as Coda has it.
+    // On a service its usage says the service and the model asked of it, when its address gives a reference (providers.mjs); else the model as Coda has it,
+    // to the 200 characters Coda takes.
     const reference = service && serviceReference(service.url);
     this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
     this.unsaidUsage(this.compacting);
-    this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : { asked: model } : null, entry?.model);
+    this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : { asked: model.slice(0, 200) } : null, entry?.model);
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.freshProfileDir = this.borrowed && newProfileDirectory(this.layout.env.CLAUDE_CONFIG_DIR);

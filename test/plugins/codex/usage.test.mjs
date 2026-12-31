@@ -219,6 +219,16 @@ test('over several ten minutes a service\'s model with no service bound (`/revie
   assert.deepEqual(usages.take(state), { totalTokens: 9, inputTokens: 7, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 });
 });
 
+test('the session\'s model told as asked is no longer than Coda takes, however long the service names it', t => {
+  const id = `magpie/responses/${'x'.repeat(190)}`;
+  services.models.push({ id, model: 'x'.repeat(190), codaService: 'magpie/responses' }); t.after(() => services.models.pop());
+  const at = clock('2026-12-31T10:01:00Z'), usages = codexUsage({ now: at.now }), root = thread('long');
+  usages.notice('long', root.started('t1')); usages.notice('long', root.call('t1', response({ input: 10, output: 5 })));
+  at.set('2026-12-31T10:11:00Z');
+  const told = usages.take({ sessionId: 'long', codaModel: id, codaRequested: null });
+  assert.deepEqual([told.totalTokens, told.breakdown.map(({ asked, inputTokens, outputTokens }) => [asked, inputTokens, outputTokens])], [15, [[id.slice(0, 200), 10, 5]]]);
+});
+
 test('parts add up to the turn\'s total, none below 0, where Codex tells more cached than input', () => {
   const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root');
   feed(usage, root.started('t1'), root.call('t1', response({ input: 100, cached: 150, output: 10 })));

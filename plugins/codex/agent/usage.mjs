@@ -65,7 +65,7 @@ export class SessionUsage {
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
   // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
-  // model as Coda has it, with times alone.
+  // model as Coda has it (to the 200 characters it takes), with times alone.
   take(rootThreadId, own, chosen) {
     const spent = [...this.spent].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
     if (!spent.length) return null;
@@ -102,7 +102,7 @@ export function codexUsage({ now = Date.now } = {}) {
   const safely = (work, fallback = null) => { try { return work(); } catch (error) { process.stderr.write(`Codex 用量统计出错：${error.message}\n`); return fallback; } };
   const take = sessionState => {
     const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
-    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model);
+    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model?.slice(0, 200));
   };
   return {
     notice: (rootThreadId, notification) => safely(() => of(rootThreadId).notice(notification)),
