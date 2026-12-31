@@ -517,6 +517,46 @@ test('a crash that says zeros is told by the responses heard, and the next resul
   assert.equal(told(usage, result({ m: model(135, 104) })).usage.totalTokens, 6);
 });
 
+// A turn that failed with zeros, told by its `heard` ([model name, input, output]), then one of `then` ending in `results`: both told.
+const zeros = result({}, { subtype: 'error_during_execution', is_error: true });
+const afterZeros = (requested, heard, then, results) => {
+  const { usage } = fresh('2026-12-31T10:01:00Z', false, requested);
+  const hear = (turn, parts) => parts.forEach(([name, ...counts], i) => usage.heard(answer(`${turn}${i}`, name, api(...counts), i ? 'tool' : null)));
+  hear('a', heard); const first = told(usage, zeros).usage;
+  hear('b', then); const second = told(usage, result(results)).usage;
+  return { usage, first, second };
+};
+
+test('what a crash that says zeros was told of is off the next result, under whatever name the service answered', () => {
+  const { usage, first, second } = afterZeros(service, [['upstream', 30, 3]], [['upstream', 5, 1]], { [service.asked]: model(35, 4) });
+  assert.deepEqual([first.totalTokens, second.totalTokens], [33, 6]);
+  assert.deepEqual(top(second), { inputTokens: 5, outputTokens: 1, cachedReadTokens: 0, cachedWriteTokens: 0 });
+  assert.equal(told(usage, result({ [service.asked]: model(36, 5) })).usage.totalTokens, 2);
+});
+
+test('with several models under none of their names it is off the one that used most first, each count off its own, and the total is the results\'', () => {
+  const { usage, first, second } = afterZeros(service, [['up-big', 30, 3, 7], ['up-small', 8, 2]], [['up-big', 5, 1]], { small: model(10, 3), [service.asked]: model(35, 4, 9) });
+  assert.equal(first.totalTokens, 50);
+  assert.deepEqual(top(second), { inputTokens: 7, outputTokens: 2, cachedReadTokens: 2, cachedWriteTokens: 0 });
+  assert.deepEqual(slots(second), [['small', undefined, 7, 2], [service.asked, undefined, 0, 0]]);
+  sound(second);
+  assert.equal(told(usage, result({ small: model(11, 3), [service.asked]: model(35, 5, 9) })).usage.totalTokens, 2);
+});
+
+test('a name that is known has its own off first; what it cannot take is off the others, and what none can is let go', () => {
+  // `m` was told of 30, and says 28: the 2 are off `n`.
+  assert.deepEqual(slots(afterZeros(null, [['m', 30, 3]], [], { m: model(28, 3), n: model(10, 1) }).second), [['n', undefined, 8, 1]]);
+  // More was told than the results ever say: nothing below 0, and the turn after has all of its own.
+  const { usage, second } = afterZeros(null, [['m', 30, 3]], [], { m: model(20, 5) });
+  assert.deepEqual(top(second), { inputTokens: 0, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0 });
+  assert.equal(told(usage, result({ m: model(24, 6) })).usage.totalTokens, 5);
+});
+
+test('models heard under their own names are each told less their own', () => {
+  const { second } = afterZeros(null, [['m', 30, 3, 100, 10], ['n', 8, 2]], [['m', 5, 1]], { m: model(35, 4, 120, 10), n: model(50, 9) });
+  assert.deepEqual(second, { totalTokens: 75, inputTokens: 47, outputTokens: 8, cachedReadTokens: 20, cachedWriteTokens: 0, breakdown: [row('m', 5, 1, 20), row('n', 42, 7)] });
+});
+
 test('nothing wrong with the usage reaches the turn', () => {
   const usage = new PromptUsage({ now: () => { throw new Error('no clock'); } });
   usage.restarted(false);

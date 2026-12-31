@@ -17,7 +17,7 @@
 //     differences hold again.
 //   - A counter that went down is a reset (/clear): the model's turn is what it says now.
 //   - A crash or startup failure says zeros with a subtype other than success: it says nothing, and the base stays as it was. What
-//     the responses heard say is told for it, and taken off the next difference, which has it as well.
+//     the responses heard say is told for it, and taken off the next difference, which has it as well, whatever names they said.
 // A result's difference is exact, and says no time. Each model response heard before it (`heard`: the main thread's and the
 // subagents') says what it used and when it came: they part each model's difference into the ten minutes (UTC) it was used in, and
 // what they do not cover (a request of Claude Code's own; with several models used, a response under none of their names) is of no
@@ -235,14 +235,18 @@ export class PromptUsage {
         return spent;
       }
       // What each model used this turn (the results hold the whole query's totals, those of models idle now included), less what was
-      // told of it before.
+      // told before: off the model of its name, and what that leaves (a model service answers under names of its own) off the others,
+      // the one that used most first. Whose it was may be a little off; what is told in all is what the results say. What is left
+      // then was more than they say, and is let go.
       const turn = entries.map(entry => ({ ...entry, used: increase(entry.counts, this.base.get(entry.key)) }));
       for (const { key, counts } of turn) this.base.set(key, counts);
       for (const entry of turn) for (const name of new Set([bare(entry.key), bare(named(entry))])) {
         const ahead = this.ahead.get(name);
         if (ahead) { this.ahead.set(name, less(ahead, entry.used)); entry.used = less(entry.used, ahead); }
       }
+      let left = [...this.ahead.values()].reduce(plus, zero);
       this.ahead.clear();
+      if (!none(left)) for (const entry of [...turn].sort((a, b) => total(b.used) - total(a.used))) { const { used } = entry; entry.used = less(used, left); left = less(left, used); }
       const active = turn.filter(entry => !none(entry.used)), main = mainOf(active), rows = new Map();
       for (const entry of active) {
         const { key, used } = entry, canonical = named(entry);
