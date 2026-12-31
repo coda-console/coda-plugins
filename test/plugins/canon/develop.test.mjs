@@ -99,9 +99,11 @@ test('有没做到的条目时「不改反例」被拦下；改一轮后只做�
 // 两条的意图：窄复核、没验到与不在范围的用例用它。
 const TWO = '**为什么**\n型号会越来越多。\n\n**做成什么样**\n1. 设置页列出五种型号\n2. 首页能切换型号\n\n**不做、不动**：不改后端', two = { message: TWO };
 
-test('没验到的不返工，也不自动签署：处理卡不出现，批准卡写明差哪一步', async t => {
+test('项目检查成功也不覆盖没验到的结论：不返工、不自动签署，批准卡写明差哪一步', async t => {
   const f = setup(t, { policy: true, answers: [block({ items: [done(1), { id: 2, result: 'unverified', ran: '只读了代码', saw: '这里不能运行 App，差在真机上看一眼' }] })] });
-  const result = await f.go({ approve: [{ choice: 'merge' }] }, two);
+  const actions = { checks: ({ commit }) => ({ runs: [child(f.w, { id: 'run-1', workflow: 'app-test', commit })] }) };
+  const result = await f.go({ approve: [{ choice: 'merge' }] }, { ...two, actions });
+  assert.match(f.w.read().prompts[0].prompt, /app-test run-1 succeeded/);
   assert.deepEqual([result.end, result.times('triage'), result.times('fix'), result.times('verify'), result.times('approve'), f.w.artifact('develop').approval.by], ['done', 0, 0, 1, 1, 'user']);
   assert.match(result.cards('approve')[0].text, /^2 条里 1 条做到，第 2 条没验到。\n\n### 做成什么样\n1\. \*\*做到\*\*：设置页列出五种型号\n2\. \*\*没验到\*\*：首页能切换型号\n   - 这里不能运行 App，差在真机上看一眼/);
   assert.match(result.cards('approve')[0].text, /有条目不是「做到」/);
