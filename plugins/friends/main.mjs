@@ -54,7 +54,7 @@ export async function activate(coda) {
   const dir = coda.plugin.state;
   // 这一次激活建的东西。收尾只收它们，不碰别的激活的。
   let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
-  let packetStore = null, settlement = null, packets = null, transit = null, graph = null, closed = false;
+  let store = null, packetStore = null, settlement = null, packets = null, transit = null, graph = null, closed = false;
   const handles = [];
   // 停下与启动没成时的收尾，先后都写在这里。每步互不连累：报错记日志，后面的照做。
   coda.onDispose(async () => {
@@ -73,6 +73,7 @@ export async function activate(coda) {
     // 二、结算不再接新的，等正在等 Core 回执的几笔落账（有上限）。
     await step('停红包结算', () => settlement?.stop());
     // 三、等完再关库；调用方、持有方、出借都用社交网关，它和目录记录最后停。
+    step('关参与者库', () => store?.close());
     step('关红包库', () => packetStore?.close());
     step('停社交网关', () => gateway?.stop());
     step('停目录记录', () => machineRecord?.stop());
@@ -164,7 +165,6 @@ export async function activate(coda) {
       return lending.gatewayRoute(request);
     } });
   agentGateway.start().catch(e => console.error(`好友借给本机的 Agent 没能启动：${e?.message ?? e}`));
-  let store = null;
   if (dir) {
     await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
       .catch(error => console.error(`清理旧 Claude 目录缓存失败：${error.message}`));

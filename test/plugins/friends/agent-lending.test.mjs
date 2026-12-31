@@ -8,6 +8,7 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { readFrames } from '@coda-console/protocol/frames';
@@ -1945,19 +1946,20 @@ test('after the upgrade a runtime-result recheck of a pre-upgrade direct executi
   const PRE = '88888888-8888-4888-8888-888888888888', OTHER = '99999999-9999-4999-8999-999999999999';
   const route = (grant, { machine = F1M, rootAuthor, participant = PRE, stream = 'runtime-result' } = {}) => r.lending.gatewayRoute({ stream,
     caller: { friend: { machine, ...(rootAuthor ? { rootAuthor } : {}) } }, input: { target: targetId(MK, `${grant}\0${FORGED}`), participant, executionId: 'e1' } });
-  const participantsFile = join(r.dir, 'rpc', 'agent-participants.json');
-  const bindings = async () => Object.keys(JSON.parse(await readFile(participantsFile, 'utf8').catch(() => '{"entries":{}}')).entries);
+  const db = new DatabaseSync(join(r.dir, 'rpc', 'agent-participants.sqlite'));
+  t.after(() => db.close());
+  const bindings = () => db.prepare('SELECT * FROM participants').all();
   const exec = more => r.host.call({ kind: BRIDGE, id: r.bridge.id }, 'execution-grant', { target: FORGED, participant: PRE, authorizationId: null, ...more },
     { caller: { machine: TEST_OWNER, plugin: 'antigravity' } });
 
   assert.equal((await route(v3.id))?.runtime.id, FORGED, '无绑定的 runtime-result 回查通过');
-  assert.deepEqual(await bindings(), [], '只读回查不写绑定');
+  assert.deepEqual(bindings(), [], '只读回查不写绑定');
   assert.equal((await exec({ authorizationId: v3.id }))?.id, v3.id, '带原授权号的执行授权放行');
   assert.equal(await exec({ authorizationId: null }), null, '新开轮（无授权号、无 legacyMachine）不放行');
   assert.equal(await exec({ authorizationId: v3Gone.id }), null, '已撤单机授权不放行');
   assert.equal(await route(v3.id, { machine: F2M }), null, '错机器');
   assert.equal(await route(v3.id, { stream: 'runtime-out' }) !== null, true, '开流照常绑定');
-  assert.equal((await bindings()).length, 1);
+  assert.equal(bindings().length, 1);
   // 未绑定的根身份授权：既不过回查，也不过执行授权。
   const root = await r.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: AGY });
   assert.equal(await route(root.grant, { rootAuthor: F1, participant: OTHER }), null);
