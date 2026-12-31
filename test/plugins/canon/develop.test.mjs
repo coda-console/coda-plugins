@@ -61,7 +61,7 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   assert.equal(args[args.indexOf('--agent') + 1], 'checker');
   assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
   assert.match(f.pr().body, /^1 条都做到了。\n\n### 做成什么样\n1\. \*\*做到\*\*：五种型号都要支持\n/);
-  assert.match(f.pr().body, /<summary>怎么验的<\/summary>[\s\S]*跑了：打开 app 数型号；看到：五种都有（提交 `[0-9a-f]{12}`）/);
+  assert.match(f.pr().body, /<summary>怎么验的<\/summary>[\s\S]*依据：打开 app 数型号；看到：五种都有（提交 `[0-9a-f]{12}`）/);
   assert.equal(f.w.artifact('verify').recordOnly.length, 1);
   hidden(result);
   // 流程自己管的 PR 不带会话，不会另起 pull-request 运行。

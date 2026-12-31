@@ -104,7 +104,7 @@ export const allFine = ({ items }, results) => items.every(item => FINE.includes
 export const answerProblems = ({ result, ran, saw, screenshots }, partial) => [
   !Object.hasOwn(LABELS, result ?? '') && 'result 须是 done、missing、unverified、elsewhere 之一',
   result === 'elsewhere' && !partial && 'result 不能是 elsewhere：这份意图全由这次改动做完',
-  result !== 'elsewhere' && !isText(ran) && 'ran 须写在哪里跑了什么',
+  result !== 'elsewhere' && !isText(ran) && 'ran 须写核验依据或方法',
   !isText(saw) && (result === 'elsewhere' ? 'saw 须写它归哪个仓或哪一棒' : 'saw 须写看到什么'),
   !(screenshots === undefined || Array.isArray(screenshots) && screenshots.every(path => typeof path === 'string')) && 'screenshots 须是路径数组',
 ].filter(Boolean);
@@ -159,14 +159,14 @@ export function checklistText({ confirmed }, all, { pr = false } = {}) {
   const shots = rows.flatMap(({ id, said }) => said.flatMap(({ name, screenshots = [] }) => screenshots.map((path, i) => ({ id, path, text: `${name ? `${name} ` : ''}第 ${id} 条 运行态截图 ${i + 1}` }))));
   // 有仓做了这一条，就不列说它「不在这次范围」的仓。
   const proof = rows.map(({ id, said, nobody }) => [`- **第 ${id} 条**`, ...said.filter(one => nobody || one.result !== 'elsewhere').map(({ name, result, ran, saw, at }) =>
-    `  - ${named(name, `${LABELS[result]}。${isText(ran) ? `跑了：${bare(ran)}；看到：` : ''}${bare(saw)}${at ? `（提交 \`${at.slice(0, 12)}\`）` : ''}`)}`)].join('\n')).join('\n');
+    `  - ${named(name, `${LABELS[result]}。${isText(ran) ? `依据：${bare(ran)}；看到：` : ''}${bare(saw)}${at ? `（提交 \`${at.slice(0, 12)}\`）` : ''}`)}`)].join('\n')).join('\n');
   return [!confirmed && '这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。',
     ...rows.length ? [headline(rows), `### 做成什么样\n${list.join('\n')}`,
       pr ? shots.length && `运行态截图 ${shots.length} 张（${ordinal([...new Set(shots.map(({ id }) => id))])}），在本次运行的产物里。` : shots.map(({ path, text }) => `![${text}](${path})`).join('\n'),
       detailsBlock('怎么验的', proof)] : ['现在没有要在这里列出的条目。']].filter(Boolean).join('\n\n');
 }
 // 没做到的条目：处理卡用。
-export const missingText = (intent, results) => missingItems(intent, results).map(item => { const { ran, saw } = answerTo(results, item); return `- **第 ${item.id} 条** ${under(item.text, '  ')}\n  - 跑了：${line(ran)}\n  - 看到：${line(saw)}`; }).join('\n');
+export const missingText = (intent, results) => missingItems(intent, results).map(item => { const { ran, saw } = answerTo(results, item); return `- **第 ${item.id} 条** ${under(item.text, '  ')}\n  - 依据：${line(ran)}\n  - 看到：${line(saw)}`; }).join('\n');
 // 条目现在的说法，逐条列出；给核验者与 Agent 看。
 export const itemsText = items => items.map(({ id, text }) => `${id}. ${under(text, '   ')}`).join('\n');
 // 上次的结论，一条一行：窄复核时告诉核验者哪些可以沿用。

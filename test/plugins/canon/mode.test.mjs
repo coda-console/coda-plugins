@@ -14,7 +14,7 @@ afterEach(deactivate);
 
 test('提示词：二十来行，说清分工与何时开流程，两类角色各列一段，没配的写明沿用自己的', () => {
   const full = on(roles);
-  for (const text of ['持续生效到收到关闭通知', '用户的明确指示优先', '主会话负责界定问题', '无需启动工作流', '`spawn`', '先结论，后路径、命令与实际输出', '定向单测', '在原会话追问', '重试或换人',
+  for (const text of ['持续生效到收到关闭通知', '用户的明确指示优先', '主会话负责界定问题', '无需启动工作流', '`spawn`', '先结论，后证据', '由执行者按需选择验证手段', '在原会话追问', '重试或换人',
     '`canon/develop`', '`canon/deliver`', '`canon/intent`', 'outcome="ready"', '自动复用 `verify` 角色', '由机主在批准卡决定']) assert.ok(full.includes(text), text);
   assert.match(full, /`code`（写代码）：\n- agent=coda:\/\/agents\/one\n`verify`（调研／核验）：\n- agent=checker model=m1 effort=high mode=agent options=\{"tier":"fast"\}：查线上问题$/);
   assert.match(on([]), /`code`（写代码）：未配置，沿用当前会话自身的 Agent 与模型。\n`verify`（调研／核验）：未配置，沿用/);

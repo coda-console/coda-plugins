@@ -113,7 +113,7 @@ switch (action) {
     const back = (text, route = state.awaits === 'report' ? 'report' : 'fix') => { ask(text); outputs({ route, feedback: text }); process.exit(0); };
     if (state.awaits === 'report') {
       const answer = json('REPORT', {});
-      if (!selfReported(answer.note)) back('备注里没有「### 自报未做与未验」这一节，或它是空的。请如实补上：意图里还没做到的、本地验不了的；全做完且全验过才写「无」。');
+      if (!selfReported(answer.note)) back('备注里没有「### 自报未做与未验」这一节，或它是空的。请如实补上：还没做到或缺少验证的条目，没有就写「无」。');
       save({ report: noted(answer) });
     }
     git('fetch', '--quiet', 'origin', state.base);
@@ -319,7 +319,7 @@ switch (action) {
     const after = viewPr(state.pr);
     if (after.state === 'MERGED') { merged(after); break; }
     if (after.mergeable === 'CONFLICTING') {
-      ask(`PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合进 ${branch}、解决冲突、跑相关检查后提交；之后重跑检查并重新批准。`);
+      ask(`PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合进 ${branch}，解决冲突并提交。流程会重跑检查并重新申请批准。`);
       output('route', 'fix');
       break;
     }

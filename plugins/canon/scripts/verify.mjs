@@ -1,5 +1,5 @@
 // 单轮取证核验（develop.bpmn「取证核验」）：选核验者（verify-lib.mjs 的 pickReviewer），给它机主确认过的意图、要回答的条目、作者自报与这次的范围，读回 canon-verify 代码块，结算后存进产物 verify.json。
-// 首次核验是全量的；之后每个新提交只做窄复核（过时的与上次没做到的条目、上次没解的反例、两次提交之间的增量）；提交没变、只是机主改过意图的，只回答改过的条目。
+// 首次核验覆盖全部意图条目；之后每个新提交只做窄复核（过时的与上次没做到的条目、上次没解的反例、两次提交之间的增量）；提交没变、只是机主改过意图的，只回答改过的条目。
 // 格式不对在同一会话里请它改正一次，仍不对这一步失败，不当作通过。
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -32,7 +32,7 @@ const divisionText = partial && ['意图由几个仓或几棒一起做，这个 
   division ? quoted('这次的分工，主 Agent 写的', division) : '没有写分工：照意图判断哪些条目归这次，说不准的写进正文。'].join('\n\n');
 const prompt = fill('verify.md', {
   subject: `要核验的是提交 ${head}（PR ${pr}，目标分支 ${base}）。`,
-  how: `你的工作树检出的就是 ${head}，它与目标分支的分叉点（对照用的 base 提交）是 ${fork}。\n\n- 全部改动：\`git diff ${fork} ${head}\`，提交：\`git log ${fork}..${head}\`\n- 基线对照：另开目录 \`git worktree add --detach <临时目录> ${fork}\`，用完删掉。`,
+  how: `你的工作树检出的就是 ${head}，它与目标分支的分叉点（对照用的 base 提交）是 ${fork}。\n\n- 全部改动：\`git diff ${fork} ${head}\`，提交：\`git log ${fork}..${head}\`\n- 需要基线对照时可另开目录 \`git worktree add --detach <临时目录> ${fork}\`，用完删掉。`,
   intent: [!intent.confirmed && '这份意图是 Agent 写的，机主还没确认过。照样逐条回答。', quoted('意图全文', intentText(intent))].filter(Boolean).join('\n\n'),
   items: asked.length ? quoted('每条恰好回答一次，编号以这里为准', itemsText(asked)) : '没有必须回答的条目。增量动到了哪一条，就重新回答那一条；都没动到，`items` 写 `[]`。',
   report: [quoted('自报未做与未验', selfReported(report)), notes.length ? quoted('之后每次修改时它写的说明', notes.map(note => `- ${note}`).join('\n')) : ''].filter(Boolean).join('\n\n'),

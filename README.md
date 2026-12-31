@@ -625,6 +625,8 @@ node scripts/check-plugins.mjs   # plugins/* 的 package.json 对协议 schema�
 
 ## 开发
 
+本地按需选用以下命令。
+
 ```sh
 npm ci
 node scripts/install-plugins.mjs          # 在每个带 package-lock.json 的插件目录里 npm ci（照 Coda 装版本目录的参数）
