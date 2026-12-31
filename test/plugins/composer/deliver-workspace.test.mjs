@@ -203,10 +203,10 @@ test('状态目录本身经软链接到达的照常认；手动交付找不到�
   assert.match(g.run('context').outputs.text, /没能在本机证实工作区在哪，下面的目录都写成相对工作区根的路径：没有目录 .*workspaces.*\n.*\n  1\. 推送（目录相对工作区根）/);
 });
 
-test('落盘的清单坏了或是旧版：收集、登记都写明原因并要求重新扫描，不抛异常；已合并成员的挂点不因此跳过', t => {
+test('落盘的清单坏了：收集、登记都写明原因并要求重新扫描，不抛异常；已合并成员的挂点不因此跳过', t => {
   const good = only(api()), { version, ...missing } = good;
   for (const [text, why] of [['{"mode":', /上次扫描留下的记录读不出来，请选「重新扫描」/], ['null', /读不出来，请选「重新扫描」/], ['{}', /读不出来，请选「重新扫描」/],
-    ...[[{ ...good, version: 1 }, /环境改动清单须是 v2，实际收到的是 1/], [missing, /实际收到的没有写版本/], [{ ...good, members: 'x' }, /环境改动清单不合规范/], [null, /实际收到的没有写版本/]]
+    ...[[{ ...good, version: 1 }, /环境改动清单不合规范/], [{ ...good, version: 3 }, /须是 v1 或 v2，实际收到的是 3/], [missing, /实际收到的没有写版本/], [{ ...good, members: 'x' }, /环境改动清单不合规范/], [null, /实际收到的没有写版本/]]
       .map(([snapshot, why]) => [JSON.stringify({ mode: 'environment', snapshot }), why])]) {
     const f = fixture(t), path = join(f.artifacts, 'environment.json');
     f.discover(good);
@@ -228,12 +228,12 @@ test('落盘的清单坏了或是旧版：收集、登记都写明原因并要�
   }
 });
 
-test('旧冻结环境留下的台账接不上工作区的清单：写明原因，不改台账', t => {
+test('目录会话留下的台账接不上工作区的清单：写明原因，不改台账', t => {
   const f = fixture(t), path = join(f.artifacts, 'deliver.json');
   const { workspaceId, environmentId, ownProjectId, ...rest } = f.ledger();
   writeFileSync(path, JSON.stringify({ ...rest, checkoutId: 'checkout-1', entryProjectId: 'p-coda' }));
   const before = readFileSync(path, 'utf8');
-  assert.match(f.run('environment', { SNAPSHOT: JSON.stringify(only(api())) }, 1).stderr, /台账来自旧冻结环境 checkout-1/);
+  assert.match(f.run('environment', { SNAPSHOT: JSON.stringify(only(api())) }, 1).stderr, /台账来自目录会话的工作树 checkout-1，现在是工作区 workspace-1/);
   assert.equal(readFileSync(path, 'utf8'), before);
 });
 

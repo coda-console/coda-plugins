@@ -24,7 +24,10 @@ if (!binary) {
   writeSync(2, 'Coda 没有交来 Grok CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 grok 这一项\n');
   process.exit(1);
 }
-const grok = spawn(binary, ['agent', '--no-leader', 'stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
+// Per-process switches leave the user's settings and resumable session files alone.
+const grok = spawn(binary, ['agent', '--no-leader', 'stdio'], {
+  env: { ...process.env, GROK_MEMORY: '0', GROK_SESSION_SEARCH: '0' }, stdio: ['pipe', 'pipe', 'pipe'],
+});
 let stderr = '';
 grok.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });
 const send = (stream, message) => stream.write(`${JSON.stringify(message)}\n`);

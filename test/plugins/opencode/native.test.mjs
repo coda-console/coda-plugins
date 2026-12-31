@@ -262,6 +262,19 @@ async function retrying(t, answers, config = {}, decide) {
   };
   return { prompt, turns, updates, request, sessionId, configOptions, restart, root, get agent() { return agent; } };
 }
+test('real OpenCode: history tools stay off on start and resume with home memory and full-text search configured',
+  { skip: !binary, timeout: 120_000 }, async t => {
+  const bodies = [];
+  const { prompt, restart } = await retrying(t, { Check: (_, body) => { bodies.push(body); return null; } },
+    { experimental: { home_memory: true, sqlite_fts: true } });
+  assert.equal((await prompt('Check first turn')).result?.stopReason, 'end_turn');
+  await restart();
+  assert.equal((await prompt('Check resumed turn')).result?.stopReason, 'end_turn');
+  assert.equal(bodies.length, 2);
+  assert.match(JSON.stringify(bodies[1].messages), /Check first turn/);
+  for (const body of bodies) assert.doesNotMatch(JSON.stringify(body.tools), /opencode[._]session[._](search|read)/);
+});
+
 const STOPPED = '用量窗口已满，明天 17:42 重置\n\nOpenCode 要等约 15 分钟才会重试，这一轮先结束。';
 
 test('real OpenCode: capacity admission refusal ends as a known service failure with the scheduled wait',

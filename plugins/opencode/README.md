@@ -2,6 +2,8 @@
 
 OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停止后台命令，前台命令边跑边显示输出。
 
+插件在会话进程的 `OPENCODE_FLAGS` 中固定 `-home_memory,-sqlite_fts`，关闭主目录记忆和跨会话全文检索。模型不再获得 `opencode.session.search` 和 `opencode.session.read`。已有会话仍可通过 `session/load` 恢复，配置文件和已保存的历史不变。
+
 清单的 `modes` 登记 Coda 的四档权限：`safe` 是 `["coda-safe"]`，`manual` 是 `coda-manual`，`auto` 是 `coda-auto`，`full` 是 `coda-full`，`default` 是 `auto`；选了 Agent 的「OpenCode 默认」（`unset`）就沿用运行机的默认模式与配置。需要 OpenCode 2.1.4 及以上（核对过 2.1.4 与 2.4.3）。
 
 四档是入口启动 `opencode acp` 时写进子进程 `OPENCODE_CONFIG_CONTENT` 的四个 `primary` Agent（`agent/modes.mjs` 定义，`agent/mode-config.mjs` 合并；用户的其他配置与自有 Agent 原样保留，同 ID 的用户 Agent 被替换，权限不会被调松），不改运行机上的任何配置文件。它们与 OpenCode 原生的 `build`、`plan` 和用户自定义的 Agent 并存，都在 ACP 的模式列表里；OpenCode 自身的强制策略（如机器、项目的限制）仍然生效。

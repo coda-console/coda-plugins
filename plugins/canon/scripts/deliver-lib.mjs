@@ -1,6 +1,6 @@
 // 环境交付（deliver.mjs）的纯函数：成员凭据核对、登记备注、开工范围、批准卡勾选项。不碰 git、gh、coda，测试直接引入。
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
-import { mountNamed, mountNames, obstacles, reasonsText } from './delivery-baseline.mjs';
+import { mountNamed, mountNames, obstacles, reasonsText, sameMount } from './delivery-baseline.mjs';
 import { allFine, credentialProblems } from './intent.mjs';
 import { clip, isSha, parsePrUrl } from './shared.mjs';
 
@@ -12,7 +12,7 @@ const scoped = m => ({ instanceId: m.instanceId, mount: m.mount, projectId: m.pr
 // 有改动的目录都在开工预计里、主 Agent 又没手动核对过，就直接算核对过；多出来的须它核对。
 export function autoScope(plan, members) {
   const ready = members.filter(m => m.delivery.state === 'ready'), expected = plan.expected.map(name => mountNamed(members, name).member);
-  if (!plan.manual && expected.length && ready.every(m => expected.includes(m))) plan.scope = ready.map(scoped);
+  if (!plan.manual && expected.length && ready.every(m => expected.includes(m) && !obstacles(m).length)) plan.scope = ready.map(scoped);
 }
 // 「核对本次范围」：备注是目录名。不通过返回原因。
 export function selectScope(plan, members, note) {
@@ -25,7 +25,7 @@ export function selectScope(plan, members, note) {
   return '';
 }
 // 这个目录现在的提交核对过没有。
-export const inScope = (plan, m) => plan.scope.some(s => s.instanceId === m.instanceId && s.projectId === m.projectId && s.head === m.head);
+export const inScope = (plan, m) => plan.scope.some(s => sameMount(s, m) && s.projectId === m.projectId && s.head === m.head);
 
 // —— 成员凭据 ——
 const DOUBT = '凭据里的这项信息读不懂';

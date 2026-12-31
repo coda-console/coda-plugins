@@ -58,6 +58,8 @@ function assertSealed(query, servers = ['coda']) {
   assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
   assert.equal(options.env.CLAUDE_CODE_SHELL, undefined);
   assert.deepEqual(Object.keys(options.env).filter(name => name.startsWith('CODA_')), []);
+  assert.equal(options.settings.autoMemoryEnabled, false);
+  assert.equal(options.settings.autoDreamEnabled, false);
   assert.equal(options.persistSession, undefined);
 }
 

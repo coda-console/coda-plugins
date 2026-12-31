@@ -18,6 +18,15 @@ export const DIGEST = seed => `sha256:${seed.repeat(64).slice(0, 64)}`;
 export const member = (mount, { state = 'ready', reasons = [], ...over } = {}) => { const name = mount.split('/').at(-1); return { instanceId: `i-${mount.replaceAll('/', '-')}`, mount, repo: `github.com/acme/${name}`, projectId: `p-${name}`,
   baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', worktree: 'present', branch: 'work', head: sha('1'), dirty: false, descendsFromFrozen: true, treeChanged: true, delivery: { state, reasons }, ...over }; };
 export const snapshot = (...members) => ({ version: 2, workspaceId: 'workspace-1', environmentId: 'environment-1', members: [member('coda', { head: sha('a') }), ...members] });
+// 按目录开的多仓会话的改动清单 v1：成员按目录与项目认，没有仓实例；入口在最前、目录是 self。over 可以改 disposition、reasons、mapping 等。
+export const legacy = (mount, { project = `p-${mount}`, ...over } = {}) => ({ mount, repo: `github.com/acme/${mount}`, baseRef: 'main', frozenCommit: sha('f'), expectedBranch: 'work', mapping: 'unique', projectId: project,
+  candidates: [{ id: project, name: mount }], worktree: 'present', branch: 'work', head: sha('1'), dirty: false, descendsFromFrozen: true, treeChanged: true, disposition: 'ready', reasons: [], ...over });
+export const legacyStill = (mount, over = {}) => legacy(mount, { head: sha('f'), treeChanged: false, disposition: 'unchanged', ...over });
+export const legacyEntry = (over = {}) => legacyStill('self', { mapping: 'entry', project: 'p-coda', repo: 'github.com/acme/coda', candidates: [{ id: 'p-coda', name: 'coda' }], ...over });
+export const legacySnapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-coda', members: members[0]?.mapping === 'entry' ? members : [legacyEntry(), ...members] });
+// 对不上项目的两种：没有登记、对得上两个。
+export const missing = { mapping: 'missing', projectId: null, candidates: [], reasons: ['NO_PROJECT'] };
+export const ambiguous = { mapping: 'ambiguous', projectId: null, candidates: [{ id: 'p-x', name: '甲' }, { id: 'p-y', name: '乙' }], reasons: ['AMBIGUOUS_PROJECT'] };
 
 // —— 成员运行与它的 PR ——
 // 凭据默认照现行成员流程带 ownerDecisions，确认没有留给用户决定的改动。
@@ -44,6 +53,11 @@ export function fixture(t) {
   const read = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
   const tool = (name, body) => { writeFileSync(join(bin, name), `#!${process.execPath}\nconst { readFileSync, writeFileSync, appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst root = process.env.FIXTURE, args = process.argv.slice(2);\nconst load = n => JSON.parse(readFileSync(join(root, n + '.json'), 'utf8'));\nappendFileSync(join(root, 'calls'), JSON.stringify([${JSON.stringify(name)}, ...args, process.env.CODA_THREAD_ID ? 'with-thread' : 'no-thread']) + '\\n');\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   tool('coda', String.raw`
+// 目录会话的工作树在哪：用例没给 workspace 就是问不到。
+if (args[0] === 'query') {
+  if (JSON.stringify(args) !== JSON.stringify(['query', 'coda/thread@1', 'thread-1', 'workspace']) || !require('node:fs').existsSync(join(root, 'workspace.json'))) process.exit(2);
+  console.log(JSON.stringify(load('workspace'))); process.exit(0);
+}
 if (args[0] !== 'self') process.exit(2);
 const input = JSON.parse(args[2]);
 if (args[1] === 'node-history') { if (input.run !== process.env.GITHUB_RUN_ID) process.exit(1); console.log(JSON.stringify({ instances: load('history')[input.node] ?? [] })); }

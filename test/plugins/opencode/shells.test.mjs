@@ -7,7 +7,7 @@ import { EventEmitter, once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { OpenCodeShells } from '../../../plugins/opencode/agent/shells.mjs';
-import { compactionJobsEnvironment, shellChannel, shellEnvironment } from '../../../plugins/opencode/agent/shell-channel.mjs';
+import { sessionFlagsEnvironment, shellChannel, shellEnvironment } from '../../../plugins/opencode/agent/shell-channel.mjs';
 import { providerEnvironment } from '../../../plugins/opencode/agent/providers.mjs';
 
 function fixture() {
@@ -361,13 +361,16 @@ test('compaction_jobs is turned on through OPENCODE_FLAGS alone, unless it was c
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'experimental.json'), '{}');
   const flags = env => {
-    const made = compactionJobsEnvironment(env, root);
+    const made = sessionFlagsEnvironment(env, root);
     assert.equal(made.OPENCODE_CONFIG_CONTENT, env.OPENCODE_CONFIG_CONTENT);
-    return made.OPENCODE_FLAGS;
+    const values = made.OPENCODE_FLAGS.split(',');
+    assert.deepEqual(values.filter(flag => /home_memory|sqlite_fts/.test(flag)), ['-home_memory', '-sqlite_fts']);
+    return values.slice(0, -2).join(',') || undefined;
   };
   const inline = (experimental, env = {}) => flags({ ...env, OPENCODE_CONFIG_CONTENT: `{"experimental":${experimental}}` });
   assert.equal(flags({}), 'compaction_jobs');
-  assert.equal(flags({ OPENCODE_FLAGS: 'todo, -sqlite_fts' }), 'todo,-sqlite_fts,compaction_jobs');
+  assert.equal(flags({ OPENCODE_FLAGS: 'todo, -sqlite_fts, home_memory, sqlite_fts' }), 'todo,compaction_jobs');
+  assert.equal(inline('{"home_memory":true,"sqlite_fts":true}'), 'compaction_jobs');
   assert.equal(inline('{"todo":true}'), 'compaction_jobs');
   assert.equal(inline('{file:experimental.json}'), 'compaction_jobs');
   for (const chosen of ['true', 'false']) {

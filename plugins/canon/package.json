@@ -7,7 +7,7 @@
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "4.0.0",
+  "version": "4.1.0",
   "type": "module",
   "categories": [
     "工作流程"
@@ -24,6 +24,11 @@
     ],
     "coda/workflow-run@2": [
       "read"
+    ]
+  },
+  "optionalUses": {
+    "coda/thread@1": [
+      "workspace"
     ]
   },
   "license": "MIT",

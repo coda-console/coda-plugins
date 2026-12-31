@@ -155,22 +155,22 @@ test('Grok\'s questions are a plain form, answered as Grok takes them, and withd
 test('the entry forwards Coda instructions to the Grok CLI in CODA_TOOLS unchanged', t =>
   relaysInstructions(t, 'grok', 'bin/grok', ['agent', '--no-leader', 'stdio'], { list: {}, delete: {} }, { tool: 'grok' }));
 
-test('the entry starts the CLI in CODA_TOOLS, not the one in ~/.grok/bin', async t => {
+test('the selected CLI starts with native memory and cross-session search off', async t => {
   const home = mkdtempSync(join(tmpdir(), 'grok-entry-tools-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const cliAt = (path, marker) => {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('../relay-fixture.mjs', import.meta.url)))} ${marker} "$@"\n`, { mode: 0o755 });
+    writeFileSync(path, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('../relay-fixture.mjs', import.meta.url)))} ${marker} "$@" "$GROK_MEMORY" "$GROK_SESSION_SEARCH"\n`, { mode: 0o755 });
   };
   const chosen = join(home, 'chosen/grok');
   cliAt(join(home, '.grok/bin/grok'), 'home'); cliAt(chosen, 'chosen');
   const messages = [], p = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: home, onMessage: m => messages.push(m),
-    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ grok: chosen }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') } });
+    env: { ...process.env, HOME: home, GROK_MEMORY: '1', GROK_SESSION_SEARCH: '1', CODA_TOOLS: JSON.stringify({ grok: chosen }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('grok') } });
   t.after(async () => { await p.terminate(1500); p.kill(); });
   await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
   await p.request('session/new', { cwd: home, mcpServers: [] }, { timeout: 5000 });
   await p.request('session/prompt', { sessionId: 'native', prompt: [{ type: 'text', text: 'hi' }] }, { timeout: 5000 });
-  assert.deepEqual(JSON.parse(messages.find(m => m.params?.update?.content).params.update.content.text).argv, ['chosen', 'agent', '--no-leader', 'stdio']);
+  assert.deepEqual(JSON.parse(messages.find(m => m.params?.update?.content).params.update.content.text).argv, ['chosen', 'agent', '--no-leader', 'stdio', '0', '0']);
 });
 
 test('the manifest declares the grok tool, found where the installer puts it and then on the PATH, and the Grok agent needs it', () => {

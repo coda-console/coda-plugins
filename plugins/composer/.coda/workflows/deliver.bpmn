@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="deliver-definitions" targetNamespace="https://coda.pub/plugins/composer">
-  <!-- 需求交付：统一的多仓开发交付协调器（README「需求交付」）。发现会话工作区各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」交出的 memberReady v1），
+  <!-- 需求交付：统一的多仓开发交付协调器（README「需求交付」）。发现会话多仓工作树或环境工作区里各仓的改动，登记成员（review/simple、composer/develop 停在「待交付」交出的 memberReady v1），
        单张批准卡签署本阶段，逐仓串行合并，在每仓真实的合并提交上运行它批准的合并后流程；台账是产物里的 deliver.json v2。
        成员的 memberReady 带可选字段 reviewOverride（评审要求修改、主 Agent 带问题放行）时，批准卡在该成员下写明未关闭的必须修与放行理由，它也是签署内容的一部分。BPMN 2.0，由 Coda 执行。 -->
   <message id="cancel" name="workflow.cancel" />
@@ -27,7 +27,7 @@
     <userTask id="brief" name="写需求" coda:wake="false" coda:noteLabel="第一行需求名，空一行后是目标与完成标准">
       <documentation>用户在这个会话里开启了需求交付：一个需求跨几个仓库，要一起验收、一起批准合并。你是主 Agent，协调各仓的成员流程，达标后统一交付。
 现在把和用户聊定的需求写下来：备注第一行是需求名，空一行后是目标与完成标准。
-答复后流程先读会话工作区里各仓的改动，在「登记成员」里告诉你每个仓怎样交接：小改动用 simple，复杂的用 develop，都传 delivery="{{run.id}}"；成员检查通过后停在「待交付」交出 memberReady，再回来登记。
+答复后流程先读会话里各仓的改动，在「登记成员」里告诉你每个仓怎样交接：小改动用 simple，复杂的用 develop，都传 delivery="{{run.id}}"；成员检查通过后停在「待交付」交出 memberReady，再回来登记。
 {{if run.message = "" then "" else "发起时带的需求：\n" + run.message + "\n"}}设备验收：{{if inputs.devices then "开启，登记后统一验收一次" else "未开启"}}{{if inputs.device = "" then "" else "，验收设备 " + inputs.device}}。
 {{if brief-result.feedback = null then "" else brief-result.feedback}}</documentation>
       <extensionElements><coda:choice id="start" name="开始" primary="true" note="required" /></extensionElements>
@@ -104,7 +104,7 @@
     <sequenceFlow id="preauth-answered" sourceRef="preauthorization" targetRef="preauth-end" />
     <endEvent id="preauth-end" name="预授权已处理" />
 
-    <!-- 发现：环境会话读工作区的改动清单（只收 v2）并严格校验；宿主明说会话没有工作区才降级为多仓收集，仍只收 memberReady v1。 -->
+    <!-- 发现：读多仓会话的改动清单并严格校验：按目录开的给 v1，环境的工作区给 v2，两种都收；宿主明说会话没有冻结的环境才降级为多仓收集，仍只收 memberReady v1。 -->
     <serviceTask id="discover" name="读取环境改动" coda:action="session-environment-changes" />
     <boundaryEvent id="not-environment" attachedToRef="discover"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="not-environment-plain" sourceRef="not-environment" targetRef="plain" />
@@ -351,7 +351,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <sequenceFlow id="acceptance-sign" sourceRef="acceptance-route" targetRef="sign-next" />
 
     <!-- 签署：本阶段的待签成员按顺序在各自的仓、head 上列出挂点 merged 的加入者，记下 optionsDigest 与候选项。
-         工作区里的仓按仓实例认（instance），没有工作区的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
+         环境工作区里的仓按仓实例认（instance），目录会话（清单 v1，没有仓实例）与不是多仓的会话按项目认（project）。两个参数互斥，写了空值也算写了，所以各走各的节点。 -->
     <scriptTask id="sign-next" name="下一个待签成员" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements><coda:output name="route" /><coda:output name="member" /><coda:output name="instance" /><coda:output name="project" /><coda:output name="commit" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-next</script>

@@ -11,6 +11,19 @@ export function agyTool(env = process.env) {
   try { path = JSON.parse(env.CODA_TOOLS).agy; } catch {}
   return typeof path === 'string' && path ? path : null;
 }
+// --disable-memory is a global switch (before acp). 1.5.21 predates the
+// memory tools and rejects the switch. Probe only the parser, never a prompt.
+// Only a definite unknown flag should remove the switch, even on timeout.
+export function acpArgs(binary, args = ['acp'], env = process.env, run = spawnSync) {
+  const flag = '--disable-memory';
+  const probe = run(binary, [flag, 'acp', '--help'], {
+    encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { PATH: env.PATH, HOME: env.HOME, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+  });
+  if (probe.status === 2 && /flags? provided but not defined: -{1,2}disable-memory\b/.test(probe.stderr)) return args;
+  return [flag, ...args];
+}
+
 // `agy --version` run once, and the first x.y.z it printed on either output (null for none): the one reading of the version,
 // which the resources show (they give it what is left of their time).
 export const asked = (binary, timeout = 30_000) => spawnSync(binary, ['--version'], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });

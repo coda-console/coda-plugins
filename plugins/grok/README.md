@@ -2,6 +2,8 @@
 
 Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的「Grok」显示账号与额度，可从 Coda 安装和登录。
 
+插件只在会话进程中设置 `GROK_MEMORY=0` 和 `GROK_SESSION_SEARCH=0`，关闭原生跨会话记忆和会话搜索。Grok 仍能按原会话号续聊。未改动运行机的配置、已有历史或 Coda 研究记忆。
+
 清单的 `modes` 是 `manual: null`、`auto: "auto"`、`full: "always-approve"`、`safe: []`、`default: null`（没有人工审批档，新会话未选择时沿用运行机配置）。
 
 不声明 `systemPrompt`；会话指令由 Coda 后端在新会话第一次非斜杠命令的用户输入前送入单独的文本块，恢复会话不再送，插件不用处理。
