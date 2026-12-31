@@ -327,8 +327,9 @@ export class ClaudeSession {
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
-      // Claude Code's own environment notes speak of the machine it runs on, and it has no public option to change them. The Shell
-      // it names is right only outside Nocturne with a login shell given by the project machine, which its `SHELL` is set to (below).
+      // Claude Code's own environment notes speak of the machine it runs on, and it has no public option to change them. Outside
+      // Nocturne with a login shell from the project machine its `SHELL` is that one (below), so the Shell it names is right. In
+      // Nocturne only a Mac lender's can be (a Linux one's is the guest's), so the Shell is always named there.
       // Remove this once Claude Code officially lets a host say which machine the notes are of.
       if (facts) context += `\nClaude Code 自己写的环境说明里，${this.lent || !facts.loginShell ? 'Platform、Shell 和 OS Version' : 'Platform 和 OS Version'} 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。`;
       // The project machine searches the workspace alone (layer.mjs RG); elsewhere on its tree Grep and Glob go over the mount.
