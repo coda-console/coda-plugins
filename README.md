@@ -642,7 +642,9 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 本地每轮最多并行跑 3 个测试文件。默认测试、手动全量复跑（`npm run test:all`）、块检查和分组、分片复跑共用当前 Git 工作树的锁。重复启动会报错退出，等前一轮结束再重试。不同工作树可以同时跑。
 
-GitHub PR CI 检查插件版本和所有插件的清单与工作流，同时把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
+GitHub PR CI 始终检查插件版本和所有插件的清单与工作流，结果汇总到 `check`。如果能确认整个 PR 只改了仓库根 `AGENTS.md` 或 `.coda/review.md` 的普通文本（可同时修改），就跳过测试分片。增删、改名、文件模式变化或无法确认范围时照跑全量。发布时始终跑全量。
+
+全量测试把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
 新增的测试文件自动进分片，没有实测数字的先按半秒估；分片之间差得多了，就照日志里的 `[文件耗时]` 行更新 `ci-durations.json`。
 复跑某个分片用 `node scripts/ci-tests.mjs --shard 3/12`。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。
