@@ -140,23 +140,26 @@ class Spent {
   }
   // `usage` for the response, or nothing where no token was used, told at `now`. `requested`: the model asked where the query (`query`)
   // runs on a model service (restarted), null on Claude's own, told at the top level. `chosen`: the session's model as Coda has it,
-  // which what has times and no label is told as asked on: Coda counts the turn, and a total alone, on that row.
+  // which what has times and no name to be told by is told as asked on: Coda counts the turn, and a total alone, on that row.
   report(requested, now, query, chosen) {
     const models = [...this.models.values()].filter(({ counts }) => !none(counts)), loose = this.loose && !none(this.loose.counts) ? this.loose : null;
-    const all = [...models, ...(loose ? [loose] : [])];
+    const all = [...models, ...(loose ? [loose] : [])], top = tellable(requested), turn = tellable({ asked: chosen, ...top });
     if (!all.length) return {};
     const sum = all.map(({ counts }) => counts).reduce(plus);
     const usage = { totalTokens: total(sum), inputTokens: sum.inputTokens, outputTokens: sum.outputTokens,
       ...(sum.cachedReadTokens === null ? {} : { cachedReadTokens: sum.cachedReadTokens }),
-      ...(sum.cachedWriteTokens === null ? {} : { cachedWriteTokens: sum.cachedWriteTokens }), ...requested };
+      ...(sum.cachedWriteTokens === null ? {} : { cachedWriteTokens: sum.cachedWriteTokens }), ...top };
     const timed = all.some(({ cells }) => [...cells].some(([slot, { counts }]) => slot !== slotOf(now) && !none(counts)));
-    if (timed && loose && !loose.label && (requested || chosen)) loose.label = requested ?? { asked: chosen };
     // The breakdown is all that Coda counts when it is there: one that leaves out a part is not told. A service's one model is no
     // breakdown (the SDK's name for it is only the name asked, not the model that ran), unless it has times, or is of a query before.
     const parted = timed || this.parted || all.some(each => each.query !== query && JSON.stringify(each.label) !== JSON.stringify(requested));
-    if (loose ? !parted || !loose.label : requested && models.length === 1 && !parted) return { usage };
+    if (!parted && (loose || requested && models.length === 1)) return { usage };
     const rows = new Spent();
-    for (const { label, counts, cells } of all) rows.addModel(label, counts, cells);
+    for (const { label, counts, cells } of all) {
+      let told = tellable(label);
+      if (!told.model && !told.asked && !told.served) { if (!timed || !turn.asked) return { usage }; told = { ...turn, ...told }; }
+      rows.addModel(told, counts, cells);
+    }
     usage.breakdown = [...rows.models.values()].flatMap(({ label, counts, cells }) => {
       if (!timed) return [{ ...label, ...said(counts) }];
       const parts = [...cells].sort(([a], [b]) => a - b).map(([, cell]) => cell).filter(cell => !none(cell.counts));
@@ -166,6 +169,9 @@ class Spent {
     return { usage };
   }
 }
+// The identity `label` as it is told: Coda takes a name of 1–200 characters with no NUL, and drops the whole usage for one of another
+// kind. A name with nothing left is not told.
+const tellable = label => Object.fromEntries(['model', 'service', 'asked', 'served'].map(name => [name, label?.[name]?.replaceAll('\0', '').slice(0, 200)]).filter(([, value]) => value?.trim()));
 const said = counts => Object.fromEntries(Object.entries(counts).filter(([, value]) => value !== null));
 const joined = (a, b) => {
   const cells = new Map(a);

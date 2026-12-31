@@ -23,6 +23,10 @@ export function serviceReference(url) {
   return found ? `coda://${found[1]}/${found[2].toLowerCase()}` : null;
 }
 
+// The identity `label` of a model as the usage tells it: Coda takes a name of 1–200 characters with no NUL, and drops the whole usage
+// for one of another kind. A name with nothing left is not told.
+export const tellable = label => Object.fromEntries(['model', 'service', 'asked'].map(name => [name, label?.[name]?.replaceAll('\0', '').slice(0, 200)]).filter(([, value]) => value?.trim()));
+
 // The services chosen, in the order chosen: each its address, title and key (read from the file Coda keeps it in). One not
 // on this machine, or speaking another API, is left out.
 export function chosenServices(env = process.env) {
@@ -95,7 +99,7 @@ export class ServiceModels {
   }
   // The `usage` a prompt answers with (usage.mjs), with what its turn was bound to. An answer of a prompt that sent no model request (a
   // command such as `/status`) has none, and one whose turn was bound to nothing says nothing of any model.
-  usage(sessionState, usage) { return usage && sessionState.codaRequested ? { ...usage, ...sessionState.codaRequested } : usage; }
+  usage(sessionState, usage) { return usage && sessionState.codaRequested ? { ...usage, ...tellable(sessionState.codaRequested) } : usage; }
   // A stop that comes while a turn waits on the move has no turn of codex-acp's to interrupt yet: it is the waiting turn's,
   // which ends cancelled with its input not given (`route` says so).
   cancel(sessionId) { if (this.moving === sessionId) this.stopped = true; }

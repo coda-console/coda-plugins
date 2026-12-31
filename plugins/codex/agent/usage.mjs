@@ -25,7 +25,7 @@
 //     never a negative increase.
 // A prompt that sent no model request (`/status`) has no increase and no usage. Cache writes are part of `input` in Codex's count as
 // cache reads are: the uncached input leaves out both.
-import { services } from './providers.mjs';
+import { services, tellable } from './providers.mjs';
 
 const FIELDS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const counts = value => Object.fromEntries(FIELDS.map(field => [field, Number.isSafeInteger(value?.[field]) && value[field] > 0 ? value[field] : 0]));
@@ -65,19 +65,20 @@ export class SessionUsage {
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
   // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
-  // model as Coda has it (to the 200 characters it takes), with times alone.
+  // model as Coda has it, with times alone; so is a part with no name to be told by.
   take(rootThreadId, own, chosen) {
     const spent = [...this.spent].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
     if (!spent.length) return null;
     const now = slotOf(this.now()), timed = spent.some(({ slot }) => slot !== now);
     const all = spent.map(({ value }) => value).reduce(sum), four = told(all);
-    const ownModel = own?.asked ?? own?.model ?? (timed ? chosen : null), buckets = new Map();
+    const ownModel = own?.asked ?? own?.model, turn = tellable(own).asked ?? tellable({ asked: chosen }).asked, buckets = new Map();
     // Usage by model, where a subagent runs on another model than its parent: each bucket needs a name to be told, as the parent's
     // is known, and a subagent's is on the parent's service when the parent is on one (a thread runs on one provider). With times,
     // Codex's own models are told as asked: the row Coda counts the turn on (its `countUsage`), so that its tokens and turns stay one row.
     for (const { threadId, slot, at, value } of spent) {
       const asked = threadId === rootThreadId ? ownModel : this.models.get(threadId) ?? ownModel;
-      const label = !ownModel ? null : own?.service ? { service: own.service, asked } : timed ? { asked } : { model: asked };
+      let label = tellable(own?.service ? { service: own.service, asked } : timed ? { asked } : own && { model: asked });
+      if (!label.asked && !label.model) label = timed && turn ? { ...label, asked: turn } : null;
       const key = JSON.stringify([label, timed ? slot : null]), before = buckets.get(key);
       buckets.set(key, { label, at: Math.max(at, before?.at ?? at), value: before ? sum(before.value, value) : value });
     }
@@ -102,7 +103,7 @@ export function codexUsage({ now = Date.now } = {}) {
   const safely = (work, fallback = null) => { try { return work(); } catch (error) { process.stderr.write(`Codex 用量统计出错：${error.message}\n`); return fallback; } };
   const take = sessionState => {
     const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
-    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model?.slice(0, 200));
+    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model);
   };
   return {
     notice: (rootThreadId, notification) => safely(() => of(rootThreadId).notice(notification)),

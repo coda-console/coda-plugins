@@ -229,6 +229,42 @@ test('the session\'s model told as asked is no longer than Coda takes, however l
   assert.deepEqual([told.totalTokens, told.breakdown.map(({ asked, inputTokens, outputTokens }) => [asked, inputTokens, outputTokens])], [15, [[id.slice(0, 200), 10, 5]]]);
 });
 
+// The names a usage says, at the top and in its parts: each one Coda takes (1–200 characters, no NUL), or it would drop the usage whole.
+const names = usage => [usage, ...(usage.breakdown ?? [])].flatMap(part => ['asked', 'served', 'model'].filter(name => name in part).map(name => part[name]));
+const takes = usage => { assert.ok(names(usage).every(name => name.trim() && name.length <= 200 && !name.includes('\0')), JSON.stringify(names(usage))); assert.ok((usage.breakdown ?? []).every(part => names(part).length)); };
+
+test('a subagent\'s model of a name longer than Coda takes is told to 200 characters, in an answer and in an error', t => {
+  services.models.push({ id: 'magpie/responses/ds', model: 'ds', codaService: 'magpie/responses' }); t.after(() => services.models.pop());
+  class RequestError extends Error { constructor(code, message, data) { super(message); Object.assign(this, { code, data }); } }
+  const long = 'm'.repeat(202), state = { sessionId: 'r', codaModel: 'magpie/responses/ds', codaRequested: null };
+  for (const end of [usages => services.usage(state, usages.take(state)), usages => usages.failed(new RequestError(-32603, 'Internal error', {}), state, RequestError).data._meta.coda.usage]) {
+    const at = clock('2026-12-31T23:59:00Z'), usages = codexUsage({ now: at.now }), root = thread('r'), child = thread('c');
+    for (const event of [root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), { method: 'item/started', params: { threadId: 'r', item: { type: 'subAgentActivity', agentThreadId: 'c', model: long } } }, child.started('c1')]) usages.notice('r', event);
+    at.set('2027-01-01T00:01:00Z'); usages.notice('r', child.call('c1', response({ input: 40, output: 4 })));
+    const told = end(usages);
+    takes(told);
+    assert.deepEqual([told.totalTokens, slots(told.breakdown)], [154, [['magpie/responses/ds', '2026-12-31T23:5', 100, 10], [long.slice(0, 200), '2027-01-01T00:0', 40, 4]]]);
+  }
+});
+
+test('a service\'s model of a name longer than Coda takes is told to 200 characters, at the top and in the parts; one with no name left is the session\'s with times, and the total alone without', () => {
+  const service = 'coda://openai-responses/6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13', long = 'x'.repeat(210);
+  const run = (asked, child, crossing) => {
+    const at = clock('2026-12-31T10:01:00Z'), usages = codexUsage({ now: at.now }), root = thread('r'), other = thread('c'), state = { sessionId: 'r', codaModel: 'magpie/responses/ds[high]', codaRequested: { service, asked } };
+    for (const event of [root.started('t1'), root.call('t1', response({ input: 100, output: 10 })), { method: 'item/started', params: { threadId: 'r', item: { type: 'subAgentActivity', agentThreadId: 'c', model: child } } }, other.started('c1')]) usages.notice('r', event);
+    if (crossing) at.set('2026-12-31T10:11:00Z');
+    usages.notice('r', other.call('c1', response({ input: 40, output: 4 })));
+    const told = services.usage(state, usages.take(state));
+    takes(told); assert.deepEqual([told.totalTokens, told.service], [154, service]);
+    return [told.asked, told.breakdown?.map(part => [part.service, part.asked])];
+  };
+  const cut = long.slice(0, 200);
+  for (const crossing of [false, true]) assert.deepEqual(run(long, 'a\0b', crossing), [cut, [[service, cut], [service, 'ab']]]);
+  assert.deepEqual(run('ds', '\0', false), ['ds', undefined]);
+  assert.deepEqual(run('ds', '\0', true), ['ds', [[service, 'ds'], [service, 'ds']]]);
+  assert.deepEqual(run('\0', 'mini', true), [undefined, [[service, 'magpie/responses/ds'], [service, 'mini']]]);
+});
+
 test('parts add up to the turn\'s total, none below 0, where Codex tells more cached than input', () => {
   const at = clock('2026-12-31T10:01:00Z'), usage = new SessionUsage({ now: at.now }), root = thread('root');
   feed(usage, root.started('t1'), root.call('t1', response({ input: 100, cached: 150, output: 10 })));

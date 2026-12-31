@@ -657,6 +657,31 @@ test('with times, what no model is told of is on the session\'s model as asked: 
   }
 });
 
+test('a name is told as Coda takes it, or the usage would be dropped whole: no NUL and 200 characters, on a service and on Claude\'s own models, with times or none', () => {
+  const long = 'x'.repeat(210), cut = long.slice(0, 200), names = usage => [usage, ...(usage.breakdown ?? [])].flatMap(part => ['asked', 'served', 'model'].filter(name => name in part).map(name => part[name]));
+  const run = (requested, models, crossing) => {
+    const { at, usage } = fresh('2026-12-31T10:01:00Z', false, ...requested), [main] = Object.keys(models);
+    usage.heard(answer('a', main, api(10, 1)));
+    if (crossing) at.set('2026-12-31T10:11:00Z');
+    const { usage: said } = told(usage, result(models), 'opus');
+    assert.ok(names(said).every(name => name.trim() && name.length <= 200 && !name.includes('\0')), JSON.stringify(names(said)));
+    assert.equal(said.totalTokens, Object.values(models).reduce((sum, each) => sum + each.inputTokens + each.outputTokens, 0)); sound(said);
+    return [said.asked, said.breakdown?.map(({ service, asked, served, model }) => [service, asked, served, model].filter(Boolean))];
+  };
+  const on = asked => [{ service: service.service, asked }], of = service.service;
+  assert.deepEqual(run(on(long), { [long]: model(10, 1) }, false), [cut, undefined]);
+  assert.deepEqual(run(on(long), { [long]: model(10, 1) }, true), [cut, [[of, cut]]]);
+  for (const crossing of [false, true]) {
+    assert.deepEqual(run(on(long), { [long]: model(10, 1), 'a\0b': model(5, 1) }, crossing), [cut, [[of, cut], ['ab']]]);
+    assert.deepEqual(run([], { [long]: model(10, 1) }, crossing), [undefined, [[cut]]]);
+    assert.deepEqual(run([], { m: model(10, 1, 0, 0, { canonicalModel: long }) }, crossing), [undefined, [[cut]]]);
+  }
+  // With no name left: the session's model with times, the total alone without.
+  assert.deepEqual(run([], { m: model(10, 1), '\0': model(5, 1) }, false), [undefined, undefined]);
+  assert.deepEqual(run([], { m: model(10, 1), '\0': model(5, 1) }, true), [undefined, [['m'], ['opus']]]);
+  assert.deepEqual(run(on('\0'), { '\0': model(10, 1) }, true), [undefined, [[of, 'opus']]]);
+});
+
 test('with no difference to go by (a loaded session\'s first turn, a process that ended) a response\'s input and output have their own times too', () => {
   for (const resumed of [true, false]) {
     const { at, usage } = fresh('2026-12-31T10:09:00Z', resumed);
