@@ -101,6 +101,8 @@ test('in Nocturne Claude has its own twelve tools and the services by name, with
   // The guest's own, whatever the project machine's login shell, which Claude is told.
   assert.equal(options.env.SHELL, '/bin/bash');
   assert.ok(options.systemPrompt.append.includes('/usr/bin/zsh'));
+  // Claude Code's own notes speak of the machine it runs on, the guest's shell included.
+  assert.ok(options.systemPrompt.append.includes('Claude Code 自己写的环境说明里，Platform、Shell 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。'));
 });
 
 test('in Nocturne a session without a service by name needs none, and does not look for the controller\'s tools', async t => {
@@ -120,6 +122,9 @@ test('through the built-in MCP nothing changes: the controller\'s tools alone, `
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')).mcpServers), ['controller', 'coda']);
   assert.deepEqual([options.permissionMode, options.allowDangerouslySkipPermissions, options.env.SHELL], ['dontAsk', false, '/usr/bin/zsh']);
   assert.equal(options.hooks.PreToolUse, undefined);
+  // The shell Claude Code names is the project machine's login shell here, so it is not called wrong.
+  assert.ok(options.systemPrompt.append.includes('Claude Code 自己写的环境说明里，Platform 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。'));
+  assert.ok(!options.systemPrompt.append.includes('Shell 和'));
   assert.equal(configOptions[0].currentValue, 'dontAsk');
   assert.equal(configOptions[0].options.length, 6);
   assert.match((await c.mode('default')).error.message, /主控批准/);
