@@ -26,8 +26,10 @@ const instructions = { mode: 'append', content: [{ type: 'text', text: 'instruct
 const tokyo = { root: '/srv/app', platform: 'Linux', osVersion: 'Ubuntu 24.04', machineName: 'build-box',
   loginShell: '/bin/bash', timeZone: 'Asia/Tokyo' };
 const told = '本会话的文件操作和命令都在build-box上执行（Linux Ubuntu 24.04，shell：/bin/bash），工作区：/srv/app。';
-// Through the built-in MCP Claude Code's own `SHELL` is the project machine's, so only the other two of its notes are wrong.
+// Through the built-in MCP, given the project machine's login shell, Claude Code's own `SHELL` is that one and only the other two
+// of its notes are wrong; given none, the shell it names is the lender's as well.
 const corrected = 'Claude Code 自己写的环境说明里，Platform 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。';
+const correctedShell = 'Claude Code 自己写的环境说明里，Platform、Shell 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。';
 
 async function scratch(t) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-project-'));
@@ -105,7 +107,7 @@ test('a new and a resumed isolated session are told the project machine and its 
 test('facts not given are left out, and a zone missing or not an ICU name is UTC in the date told and in TZ alike', async t => {
   // In Tokyo (and in POSIX `GMT+5`, five hours behind) it is another day.
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-18T20:00:00Z') });
-  const linux = `本会话的文件操作和命令都在项目机上执行（Linux）。\n当前日期：2026-12-18。\n${corrected}`;
+  const linux = `本会话的文件操作和命令都在项目机上执行（Linux）。\n当前日期：2026-12-18。\n${correctedShell}`;
   for (const [facts, said] of [[{ platform: 'Linux' }, linux], [{ platform: 'Linux', timeZone: 'GMT+5' }, linux],
     [{ platform: 'Linux', timeZone: 'Etc/GMT-9' }, linux],
     // With no facts of the project machine there is nothing to hold Claude Code's notes against.
