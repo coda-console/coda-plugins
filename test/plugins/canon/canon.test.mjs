@@ -22,8 +22,8 @@ const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 
 test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明三条流程怎么开', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '4.1.2', 114, '6.110.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['4.1.2', '4.1.2', '6.110.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '4.1.3', 114, '6.110.0']);
+  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['4.1.3', '4.1.3', '6.110.0']);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
   for (const part of ['合入目标分支', 'report', 'confirm: true', 'message', '为什么', '做成什么样（编号，写在哪、看到什么）', '不做不动', '怎么做不写', 'deliver', 'develop', 'title', 'expected', 'intent']) assert.ok(instructions.includes(part), part);
@@ -53,13 +53,13 @@ test('三条流程合乎方言，结束输出照约定，挂点与输入照约�
   }
 });
 
-test('只读桥：owner-context 给意图、分工、是不是只做一部分；意图取用依次是所属交付公开的、多棒确认的、自己的需求原文，读不到就报错', async t => {
+test('只读桥：run 只取一次运行记录；owner-context 按所属交付、多棒确认、自己的需求原文取意图，保留分工和确认状态', async t => {
   const threads = {}, runs = {}, composers = {}, requirements = {}, handlers = new Map(), reads = [];
   await activate({
     self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose: () => handlers.delete(name) }; } },
     ...quiet,
-    get: async ({ kind, id }) => { if (kind === 'coda/thread@1') reads.push(id); const found = ({ 'coda/thread@1': threads, 'coda/composer@1': composers }[kind] ?? runs)[id]; if (found instanceof Error) throw found; return found ?? null; },
-    query: async ({ id }, name) => { if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
+    get: async ({ kind, id }) => { reads.push(['get', kind, id]); const found = ({ 'coda/thread@1': threads, 'coda/composer@1': composers }[kind] ?? runs)[id]; if (found instanceof Error) throw found; return found ?? null; },
+    query: async ({ kind, id }, name) => { reads.push(['query', kind, id, name]); if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
     list: async (kind, filter) => { assert.deepEqual([kind, filter], ['coda/workflow-run@2', { scope: 'local' }]); return listed; },
   });
   const listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
@@ -112,7 +112,7 @@ test('只读桥：owner-context 给意图、分工、是不是只做一部分；
   for (const session of ['nowhere', undefined, 'loop', 't0', 'lost']) await assert.rejects(from(session), /会话的上级没有读全/, String(session));
   reads.length = 0;
   await assert.rejects(from('t0'), /没有读全/);
-  assert.equal(reads.filter(id => /^t\d/.test(id)).length, 16);
+  assert.equal(reads.filter(([op, kind, id]) => op === 'get' && kind === 'coda/thread@1' && /^t\d/.test(id)).length, 16);
   // 恰好 16 层、最上面的确实没有上级：算读全了。
   for (let i = 0; i < 16; i++) threads[`d${i}`] = { spec: i < 15 ? { parent: { id: `d${i + 1}` } } : {} };
   runs.intent.spec.origin = { session: 'd15' };
@@ -123,8 +123,13 @@ test('只读桥：owner-context 给意图、分工、是不是只做一部分；
   await assert.rejects(context({ run: '' }), /需要 run/);
 
   make('run', { origin: {} });
-  assert.deepEqual(await handlers.get('run')({ run: 'run' }), { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'develop', state: 'running', spec: runs.run.spec, status: runs.run.status, requirement: requirements.run });
+  reads.length = 0;
+  const record = await handlers.get('run')({ run: 'run' });
+  assert.deepEqual(reads, [['get', 'coda/workflow-run@2', 'run']]);
+  assert.deepEqual(record, { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'develop', state: 'running', spec: runs.run.spec, status: runs.run.status });
+  reads.length = 0;
   assert.deepEqual(await handlers.get('run')({ run: 'gone' }), { found: false });
+  assert.deepEqual(reads, [['get', 'coda/workflow-run@2', 'gone']]);
   assert.deepEqual((await handlers.get('pull-request-runs')({ project: 'p', url: 'https://github.com/A/b/pull/1' })).runs.map(run => run.id), ['a']);
   assert.deepEqual(await handlers.get('node-history')({ run: 'run', node: 'x' }), { instances: [{ executionId: 'e' }] });
   await deactivate();
