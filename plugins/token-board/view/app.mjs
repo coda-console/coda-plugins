@@ -1,4 +1,5 @@
-// Token 消耗榜页面：目录聚合视图，只读目录里本插件的记录（协议 token-board/usage@1），不给模块发消息，不逐台读。
+// Token 消耗榜页面：目录聚合视图，读目录里本插件的记录（协议 token-board/usage@1），不给模块发消息，不逐台读；看得见、时间段又包含此刻时另开这台模块的流 `live`，
+// 收到的实时来源换掉目录里同一条当天曲线（lib/merge.mjs 的 withLive），其余照旧。
 // 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
 // 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
 // 榜单与曲线查询 Cube；重画时同一个人、同一个型号沿用同一个节点（dom.mjs），只改变了的文字、只挪换了名次的那几栏。
@@ -6,12 +7,14 @@
 // 不伪造对端；版本较旧、预算省略等没有对端明细的，写明原因，不猜。本机已确认方向、对端没确认的借用（格子的好友为空串）写「借入（对端未确认）」，不当作自用，也不记到任何好友名下。
 // 页面没有分享开关（用量默认向好友公开），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 import { DIMENSIONS, DRILL_ORDER, curvePoints, dimensionLabel, queryCube, removeFilter, sliceFacts, totals } from '../lib/cube.mjs';
-import { summarize } from '../lib/merge.mjs';
+import { summarize, withLive } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
 import { cleanText } from '../lib/usage.mjs';
 import { RANGES, SLOT_MS, canShiftForward, midnight, relative, resolveWindow, shiftWindow } from '../lib/time-window.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { create, draw, h, patch, s, widget } from './dom.mjs';
+import { dots } from './dots.mjs';
+import { liveSources } from './live.mjs';
 import { shortModel } from './model-name.mjs';
 import { rolling } from './roller.mjs';
 
@@ -72,6 +75,15 @@ const makeName = (author, title) => accordName({ author, title });
 const nameOf = (author, title) => widget(makeName, [author, title, nameStyle]);
 // 曲线画到此刻、「N 分钟前更新」、跨过午夜后的「今天」都跟着时钟走：每分钟按当前时刻重算，不读任何东西。
 setInterval(changed, 60_000);
+
+// ——— 实时 ———
+// 页面看得见、时间段又包含此刻，才开着自己这台模块的流；别的时候关掉，各台机器与好友也就不再往外发。没有这条流（还没升级）就照目录里的记录画。
+const live = liveSources(changed);
+function follow() {
+  const state = !document.hidden && from <= now && now < to ? [...records.values()].find(({ owner, spec }) => owner === coda.machine?.id && spec?.record === 'state') : null;
+  live.want(state ? `coda-view://record/${KIND}/${encodeURIComponent(state.id)}/streams/live?scope=all` : null);
+}
+document.addEventListener('visibilitychange', () => { follow(); if (!document.hidden) changed(); });
 
 // ——— 时间条与选择弹层 ———
 const dateValue = at => {
@@ -177,7 +189,8 @@ let summary;
 function refresh() {
   now = Date.now();
   ({ from, to } = resolveWindow(selection, now));
-  const all = [...records.values()];
+  follow();
+  const all = withLive([...records.values()], now < to ? live.sources : new Map(), now);
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));
   summary = summarize(all, { from, to, prices, now, range: selection.range ?? selection.unit });
   states = summary.states;
@@ -276,15 +289,17 @@ function exploration({ cube, board: ranking, mine }) {
   const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
     ? h('section', {}, mineTitle(mine.machines.map(shown)), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
   const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
-  const list = !(empty && filters.length) && (q.rows.length || ranking.unshared) ? usageList(q, lines, ranking, noPeers) : null;
+  const list = (!empty || !filters.length || q.rows.some(row => row.running)) && (q.rows.length || ranking.unshared) ? usageList(q, lines, ranking, noPeers) : null;
   return [header, plot, list, detail, local, noPeers ? noFriends() : null];
 }
 
-// 一栏左下角那一格：这个人（或这一项所属的人）的数据有多新。
-function statusOf({ updatedAt }) {
+// 一栏左下角那一格：接着实时的写几个会话在跑，没有的写这个人（或这一项所属的人）的数据有多新。
+function statusOf({ running, val, updatedAt }, color) {
+  if (running) return [dots(running, val, color), h('span', {}, `${running} 个在跑`)];
+  if (running === 0) return '没在跑';
   if (!updatedAt) return null;
   const minutes = Math.floor((now - updatedAt) / 60_000);
-  return minutes < 1 ? '刚刚更新' : minutes < 60 ? `${minutes} 分钟前更新` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前更新` : `${Math.floor(minutes / 1440)} 天前更新`;
+  return h('span', { class: 'fresh' }, minutes < 1 ? '刚刚更新' : minutes < 60 ? `${minutes} 分钟前更新` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前更新` : `${Math.floor(minutes / 1440)} 天前更新`);
 }
 // 右上角的主指标：窗口包含此刻时 Token 写完整数字、逐位滚动，别的用缩写。
 const amountOf = row => (metric === 'tokens' && to > now ? rolling(count(row.val)) : format(row.val));
@@ -303,7 +318,7 @@ function usageList(q, lines, ranking, noPeers) {
   const limited = models && q.rows.length > TOP_MODELS;
   const all = q.canDrill || q.metricUnsupported ? q.rows : q.rows.toSorted((a, b) => b.val - a.val);   // 构成在图里按固定次序，在榜上按大小
   const row = (row, i) => {
-    const color = colors.get(row.key) ?? colors.get('__other__');
+    const color = colors.get(row.key) ?? colors.get('__other__') ?? cssColor(['tertiary', '#8e8e93']);
     const drill = () => navigate([...filters, { dim: groupBy, value: row.key }], row.nextDim);
     const pin = models && i >= TOP_MODELS ? h('button', { class: 'pin act', onclick: () => {
       pinned = pinned.includes(row.key) ? pinned.filter(k => k !== row.key) : [...pinned, row.key];
@@ -311,14 +326,14 @@ function usageList(q, lines, ranking, noPeers) {
     } }, pinned.includes(row.key) ? '移回其他' : '拉进曲线') : null;
     const label = people ? nameOf(row.author, row.label) : labelOf(groupBy, row.key, row.label);
     const ledger = people ? ranking.entries.find(e => e.author === row.author)?.ledger : null;
-    return h('div', { key: row.key, class: row.self ? 'row me' : 'row' },
-      h('button', { class: 'drill', disabled: q.metricUnsupported, onclick: q.canDrill ? drill : () => light(row.key) },
-        h('span', { class: 'rank num', style: { background: q.metricUnsupported ? '' : `color-mix(in srgb, ${color} 24%, transparent)` } }, String(i + 1)),
+    return h('div', { key: row.key, class: `row${row.self ? ' me' : ''}${row.running ? ' on' : ''}` },
+      h('button', { class: 'drill', disabled: q.metricUnsupported, onclick: row.nextDim ? drill : () => light(row.key) },
+        h('span', { class: 'rank num', style: { background: q.metricUnsupported ? '' : `color-mix(in srgb, ${color} 24%, transparent)` } }, String(i + 1), row.running ? h('i', { class: 'ring', style: { borderColor: color } }) : null),
         h('span', { class: 'cells' },
           h('span', { class: 'upper' }, h('span', { class: 'name' }, h('span', { class: 'truncate' }, label), row.self && row.author ? h('span', { class: 'tag' }, '我') : null, ledgerTag(ledger)),
             h('span', { class: 'amt num' }, q.metricUnsupported ? '—' : amountOf(row))),
-          h('span', { class: 'lower' }, h('span', { class: 'live num' }, statusOf(row)), h('span', { class: 'sub num' }, q.metricUnsupported ? null : noteOf(row, q.canDrill)))),
-        h('span', { class: q.canDrill ? 'chev' : 'chev none', 'aria-hidden': 'true' })), pin);
+          h('span', { class: 'lower' }, h('span', { class: 'live num' }, statusOf(row, color)), h('span', { class: 'sub num' }, q.metricUnsupported ? null : noteOf(row, q.canDrill)))),
+        h('span', { class: row.nextDim ? 'chev' : 'chev none', 'aria-hidden': 'true' })), pin);
   };
   return h('section', { key: JSON.stringify([filters, groupBy]) }, h('h2', {}, people && !noPeers ? '好友榜' : DIMENSIONS[groupBy].label, people && !noPeers ? addButton() : null),
     h('div', { class: 'list', slide: true }, (limited && !showAll ? all.slice(0, TOP_MODELS) : all).map(row)),
@@ -419,6 +434,7 @@ function trendPlot({ starts, ends }, lines) {
     const points = line.points.map(([at, v]) => [x(at), y(v)]), [cx, cy] = points.at(-1);
     return s('g', attrs,
       s('path', { d: smooth(points), fill: 'none', 'stroke-dasharray': line.dashed ? '5 4' : undefined, 'stroke-width': line.self ? 2.5 : 1.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', style: { stroke: line.color } }),
+      line.running ? s('circle', { class: 'halo', cx: cx.toFixed(2), cy: cy.toFixed(2), r: 3, style: { fill: line.color } }) : null,
       s('circle', { cx: cx.toFixed(2), cy: cy.toFixed(2), r: 3, style: { fill: line.color } }));
   });
 

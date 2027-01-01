@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友公开）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.22.0",
+  "version": "0.23.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -24,7 +24,7 @@
   "optionalUses": {
     "friends/social@1": ["read", "publish"],
     "friends/agent-lending@1": ["read"],
-    "coda/accord@1": ["read"],
+    "coda/accord@1": ["read", "friend-streams"],
     "coda/usage@1": ["executions"],
     "coda/plugin@1": ["read"],
     "magpie/models@1": ["read"],
@@ -233,11 +233,30 @@
         },
         "status": { "type": "object", "additionalProperties": false },
         "operations": {},
+        "streams": {
+          "live": {
+            "description": "实时的当天曲线，开在 state 记录上，ndjson 一行一帧，空行是心跳。每份来源（一台机器）第一帧是 { type: \"source\", own, author, sourceId, body, running }：body 是此刻的 coda/token-today 记录体，比目录里那条多了还没入账的用量，running 是 { 型号名: 几个会话在跑 }；之后只发变了的槽 { type: \"source\", own, author, sourceId, slots, running }，按槽整个替换，值为 null 的槽没有了；窗口滚动或槽宽变了重发整份。{ type: \"gone\", author, sourceId } 是这份来源断了。own 说明是自己的机器还是好友的。",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "scope": { "enum": ["machine", "all"], "description": "machine 只有这台机器；all（不写时）是自己各台加好友，给榜单页面。" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "shared": {
+            "description": "给好友读的实时用量，帧同 live：自己各台机器里在当前好友身份名下的来源，没有别的好友的，也没有会话标题、机器名和访客用量。只答好友网关名单里的好友，别人是 403。",
+            "frames": true,
+            "input": { "type": "object", "additionalProperties": false }
+          }
+        },
         "capabilities": {
-          "read": { "title": "读各台机器的 Token 用量、分享状态与镜像的好友记录", "read": true, "audiences": { "plugin": {} } }
+          "read": { "title": "读各台机器的 Token 用量、分享状态与镜像的好友记录", "read": true, "streams": ["live"], "audiences": { "plugin": {} } }
         }
       }
     ],
+    "friendStreams": [{ "kind": "token-board/usage@1", "streams": ["shared"] }],
     "protocolImplementations": ["token-board/usage@1"],
     "directoryViews": ["board"],
     "views": [

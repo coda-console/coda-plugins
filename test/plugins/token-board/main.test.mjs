@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
+import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { buildArchiveBodies, buildTodayBody, modelName, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
@@ -54,6 +55,9 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
   for (const key of Object.keys(held)) delete held[key];
   const host = {
     calls, published, attempts, retractCalls, queued, touched, views, records,
+    streams: new Map(),        // 模块登记的记录流：名字 → 处理函数
+    live: undefined,           // 后端实时流的快照 { buckets, sessions }；undefined 是老后端，没有这条流
+    liveOpen: 0,               // 此刻开着几条后端的实时流
     usage,
     appUsage: [],              // 插件自报桶（buckets 的 scope: 'app'，每行带 app）；宿主声明 capabilities.bucketScope 才会被读
     bucketReads: [],           // buckets 查询收到的入参
@@ -105,6 +109,19 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
     litellm: new Error('offline'),   // 价目表的响应体（仿 LiteLLM 的 JSON）；Error 是拉取抛它，{ status } 是 HTTP 失败
     coda: {
       plugin: { id: 'token-board', path: '/plugin', state },
+      stream: async (kind, name, handler) => { assert.equal(kind, USAGE_PROTOCOL); host.streams.set(name, handler); return { dispose() { host.streams.delete(name); } }; },
+      frames: { read: readFrames, write: writeFrames },
+      // 后端的实时流：第一帧是 host.live 给的快照，开着不断。
+      openStream: async (ref, name, { signal }) => {
+        assert.deepEqual([ref, name], [{ kind: 'coda/usage@1', id: 'local' }, 'live'], '这些用例里只有本机的后端可接');
+        if (!host.live) throw gone('not_found');
+        host.liveOpen += 1;
+        signal.addEventListener('abort', () => { host.liveOpen -= 1; });
+        return new Response(new ReadableStream({ start(controller) {
+          controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: 'snapshot', at: now, ...host.live })}\n`));
+          signal.addEventListener('abort', () => controller.error(signal.reason));
+        } }));
+      },
       views: { register: (id, provider) => { views.set(id, provider); return { dispose() { views.delete(id); } }; } },
       settings: { get: async () => { host.settingsReads += 1; return {}; }, onChange: () => { host.settingsReads += 1; return { dispose() {} }; } },
       get: async ref => {
@@ -154,8 +171,8 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
           return structuredClone(host.lendingEntries);
         }
         if (kind === USAGE_PROTOCOL) {
-          assert.deepEqual(filter, { scope: 'local' });
-          return host.written.map(({ key, spec }) => ({ key, spec: structuredClone(spec), local: true }));
+          if (filter) assert.deepEqual(filter, { scope: 'local' });
+          return host.written.map(({ key, spec }) => ({ id: `id-${key}`, key, spec: structuredClone(spec), local: true }));
         }
         touched.add(kind);
         assert.deepEqual(filter, { scope: 'local' });
@@ -1351,7 +1368,7 @@ test('作者 A → B → A：中间没同步过就不恢复旧的 synced', async
 
 // ——— 对 coda/accord@1 只读 spec.author ———
 
-test('对 coda/accord@1 只读它的 spec.author（get 与 watch）：整套发布、榜单流程不 query、不 call、不 list 它；清单只在 optionalUses 里要 read', async t => {
+test('对 coda/accord@1 只读它的记录（get 与 watch）：整套发布、榜单流程不 query、不 call、不 list 它；清单只在 optionalUses 里要 read 与开好友流的 friend-streams', async t => {
   freeze(t);
   const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] });
   host.machine = 'machine-1';
@@ -1368,7 +1385,7 @@ test('对 coda/accord@1 只读它的 spec.author（get 与 watch）：整套发�
   const dir = new URL('../../../plugins/token-board/', import.meta.url);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
   assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
-  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [LENDING]: ['read'], 'coda/accord@1': ['read'], 'coda/usage@1': ['executions'], 'coda/plugin@1': ['read'], [SAME]: ['read'], [ROUTER]: ['read'] });
+  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [LENDING]: ['read'], 'coda/accord@1': ['read', 'friend-streams'], 'coda/usage@1': ['executions'], 'coda/plugin@1': ['read'], [SAME]: ['read'], [ROUTER]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
   assert.ok(!readFileSync(new URL('view/app.mjs', dir), 'utf8').includes('coda/accord@1'), '页面不碰 Accord');
 });
@@ -3055,4 +3072,79 @@ test('本机记账：历史回填按归档窗口用宿主已落库的桶重算�
   host.usage = [bucket(at), tagged(at, GUEST, { input: 600 })];
   await host.sync();
   assert.deepEqual(meteredOf(host).map(spec => [spec.body.day, spec.body.items[0].slots[0][1]]), [[dayOf(at), 600]], '重算后整份换掉，不和上一份相加');
+});
+
+// ——— 实时 ———
+
+// 经模块登记的流看：`frames` 是收到的帧，`leave()` 走开。
+async function visit(host, name, { input = {}, caller = {} } = {}) {
+  const ctrl = new AbortController(), response = await host.streams.get(name)(new Request('http://x/'), { input, caller, signal: ctrl.signal }), frames = [], seen = { status: response.status, frames, ended: false, leave: () => ctrl.abort() };
+  if (response.status === 200) (async () => { for await (const frame of readFrames(response.body)) frames.push(frame); })().catch(() => {}).finally(() => { seen.ended = true; });
+  return seen;
+}
+const comes = async done => { for (let i = 0; i < 300 && !done(); i++) await new Promise(resolve => realSetTimeout(resolve, 10)); assert.ok(done(), '没等到'); };
+const visitor = author => ({ friend: { author, machine: 'key', bindingAuthor: author ?? FRIEND, channel: 'node:n1', scope: 's' } });
+
+test('好友来看实时用量：作者为空（证书过期）、不在好友名单里的都是 403；名单里的看得到，不再是好友了就断', async t => {
+  freeze(t);
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [{ ...bucket(startOfBucket(now)), person: AUTHOR, service: null, asked: 'opus', served: null, model: null }], sessions: [] };
+  activate(host.coda);
+  assert.equal((await visit(host, 'shared', { caller: visitor(FRIEND) })).status, 403, '还没同步过，不知道谁是好友');
+  await host.boot();
+  for (const author of [null, `ed25519:${'c'.repeat(64)}`, AUTHOR]) assert.equal((await visit(host, 'shared', { caller: visitor(author) })).status, 403);
+  assert.equal((await visit(host, 'shared')).status, 403, '不是好友来访');
+  assert.equal(host.liveOpen, 0, '拒绝的不算有人在看');
+  const seen = await visit(host, 'shared', { caller: visitor(FRIEND) });
+  await comes(() => seen.frames.length);
+  assert.deepEqual([seen.frames[0].author, seen.frames[0].sourceId], [AUTHOR, 'machine-1']);
+  host.friends = [];
+  await host.friendsChanged();
+  await host.debounced();
+  await comes(() => seen.ended && !host.liveOpen);
+});
+
+test('发布的当天曲线带上好友可以拨的这台（state 记录的 ID 与本机的机器钥匙），目录里的那份不带；没有 Accord 就不带', async t => {
+  freeze(t);
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  const latest = () => host.published.filter(item => item.kind === todayKind).at(-1).body;
+  activate(host.coda);
+  await host.boot();
+  assert.ok(!('live' in latest()));
+  host.accord = { spec: { author: AUTHOR }, status: { certificate: { key: 'ed25519:machine', root: AUTHOR } } };
+  await host.sync();
+  assert.deepEqual(latest().live, { id: 'id-state', machine: 'ed25519:machine' });
+  assert.ok(readTodayRecord({ id: 'machine-1', body: latest() }));
+  assert.ok(!('live' in host.usageRecords().find(spec => spec.kind === todayKind).body));
+});
+
+test('实时里先冒出来的新型号：价格记录补写一次，不等下一分钟；走了以后后端的流关掉，也不再写', async t => {
+  freeze(t);
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [], sessions: [{ key: 1, person: AUTHOR, agent: 'claude', model: 'claude-opus-5-5', running: true, said: { at: now, usage: { asked: 'claude-opus-5-5', inputTokens: 5 } } }] };
+  activate(host.coda);
+  await host.boot();
+  const before = host.replaces, priced = () => host.written.some(({ spec }) => spec.record === 'prices' && 'claude-opus-5-5' in spec.models);
+  assert.ok(!priced());
+  const seen = await visit(host, 'live');
+  await comes(priced);
+  assert.equal(host.replaces, before + 1);
+  assert.deepEqual(seen.frames[0].running, { 'claude-opus-5-5': 1 });
+  seen.leave();
+  await comes(() => !host.liveOpen);
+});
+
+test('老后端没有实时流：页面开着也不报错，目录里的记录照常', async t => {
+  freeze(t);
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  activate(host.coda);
+  await host.boot();
+  const seen = await visit(host, 'live');
+  await host.curve();
+  assert.deepEqual([seen.status, seen.frames, seen.ended, host.status().lastError], [200, [], false, null]);
+  seen.leave();
 });

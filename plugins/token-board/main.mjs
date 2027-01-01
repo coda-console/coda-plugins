@@ -1,5 +1,6 @@
 // Token 消耗榜的模块（Coda 的 docs/plugins.md「插件宿主」）。随后端启动（onStartupFinished）：
-// - 读本机用量（coda/usage@1 的 buckets，只读、不推送，所以按需拉取）；本机用量与当天曲线只靠本机用量，不依赖签名发布；
+// - 读本机用量（coda/usage@1 的 buckets，按需拉取）；本机用量与当天曲线只靠本机用量，不依赖签名发布；
+// - 实时：有人看榜单时才接本机、自己别的机器与好友的实时用量，经流 `live`（给页面与自己别的机器）与 `shared`（给好友）发出去，没人看就全关掉（lib/live-hub.mjs）；
 // - 好友能力只经可选的 friends/social@1 网关：用量默认向好友公开，没有分享开关；有网关、有本机身份就每 10 分钟把月块日归档（`coda/token-day`）和 48 小时曲线（`coda/token-today`）交给网关发布，
 //   规范哈希去重、证书过期与暂停的排队、恢复后自动补发都由网关负责；没装或停用好友插件时，本机统计与曲线照常，同步状态报 no_gateway；
 // - 同型号映射只来自可选的 magpie/models@1（本机 Magpie 插件）与 model-router/models@1（本机模型路由插件）：取数时各读一次，各自的映射只套在各自提供的服务的行上，且只套本机自己的行；发布的记录各行带上归并名（`u`），别台读到后直接用，不拿本机映射去套别人的行；
@@ -7,7 +8,7 @@
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
 // - 维护性清理：换了月块拆法的旧块、过期或明确失权的借用块、换成机器 ID 之前的旧随机 UUID 留下的记录，按本机 sourceId 逐条（带 id）经网关撤回；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
-//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作。每种记录都是一份全集，用 `coda.replace` 整份交出；
+//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议没有操作，只有上面两条流。每种记录都是一份全集，用 `coda.replace` 整份交出；
 // - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成两样（lib/lending.mjs）：
 //   这台的 `lending` 记录（和好友之间的、近 32 天的，按大小切成几条，含好友与授权，只在本机目录里）；和按型号汇总、不含授权号的 `coda/token-lending` v1 月块（基础行之外只带直接对端公钥的扩展字段，见 lib/lending.mjs），
 //   与用量一起放进本机记录，经好友网关发布给好友（只写借入，好友点开型号看得到借自谁）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
@@ -15,7 +16,7 @@
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // - 消费方根签的通用资源消耗记录（`coda/resource-usage`）：提供机（coda/usage@1 的 `receipts`，老后端没有就当空）的本地回执与好友网关镜像的同类记录一起放进目录（只读，不进 SHARED_KINDS，不发布、不撤回），
 //   页面按 (作者, kind, id) 去重后并进消耗榜；应用名（回执里的 app）经可选的 coda/plugin@1 读本机插件的显示名；
-// - 机主身份（哪些带 person 的桶算机主自用）：有好友网关就用它给的本机作者；没有（没装、停用）就退到本机核心资源 `coda/accord@1` 的 `spec.author`（可选、只读，监听它的变化），
+// - 机主身份（哪些带 person 的桶算机主自用）：有好友网关就用它给的本机作者；没有（没装、停用）就退到本机核心资源 `coda/accord@1` 的 `spec.author`（可选，监听它的变化），
 //   两者都没有就没有机主身份，只留无 person 的匿名桶；不管哪种，别的 person 的桶（访客与他人的未签用量）都不算机主自用。
 // - 本机记账（`metered` 记录，只在本机目录里，不发布、不撤回）：本机作为提供方已记账、却不进本机用量记录的那部分——Agent 轮次桶里的访客行（回不回签都算），
 //   与宿主支持 `scope: 'app'`（coda/usage@1 记录的 `spec.capabilities.bucketScope`）时的插件自报桶；按（UTC 日, 人）各一条，每次同步按归档窗口用宿主已落库的桶整份重算（旧口径不叠加）。
@@ -26,9 +27,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
-  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
+  DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, SOURCE_ID, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
   buildMeteredBodies, confirmServices, fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, namedServices, needsInterface, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
 } from './lib/usage.mjs';
+import { LiveHub } from './lib/live-hub.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
 const KIND = 'token-board/usage@1';
@@ -54,7 +56,6 @@ const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
 const MAX_PAGES = 10_000;   // 翻页读回执与网关记录的熔断：只防后端一直给新游标把内存吃光；游标重复就早停，正常的几十页以上数据集不受它限制
 const MAX_EXECUTION_PAGES = 4000;   // 借用执行记录一页 50 条，最多读二十万条；再多就标没读全
-const SOURCE_ID = /^[^\s/]{1,100}$/;
 const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND];
 // 从好友网关只读镜像的 kind：多出消费方签的 `coda/resource-usage`。它绝不进 SHARED_KINDS：那份清单决定本机发布与撤回什么，关掉分享不能撤别人（含访客）签的记录。
 const MIRROR_KINDS = [...SHARED_KINDS, RESOURCE_USAGE_KIND];
@@ -180,6 +181,8 @@ class Board {
     this.receiptsIncomplete = false;   // 本机回执上次没读全、沿用着旧快照
     this.mirrorCut = new Set();        // 镜像里 coda/resource-usage 被截断、沿用着旧快照的作者
     this.receiptSeq = null;      // 最近一次看到的提供机状态里的 receiptSeq：变了才重读回执
+    this.usedNames = new Set();  // 价格记录算过的型号名
+    this.live = new LiveHub(coda, KIND, this);
     this.pluginNames = {};       // 本机已安装插件的 `{ [插件 ID]: 显示名 }`，给页面把回执里的 app 换成名字
   }
 
@@ -247,10 +250,21 @@ class Board {
   start() {
     const { coda } = this;
     this.disposables.push(coda.views.register('board', { open: () => {} }));
+    this.stream('live', (request, { input, signal }) => this.live.serve(input.scope ?? 'all', signal));
+    // 好友来访由插件自己核对：此刻绑定着的作者，且在好友网关给的名单里；看着的时候不再是好友了，就到此为止。
+    this.stream('shared', (request, { caller, signal }) => {
+      const author = caller?.friend?.author, allowed = () => Boolean(author) && this.friends.includes(author);
+      return allowed() ? this.live.serve('shared', signal, allowed) : Response.json({ error: '不是好友' }, { status: 403 });
+    });
+    this.live.run();
     // 首跳不阻塞 activate；首跳之后每 10 分钟同步一次、每分钟重算曲线。
     const first = setTimeout(() => { this.timers.delete(first); this.begin().catch(() => {}); }, FIRST_SYNC_DELAY_MS);
     first.unref?.();
     this.timers.add(first);
+  }
+  stream(name, handler) {
+    Promise.resolve(this.coda.stream(KIND, name, handler)).then(handle => { if (this.stopped) handle.dispose(); else this.disposables.push(handle); })
+      .catch(e => console.error(`Token 消耗榜登记不了流 ${name}：`, message(e)));
   }
   async begin() {
     await this.loadRecords();
@@ -265,6 +279,7 @@ class Board {
   }
   stop() {
     this.stopped = true;
+    this.live.stop();
     for (const timer of this.timers) { clearTimeout(timer); clearInterval(timer); }
     this.timers.clear();
     for (const disposable of this.disposables.splice(0)) { try { disposable.dispose(); } catch {} }
@@ -302,7 +317,8 @@ class Board {
     const error = [...new Set([this.lastError, this.curveError, this.meteredError].filter(Boolean))].join(' · ') || null;
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0, provider: this.provider };
-    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.metered, ...this.lending.map(body => ({ record: 'lending', body }))]);
+    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.metered, ...this.lending.map(body => ({ record: 'lending', body })), ...this.live.records]);
+    this.usedNames = new Set(used.keys());
     // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
     const sources = [{ ...this.prices, key: 'prices' }];
     if (this.prices !== this.builtin) sources.push({ ...this.builtin, key: 'prices/builtin' });
@@ -332,7 +348,34 @@ class Board {
       return this.coda.replace(KIND, this.items().filter(item => item.spec.record !== 'lending'));
     }));
     this.writes = next.catch(e => console.error('Token 消耗榜写不进记录：', message(e)));
+    this.live.refresh();
     return this.writes;
+  }
+
+  // ——— 实时（lib/live-hub.mjs）要的 ———
+
+  // 哪些行算机主自用，同 readBuckets；第一轮同步读过网关才知道。
+  get person() { return this.gatewayAvailable ? this.currentAuthor : this.owner; }
+  get identified() { return this.ready && this.gatewayAvailable !== null; }
+  async liveLabels(rows) {
+    const same = await this.sameLoader()(rows);
+    await this.confirmed(rows, same.flatMap(([, services]) => services));
+    return { same, recovery: readRecovery(this.dir) };
+  }
+  // 实时里出现了还没查过价的型号：记上，重写一次价格记录。
+  priceModels(names) {
+    const unseen = [...names].filter(name => !this.usedNames.has(name));
+    if (!unseen.length) return;
+    for (const name of unseen) this.usedNames.add(name);
+    this.project();
+  }
+  // 好友拨到这台看实时用量要的：这台 `state` 记录的 ID 与本机的好友机器钥匙。还没写过记录、没有 Accord 时是 null，好友就当这台没有实时。
+  async liveEndpoint() {
+    try {
+      const id = (await this.coda.list(KIND, { scope: 'local' })).find(entry => entry.spec?.record === 'state')?.id, accord = await this.coda.get(ACCORD);
+      const machine = accord?.status?.certificate?.key ?? accord?.spec?.author;
+      return id && machine ? { id, machine } : null;
+    } catch { return null; }
   }
   // 本机桶里算作机主的：匿名桶（无 person）与机主本人的桶（person 是机主身份）；别的 person 的访客与他人的未签桶一律不算机主自用。
   // 机主身份：有好友网关就是它给的本机作者（没有身份就没有机主身份）；没有网关就退到本机 coda/accord@1 的 spec.author，读不到也是没有。
@@ -347,9 +390,13 @@ class Board {
   }
   async mapped(fetched, loadSame) {
     const same = await loadSame(fetched);
-    return same.reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), await this.confirmed(fetched, same.flatMap(([, services]) => services)));
+    await this.confirmed(fetched, same.flatMap(([, services]) => services));
+    return this.labelled(fetched, same);
   }
-  // 服务写成对象地址（不说接口）的行，换成同一个 UUID 的带接口的引用：只认见过并存下的、同型号映射给的与空间的模型服务目录里的（后面的更新前面的）；目录只在有这样的行时读，读不到就按前两者。
+  labelled(rows, same) {
+    return same.reduce((marked, [names, services, final]) => markSame(marked, names, services, { final }), confirmServices(rows, [...this.services.values()]));
+  }
+  // 服务写成对象地址（不说接口）的行要换成同一个 UUID 的带接口的引用，把用得上的引用记进 this.services：只认见过并存下的、同型号映射给的与空间的模型服务目录里的（后面的更新前面的）；目录只在有这样的行时读，读不到就按前两者。
   async confirmed(rows, refs) {
     const listed = needsInterface(rows) ? await this.coda.modelServices.listPhysical().catch(() => []) : [];
     const services = new Map([...namedServices(rows.map(row => row.service)), ...this.services, ...namedServices([...refs, ...listed.map(({ kind, id }) => `coda://${kind}/${id}`)])]);
@@ -358,7 +405,6 @@ class Board {
       this.servicesDirty = true;
     }
     if (this.servicesDirty) this.servicesDirty = !this.save('services.json', Object.fromEntries(services));
-    return confirmServices(rows, [...services.values()]);
   }
   // 插件自报桶（`scope: 'app'`，每行带 app）：宿主没声明这个能力（旧宿主）、没有提供机记录或报 invalid_input 就没有这一路，返回空；别的错照抛，留着上一份本机记账。
   async appBuckets(from, to, loadSame) {
@@ -666,12 +712,12 @@ class Board {
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;
-        const { certState, pausedKinds = [] } = gateway.status;
+        const { certState, pausedKinds = [] } = gateway.status, live = await this.liveEndpoint();
         const sent = [];
         let switched = false;
         for (const [kind, id, body] of jobs) {
           let result;
-          try { result = await this.coda.call(gateway.ref, 'publish', { kind, id, body }); } catch (e) { result = { state: 'error', error: message(e) }; }
+          try { result = await this.coda.call(gateway.ref, 'publish', { kind, id, body: kind === TODAY_CURVE_KIND && live ? { ...body, live } : body }); } catch (e) { result = { state: 'error', error: message(e) }; }
           if (result.state === 'error') this.lastError = `发布 ${id} 失败：${result.error ?? '未知错误'}`;
           else {
             // 按网关实际签名的作者登记；途中身份换了，后面的清理与成功确认都不再基于旧作者。

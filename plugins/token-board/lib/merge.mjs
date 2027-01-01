@@ -15,14 +15,15 @@ import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { HOUR_MS } from './time-window.mjs';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, readArchiveRecord, readMeteredRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, serviceKey, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
+import { sourceKey } from './live-source.mjs';
+import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, once, readArchiveRecord, readMeteredRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, serviceKey, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
 // 签名记录的写法；本机用量记录没有版本（同一来源只取本机的，不比版本）。
 const asRecord = (spec, author, version) => ({ author, kind: spec.kind, id: spec.id, version, body: spec.body });
 // 撤回留下的空记录体：好友撤回了就是没分享。
-const withdrawn = spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body);
+const withdrawn = once(spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body));
 // 一台设备的稳定标识：目录条目的持有方，没有取来源 ID，再没有取展示名。
 const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
 const tokensOf = row => row.input + row.output + row.cacheRead + row.cacheWrite;
@@ -115,6 +116,28 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
   });
 }
 
+// 实时的记录体算到此刻为止：钟过了半点、新窗口的那一份还没到，也不当它没更新到现在。
+const upTo = (body, now) => ({ ...body, windowEnd: Math.max(body.windowEnd, (Math.floor(now / body.slotMs) + 1) * body.slotMs) });
+/**
+ * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是断开的时刻，目录里有更新的就用目录的，这份不再要（从 `live` 删掉）。
+ * 还接着的条目带 `running`（`{ 型号名: 几个在跑 }`）。自己的机器按来源 ID 认，目录里还没有它的用量记录就先不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
+ */
+export function withLive(entries, live, now) {
+  if (!live.size) return entries;
+  const idOf = ({ record, kind, sourceId, author, id }) => (kind !== TODAY_CURVE_KIND ? null : record === 'usage' ? sourceId : record === 'mirror' ? sourceKey({ author, sourceId: id }) : null);
+  const listed = Map.groupBy(entries.filter(({ spec }) => spec && idOf(spec)), ({ spec }) => idOf(spec)), swapped = new Map(), added = [];
+  for (const [key, { source: { own, author, sourceId, body, running }, at }] of live) {
+    const held = listed.get(own ? sourceId : key) ?? [], version = at ?? now;
+    if (at !== null && held.some(({ version: written, spec }) => Number(own ? written : spec.version) >= at)) { live.delete(key); continue; }
+    if (own && !held.length) continue;
+    const spec = own ? held[0].spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
+    const entry = { ...held[0], version, spec: { ...spec, body: upTo(body, now) }, ...(at === null && { running }) };
+    for (const one of held) swapped.set(one, null);
+    if (held.length) swapped.set(held[0], entry); else added.push(entry);
+  }
+  return [...entries.flatMap(entry => { const swap = swapped.get(entry); return swap === undefined ? [entry] : swap ? [swap] : []; }), ...added];
+}
+
 /**
  * entries：目录里本协议的记录条目 `{ owner, location, local, version, id, spec }`；`[from, to)` 是时间窗。
  * 返回：
@@ -145,6 +168,7 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
  *   每个型号行带计数、`cost`、`unpricedTokens`、`peers`（直接对端分项 `{ peer, ...计数, totalTokens, cost, unpricedTokens }`，按 Token、回合、公钥排序）与 `peerDetail`（窗口内命中的行的对端明细覆盖：full、partial、legacy、budget、unresolved、invalid）；
  *   有逐行记下的没确认出对端的计数时再带 `unresolved`（`{ ...计数, totalTokens, cost, unpricedTokens }`），已确认的 `peers` 照列、不被它波及；
  *   基础行与它的对端明细出自同一块：换拆法时按（作者, 来源, UTC 日）择新块只取胜出的那块的行，绝不跨块拼接。
+ * - `cube.running`：接着实时的各台 `{ person, machine, models: { 型号名: 几个在跑 } }`（条目的 `running`，见 withLive），没有实时的不在里面。
  * - 榜上每个人另有数据最后更新的时刻（`cube.members` 的 `updatedAt`，本机各台在 `cube.updatedAt`）：算进 TA 的用量记录（日归档、曲线、回执、本机记账）里版本最大的那条，版本就是写下它的毫秒时刻；不晚于 `now`。
  */
 export function summarize(entries, { from, to, prices = {}, range, now = to - 1 }) {
@@ -255,10 +279,11 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   const outranks = (a, b) => (a.version !== b.version ? a.version > b.version : a.last - a.first !== b.last - b.first ? a.last - a.first < b.last - b.first : a.id < b.id);
   const owner = new Map();
   for (const one of blocks) for (let day = one.first; day <= one.last; day++) if (!owner.has(cover(one, day)) || outranks(one, owner.get(cover(one, day)))) owner.set(cover(one, day), one);
-  const owns = (one, day) => owner.get(cover(one, day)) === one;
+  const owned = new Map(blocks.map(one => [one, new Set()]));
+  for (const [key, one] of owner) owned.get(one).add(JSON.parse(key)[3]);
   const borrowed = new Map([...Map.groupBy(blocks, one => one.author)].map(([author, own]) => [author, borrowedOf(own.map(one => ({
-    rows: one.rows.filter(row => owns(one, new Date(row.start).getUTCDate())),
-    incomplete: one.incomplete && Array.from({ length: one.last - one.first + 1 }, (_, i) => one.first + i).some(day => owns(one, day)),
+    rows: one.rows.filter(row => owned.get(one).has(new Date(row.start).getUTCDate())),
+    incomplete: one.incomplete && owned.get(one).size > 0,
   })), { from, to, prices })]));
   // 消费方签的资源消耗记录（提供机本地回执与好友镜像按 (作者, kind, id) 去重）：签名人上榜，即使不在好友里；不改好友数与未分享数。
   // 本机提供的回执（provider 有本机记账）金额以记账为准，不再相加，只对账；别的提供方的照旧计入。
@@ -308,8 +333,13 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     ? [...(!ranked.some(person => person.self) && mineLine.cumulative.at(-1) > 0 ? [mineLine] : []), ...ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) }))]
     : [mineLine]);
 
+  const running = entries.flatMap(entry => {
+    if (!entry.running) return [];
+    const { record, author } = entry.spec, person = record === 'mirror' || selves.has(author) ? author : selves.size ? null : 'me';
+    return person ? [{ person, machine: record === 'mirror' ? null : String(deviceOf(entry)), models: entry.running }] : [];
+  });
   const members = new Map(ranked.map(({ author, self, displayId }) => [author, { author, self, label: displayId, updatedAt: updatedAt.get(author) }]));
-  if (!selves.size && (mine.totalTokens || mine.turns)) members.set('me', { author: null, self: true, label: '我', updatedAt: updatedAt.get('me') });
-  const cube = trend && { starts: trend.starts, end: Math.min(to, now), updatedAt, facts, members, prices, machines: new Map(machines.map(({ id, machine }) => [id, machine])) };
+  if (!selves.size && (mine.totalTokens || mine.turns || running.some(one => one.person === 'me' && Object.keys(one.models).length))) members.set('me', { author: null, self: true, label: '我', updatedAt: updatedAt.get('me') });
+  const cube = trend && { starts: trend.starts, end: Math.min(to, now), updatedAt, facts, members, running, prices, machines: new Map(machines.map(({ id, machine }) => [id, machine])) };
   return { coverage, granularity, dayOnly, mine, board, borrowed, lending: lendingSummary, titles, selves, ...(trend && { cube, trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }

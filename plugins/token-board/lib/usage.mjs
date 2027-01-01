@@ -96,8 +96,9 @@ export const markSame = (buckets, names, services, { final = true } = {}) => buc
 /** 本机桶（coda/usage@1 的 buckets 一行）→ 统一的一行：`api` 是服务的接口种类，计数夹成非负安全整数。 */
 const rowOf = bucket => ({ start: bucket.start, agent: bucket.agent, api: serviceKind(bucket.service), asked: bucket.asked ?? null, served: bucket.served ?? null, same: bucket.same ?? null, model: bucket.model ?? null,
   ...Object.fromEntries(FIELDS.map(field => [field, counter(bucket[field])])) });
-const identityKey = row => JSON.stringify([row.api ?? null, row.asked ?? null, row.served ?? null, row.same ?? null, row.model ?? null]);
-const usageKey = row => JSON.stringify([row.agent ?? null, identityKey(row)]);
+// 只在内存里当键，一次重画要算上万个，直接拼；名字里没有 NUL。
+const identityKey = row => `${row.api ?? ''}\0${row.asked ?? ''}\0${row.served ?? ''}\0${row.same ?? ''}\0${row.model ?? ''}`;
+const usageKey = row => `${row.agent ?? ''}\0${identityKey(row)}`;
 /**
  * 本机桶里算作 identity（机主身份：好友网关给的本机作者，没有网关时取本机 `coda/accord@1` 的 `spec.author`；都没有是 null）名下的：
  * `person` 是它，或是空字符串的匿名行；别的身份的行（访客与他人的未签桶）不算。
@@ -332,15 +333,25 @@ export function cleanText(value, max) {
 
 // ——— 外来用量记录 ———
 
-const counter = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
+/** 目录记录与实时来源里的对象从不就地改：同一个对象只读一遍，页面每次重画、模块每次重算都沿用读好的结果（读的人不许改它）。 */
+export function once(read) {
+  const done = new WeakMap();
+  return (value, ...rest) => {
+    if (!value || typeof value !== 'object') return read(value, ...rest);
+    if (!done.has(value)) done.set(value, read(value, ...rest));
+    return done.get(value);
+  };
+}
+
+export const counter = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
 
 const ARCHIVE_ID = /^([^\s/]{1,100})\/(\d{4})-(\d{2})(?:-(1|2|w[1-5]))?$/;
-const SOURCE_ID = /^[^\s/]{1,100}$/;
+export const SOURCE_ID = /^[^\s/]{1,100}$/;
 const validRow = row => Array.isArray(row) && row.length === FIELDS.length && row.every(value => Number.isSafeInteger(value) && value >= 0);
 const API_KIND = /^[a-z][a-z0-9-]{0,63}$/;
 const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[i]]));
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
-const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
+export const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
 // `any`（消费方签的资源消耗回执里的 model，接口名 i 按协议是任意 1–200 字非 NUL 字符串，设备归档的 i 仍须是 API_KIND；协议允许 i、a、s、u、m 的任意非空子集，只带 `u` 的也合法）：五项里有一项就成立，不要求 m 单独。
 // `normalized`（记录体的 `normalized: true`）：`u` 已是最终名字，原样保留；没有的旧记录里的 `u` 若是旧版 Magpie 自动推导、没按 -free／:free 归并过的名字（legacyAutoSame），补做一次原始名的归并；显式命名的保留原样。
@@ -352,7 +363,7 @@ function wireRead(item, normalized, { any = false } = {}) {
   return { api, asked, served, same: normalized || same === null || !legacyAutoSame(asked, same) ? same : canonicalModelName(same), model, ...countsOf(item.n) };
 }
 // 一格里的 Agent → 行摊平成行；不合格的丢掉。v2 是 { [agent]: { [model]: [6 个数] } }（旧标签），v3 是 { [agent]: [{ a, s, i, m, n }] }。
-function rowsOf(agents, version, normalized = false) {
+const rowsOf = once((agents, version, normalized = false) => {
   const rows = [];
   if (!agents || typeof agents !== 'object') return rows;
   for (const [agent, list] of Object.entries(agents)) {
@@ -365,7 +376,7 @@ function rowsOf(agents, version, normalized = false) {
     }
   }
   return rows;
-}
+});
 const partRange = part => (part === '1' ? [1, 15] : part === '2' ? [16, 31] : part ? [Number(part[1]) * 7 - 6, Number(part[1]) * 7 + (part[1] === '5' ? 3 : 0)] : [1, 31]);
 
 /** 一条 `coda/token-day` 记录（v2、v3）：`{ sourceId, days: [{ date, start（UTC 零点）, rows }] }`；id 或版本不对返回 null，日期不在 id 的月份与分块里的、计数不合格的丢掉。 */
@@ -444,7 +455,7 @@ function readPeerDetail(body, kept) {
  * id 不对、v 不是 1、`models`、`rows` 不是数组、`incomplete` 不是布尔，返回 null；
  * 整点不在月份与分块里的、型号序号越界的、角色或计数不合格的行丢掉，`rows` 非空却一行都不合格的整条丢掉（损坏或未知的新格式不当作空汇总）；只有合格的空汇总才是真实的零。
  */
-export function readLendingRecord(record) {
+export const readLendingRecord = once(record => {
   const matched = ARCHIVE_ID.exec(String(record?.id ?? '')), body = record?.body;
   if (!matched || body?.v !== 1 || !Array.isArray(body.models) || !body.models.every(validName) || !Array.isArray(body.rows) || typeof body.incomplete !== 'boolean') return null;
   const models = lendingModels(body);
@@ -461,7 +472,7 @@ export function readLendingRecord(record) {
   const { detail, peers, unresolved } = readPeerDetail(body, kept);
   const rows = [...kept].map(([at, row]) => ({ ...row, detail: unresolved?.has(at) ? 'unresolved' : detail, ...(peers && { peers: peers.get(at) ?? [] }), ...(unresolved?.has(at) && { unresolved: unresolved.get(at) }) }));
   return { sourceId, month: `${year}-${month}`, first, last, rows, detail: unresolved?.size ? 'unresolved' : detail, incomplete: body.incomplete };
-}
+});
 
 /** 一条 `coda/token-today` 记录（v2、v3）：`{ sourceId, slotMs, windowStart, windowEnd, slots: [{ start, rows }] }`；窗口、槽位对不齐或不在窗口内的丢掉。 */
 export function readTodayRecord(record) {
@@ -491,7 +502,7 @@ const UTF8 = new TextEncoder();   // 本文件也在 WebView 里跑，没有 Nod
  * 一个 item 的 `app` 不是字符串（空串是普通会话）、型号没有身份（`model` 的 i、a、s、u、m 都没有或有不合格的）或 `slots` 不合格（空、同一槽起点出现两次、
  * 不是 [start, input, output, cacheRead, cacheWrite]、计数不是非负安全整数、槽起点不对齐 30 分钟或不在这一天里）的整条丢掉。
  */
-export function readResourceUsageRecord(record) {
+export const readResourceUsageRecord = once(record => {
   const body = record?.body, provider = body?.provider, day = body?.day;
   if (!record || 'cert' in record || body?.v !== 1 || body.unit !== 'token' || !Array.isArray(body.items)) return null;
   if (typeof provider !== 'string' || !RECEIPT_PROVIDER.test(provider) || Array.from(provider).length > MAX_RECEIPT_PROVIDER_CHARS) return null;
@@ -510,14 +521,14 @@ export function readResourceUsageRecord(record) {
     items.push({ app: item.app, rows: slots.map(([start, input, output, cacheRead, cacheWrite]) => ({ start, agent: null, api, asked, served, same, model, input, output, cacheRead, cacheWrite, turns: 0, reportedTurns: 0 })) });
   }
   return items.length ? { sourceId: provider, day, provider: cleanText(provider, MAX_RECEIPT_PROVIDER_CHARS), items } : null;
-}
+});
 
 /**
  * 一条本机记账记录（`record: 'metered'`，见 buildMeteredBodies）读回成 `{ provider, day, person, items: [{ app, rows }] }`：Agent 轮次的项 `app` 为 undefined、行带 `agent`；
  * 插件自报的项带 `app`、行的 `agent` 为 null；行同 readResourceUsageRecord 的一行，另带回合。`v`、`provider`、`day`、`person` 不合格整条丢弃（null）；
  * 一项的 app／Agent、型号身份或槽位（空、重复、不是 7 个非负安全整数、没对齐 30 分钟或不在这一天）不合格的丢掉这一项。
  */
-export function readMeteredRecord(spec) {
+export const readMeteredRecord = once(spec => {
   const body = spec?.body, provider = body?.provider, day = body?.day;
   if (body?.v !== 1 || !Array.isArray(body.items) || (body.person !== null && !validName(body.person))) return null;
   if (typeof provider !== 'string' || !RECEIPT_PROVIDER.test(provider) || Array.from(provider).length > MAX_RECEIPT_PROVIDER_CHARS || typeof day !== 'string' || !RECEIPT_DAY.test(day)) return null;
@@ -534,7 +545,7 @@ export function readMeteredRecord(spec) {
     items.push({ app: item.app, rows: slots.map(([start, ...counts]) => ({ start, agent: item.agent ?? null, api, asked, served, same, model, ...countsOf(counts) })) });
   }
   return { provider, day, person: body.person, items };
-}
+});
 
 /**
  * 同一 (author, kind, id) 的 `coda/resource-usage` 只留一条：`version` 大的；同 version 按 AIP-01 取 `sig` 十六进制字典序大的；
