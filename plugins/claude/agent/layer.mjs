@@ -91,7 +91,10 @@ function nativeLogin(env) {
 function loginMark(data) {
   if (!data) return;
   try {
-    return createHash('sha256').update(JSON.stringify(JSON.parse(Buffer.from(data, 'base64')).claudeAiOauth)).digest('hex');
+    const login = JSON.parse(Buffer.from(data, 'base64')).claudeAiOauth;
+    // Any Claude Code on the lender sets it anew as it verifies the subscription: the login is the same.
+    delete login?.subscriptionTypeVerifiedAt;
+    return createHash('sha256').update(JSON.stringify(login)).digest('hex');
   } catch {}
 }
 
