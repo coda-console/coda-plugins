@@ -19,10 +19,12 @@ const NODE = { kind: ENGINE, id: recordId('memory', ENGINE, 'local') };
 const inputs = { wake: {}, note: { text: '一条' }, nap: {}, recall: { pattern: '.' }, zoom: { block: '0-1' }, forget: { block: '0-1' } };
 // 别台机主会话来的调用：有机器与父会话，没有 principal。
 const remote = { machine: 'm2', parent: { kind: 'coda/thread@1', id: '会话' } };
+// 本机机主会话直接调：带机主的 principal，没有 plugin。
+const local = { machine: 'm1', parent: { kind: 'coda/thread@1', id: '会话' }, principal: { subject: '机主', owner: true } };
 const visitor = { subject: 'ed25519:访客', owner: false, grant: 'g1' };
 
-// 一台机器「甲机」（m1），盘上先有 `books` 这几本空记忆；known 为 false 时启动那会儿还没有它的机器记录。
-async function machine(t, books = [], known = true) {
+// 一台机器「甲机」（m1），盘上先有 `books` 这几本空记忆；known 为 false 时启动那会儿还没有它的机器记录；prepare 在激活前动一下宿主。
+async function machine(t, books = [], { known = true, prepare } = {}) {
   const root = temporary(t, () => host?.close()), state = join(root, 'state');
   mkdirSync(state);
   trackWrites(t, root);
@@ -32,6 +34,7 @@ async function machine(t, books = [], known = true) {
     records: known ? [{ kind: MACHINE, owner: TEST_OWNER, id: 'm1', spec: { name: '甲机' } }] : [],
   });
   const watch = t.mock.method(host.coda, 'watch');
+  prepare?.(host);
   await activate(host.coda);
   return {
     host, state,
@@ -58,7 +61,7 @@ test('启动时给出节点记录和盘上每一本的记录，坏了的本也�
 });
 
 test('启动时还没有本机的机器记录：先用主机名登记，操作明确拒绝；记录一到就换上名字并可用', async t => {
-  const a = await machine(t, ['alpha'], false);
+  const a = await machine(t, ['alpha'], { known: false });
   assert.deepEqual(await a.records(BOOK), [book('alpha', hostname())]);
   await assert.rejects(a.call(address('alpha'), 'note', { text: '一条' }), { code: 'service_unavailable', effects: 'none' });
   await a.rename('甲机');
@@ -97,22 +100,31 @@ test('没有 principal 的别台调用走通全部操作：结果带 name，next
   assert.equal((await a.call(target, 'forget', { block: '0-1' })).forgotten, 1);
   // 本机机主会话带着 principal 来，同样放行；设置里的行数预算生效。
   await a.host.setSettings({ 'memory.wakeLines': 12 });
-  assert.equal((await a.call(target, 'wake', {}, { ...remote, machine: 'm1', principal: { subject: '机主', owner: true } })).wakeLines, 12);
+  assert.equal((await a.call(target, 'wake', {}, local)).wakeLines, 12);
   await assert.rejects(a.call(target, 'note', { text: 'x', name: 'notes' }), { code: 'invalid_input' });
 });
 
-test('访客调两种记录的每个操作都被拒，经插件嵌套来的也拒，都不碰盘', async t => {
+test('访客和别的插件调两种记录的每个操作都被拒，不碰盘；会话直接调照常放行', async t => {
   const a = await machine(t, ['notes']), before = snapshot(a.state), touched = [];
   for (const method of ['open', 'lstat', 'readdir', 'mkdir', 'realpath', 'stat']) {
     interceptFs(t, method, path => String(path).startsWith(a.state), (real, ...args) => { touched.push(method); return real(...args); });
   }
-  const forbidden = { code: 'forbidden', effects: 'none' };
-  for (const caller of [{ ...remote, principal: visitor }, { machine: 'm1', plugin: 'other', principal: visitor }, { principal: visitor }]) {
+  const forbidden = { code: 'forbidden', effects: 'none', message: /访客.*插件/ };
+  for (const caller of [
+    { ...remote, principal: visitor }, { principal: visitor }, { machine: 'm1', plugin: 'other', principal: visitor },
+    // 插件流程的步骤、插件自己发起的调用：宿主不带 principal，起流程的可能正是访客。
+    { machine: 'm1', plugin: 'other', parent: { kind: 'coda/workflow-run@1', id: '运行' } },
+    { machine: 'm1', plugin: 'other', parent: { kind: 'coda/thread@1', id: '会话' } },
+    { ...local, plugin: 'other' },
+  ]) {
     for (const operation of BOOK_OPERATIONS) await assert.rejects(a.call(address('notes'), operation, inputs[operation], caller), forbidden, operation);
     for (const name of ['notes', 'fresh']) await assert.rejects(a.create(name, caller), forbidden);
   }
   assert.deepEqual(touched, []);
-  await a.call(address('notes'), 'wake');
+  for (const caller of [local, remote]) {
+    assert.equal((await a.call(address('notes'), 'wake', {}, caller)).awake, true);
+    assert.equal((await a.create('notes', caller)).created, false);
+  }
   assert.notDeepEqual(touched, []);
   assert.deepEqual(snapshot(a.state), before);
 });
@@ -133,3 +145,95 @@ test('失败的 effects：没写是 none，记下之后才出错是 some；建�
   assert.deepEqual(await a.create('fresh'), { name: 'fresh', created: false, address: address('fresh'), machine: '甲机', machineId: 'm1', total: 0 });
   assert.deepEqual(await a.records(BOOK), [book('fresh'), book('notes')]);
 });
+
+// 登记失败后的重试：假时钟走时间；failing 为真时 replace 失败，gate 给了就先等它；timers 是还等着的计时器。
+// pass 走过一段时间，返回这期间 replace 被调了几次：失败的一轮 1 次（停在节点记录），成功的一轮 2 次。
+const RETRY = 30_000;
+const settle = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
+function flaky(t) {
+  let calls = 0;
+  const timers = new Set();
+  t.mock.method(console, 'error', () => {});
+  return {
+    failing: true, gate: null, count: () => calls, timers,
+    prepare({ coda }) {
+      const replace = coda.replace.bind(coda);
+      coda.replace = async (...args) => {
+        calls++;
+        await this.gate;
+        if (this.failing) throw new Error('目录库忙');
+        return replace(...args);
+      };
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const { setTimeout: set, clearTimeout: clear } = globalThis;
+      t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+        const timer = set(() => { timers.delete(timer); fn(); }, ms);
+        timers.add(timer);
+        return timer;
+      });
+      t.mock.method(globalThis, 'clearTimeout', timer => { timers.delete(timer); clear(timer); });
+    },
+    async pass(ms) {
+      await settle();
+      const before = calls;
+      t.mock.timers.tick(ms);
+      await settle();
+      return calls - before;
+    },
+  };
+}
+// 盘上有一本 alpha、replace 由 `host` 管着的一台机器。
+const unready = (t, host) => machine(t, ['alpha'], { prepare: mock => host.prepare(mock) });
+
+test('启动时登记失败不让激活失败：每隔 30 秒再试，成功后记录出现且不再重试', async t => {
+  const host = flaky(t), a = await unready(t, host);
+  assert.deepEqual(await a.records(BOOK), []);
+  assert.match(console.error.mock.calls[0].arguments[0], /登记.*目录库忙/);
+  assert.equal(await host.pass(RETRY), 1);
+  host.failing = false;
+  assert.equal(await host.pass(RETRY - 1), 0);
+  assert.equal(await host.pass(1), 2);
+  assert.deepEqual([await a.records(ENGINE), await a.records(BOOK)], [[{ key: 'local', spec: { machine: '甲机' } }], [book('alpha')]]);
+  assert.equal(await host.pass(RETRY * 3), 0);
+});
+
+test('改机器名后登记失败也会再试，接连失败几次只留一个计时器', async t => {
+  const host = flaky(t);
+  host.failing = false;
+  const a = await unready(t, host);
+  host.failing = true;
+  a.rename('乙机'); a.rename('丙机');
+  await settle();
+  host.failing = false;
+  assert.deepEqual(await a.records(BOOK), [book('alpha')]);
+  assert.equal(await host.pass(RETRY), 2);
+  assert.deepEqual(await a.records(BOOK), [book('alpha', '丙机')]);
+  assert.equal(await host.pass(RETRY * 3), 0);
+});
+
+test('停用时取消等着的重试', async t => {
+  const host = flaky(t), a = await unready(t, host);
+  await settle();
+  assert.equal(host.timers.size, 1);
+  await a.host.dispose();
+  assert.equal(host.timers.size, 0);
+  assert.equal(await host.pass(RETRY * 2), 0);
+});
+
+for (const failing of [true, false]) {
+  test(`停用时正在登记的那次随后${failing ? '失败，不再排新的一轮' : '成功，不接着写'}，排在后面的也不写`, async t => {
+    const host = flaky(t), a = await unready(t, host);
+    let open;
+    host.gate = new Promise(resolve => { open = resolve; });
+    assert.equal(await host.pass(RETRY), 1);
+    a.rename('乙机');
+    await a.host.dispose();
+    host.failing = failing;
+    const before = host.count();
+    open();
+    await settle();
+    assert.equal(host.timers.size, 0);
+    await host.pass(RETRY * 2);
+    assert.equal(host.count(), before);
+  });
+}
