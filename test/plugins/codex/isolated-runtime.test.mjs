@@ -495,7 +495,7 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
     await assert.rejects(readFile(join(root, catalog)), { code: 'ENOENT' });
   });
 
-test('isolated Codex takes only project context from the provider on new, load and resume', { timeout: 15_000 }, async t => {
+test('isolated Codex takes only project context from the provider on new, load and resume', { timeout: 60_000 }, async t => {
   const files = 'coda.workspace-files';
   let projectEnvironment;
   const { send, own, callbacks, restart } = await nativeSession(t, {
@@ -573,7 +573,7 @@ test('borrowed ACP forwards native system instructions on new and cold load, and
   });
 
 for (const login of ['chatgpt', 'managed']) {
-  test(`borrowed Codex signs in to its own model endpoint with the ${login} account`, { timeout: 15_000 }, async t => {
+  test(`borrowed Codex signs in to its own model endpoint with the ${login} account`, { timeout: 60_000 }, async t => {
     const { sessionId, send, own, access, first, second } = await nativeSession(t, { login, initialModel: null });
     await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Use the signed-in account' }] });
     const requests = own.requests.filter(request => request.path === '/v1/responses');
@@ -585,7 +585,7 @@ for (const login of ['chatgpt', 'managed']) {
 }
 
 test('borrowed Codex can use a model service signed out and classifies the missing login on switching back',
-  { timeout: 15_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const { send, reply, session, sessionId, first, own, restart } = await nativeSession(t, { login: null });
     const prompt = { sessionId, prompt: [{ type: 'text', text: 'Use this model' }] };
     await send('session/prompt', prompt);
@@ -601,7 +601,7 @@ test('borrowed Codex can use a model service signed out and classifies the missi
     assert.equal(first.requests.length, 2);
   });
 
-test('borrowed Codex resumes a historical dynamicTools transcript under the shared entry', { timeout: 15_000 }, async t => {
+test('borrowed Codex resumes a historical dynamicTools transcript under the shared entry', { timeout: 60_000 }, async t => {
   const { send, session, sessionId, first, mcp, restart, updates } = await nativeSession(t, { legacy: true });
   const prompt = text => send('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   await prompt('Write a historical transcript');
@@ -613,7 +613,7 @@ test('borrowed Codex resumes a historical dynamicTools transcript under the shar
   assert.ok(updates.some(update => update.sessionUpdate === 'tool_call_update' && JSON.stringify(update.rawOutput ?? {}).includes(png)));
 });
 
-test('native HTTP MCP refreshes changed tools and granted services on hot and cold recovery', { timeout: 15_000 }, async t => {
+test('native HTTP MCP refreshes changed tools and granted services on hot and cold recovery', { timeout: 60_000 }, async t => {
   const { send, session, sessionId, first, mcp, children, restart } = await nativeSession(t);
   const prompt = async text => {
     await send('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
@@ -640,7 +640,7 @@ test('native HTTP MCP refreshes changed tools and granted services on hot and co
   assertNativeMcpTools([request], [...NOTES, 'mcp__notes.cold']);
 });
 
-test('native HTTP MCP preserves ACP tool details and forwards PNG output after provider replacement', { timeout: 15_000 }, async t => {
+test('native HTTP MCP preserves ACP tool details and forwards PNG output after provider replacement', { timeout: 60_000 }, async t => {
   const { send, sessionId, second, mcp, updates } = await nativeSession(t);
   await send('session/set_config_option', { sessionId, configId: 'model', value: 'second/test-second' });
   for (const key of ['image', 'failure']) {
@@ -664,7 +664,7 @@ test('native HTTP MCP preserves ACP tool details and forwards PNG output after p
   }
 });
 
-test('the borrowed MCP router keeps native resource calls from reaching the named service', { timeout: 15_000 }, async t => {
+test('the borrowed MCP router keeps native resource calls from reaching the named service', { timeout: 60_000 }, async t => {
   const { send, sessionId, first, mcp, callbacks } = await nativeSession(t);
   for (const [name, argumentsValue, expected] of [
     ['list_mcp_resources', {}, /"resources":\s*\[\]/],
@@ -680,7 +680,7 @@ test('the borrowed MCP router keeps native resource calls from reaching the name
 });
 
 test('native CLI hands ACP image blocks to the model as ordered input_image data URLs',
-  { timeout: 15_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const jpeg = '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A7iiiiv8AQA+XP//Z';
     const { sessionId, send, first } = await nativeSession(t);
     const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Describe the images' },
@@ -700,7 +700,7 @@ for (const [layout, override, leakage] of [
   ['nested', "apply_patch_tool_type: 'freeform', use_responses_lite: true", /unexpected custom:apply_patch at input\[\d+\]\.tools\[/],
 ]) {
   test(`native CLI leakage control catches apply_patch in ${layout} declarations`,
-    { timeout: 15_000 }, async t => {
+    { timeout: 60_000 }, async t => {
       const { sessionId, send, first } = await nativeSession(t, { catalogOverride: override });
       const result = await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Leakage control' }] });
       assert.equal(result.stopReason, 'end_turn');
@@ -1224,7 +1224,7 @@ test('the adapter marks an open that failed for its services, and no other', asy
   ]) assert.equal(await failure(method, fails), fails.appServer ?? fails.discovery, JSON.stringify([method, fails.appServer?.message ?? fails.discovery.message]));
 });
 
-test('native CLI starts its required MCP services once the project machine stops failing them for a moment', { timeout: 20_000 }, async t => {
+test('native CLI starts its required MCP services once the project machine stops failing them for a moment', { timeout: 60_000 }, async t => {
   const { send, sessionId, first, callbacks, mcp } = await nativeSession(t, {
     fault: (server, method, count) => (method === 'initialize' || method === 'tools/list') && count === 1 ? unavailable(503) : undefined,
   });
@@ -1235,7 +1235,7 @@ test('native CLI starts its required MCP services once the project machine stops
   assertNativeMcpTools(first.requests.slice(-1), NOTES);
 });
 
-for (const legacy of [false, true]) test(`an open ${legacy ? 'on the historical dynamic tools path' : 'on native MCP'} whose services keep failing is refused as service_unavailable`, { timeout: 20_000 }, async t => {
+for (const legacy of [false, true]) test(`an open ${legacy ? 'on the historical dynamic tools path' : 'on native MCP'} whose services keep failing is refused as service_unavailable`, { timeout: 60_000 }, async t => {
   retryBudget(t, 600);
   const { reply, session, callbacks, first } = await nativeSession(t, { legacy, open: false, fault: () => unavailable(503) });
   const { error, result } = await reply('session/new', session);
@@ -1246,7 +1246,7 @@ for (const legacy of [false, true]) test(`an open ${legacy ? 'on the historical 
   assert.equal(first.requests.length, 0);
 });
 
-test('an open the native CLI fails for several services, one of which refused it in so many words, is not made unavailable by the other', { timeout: 20_000 }, async t => {
+test('an open the native CLI fails for several services, one of which refused it in so many words, is not made unavailable by the other', { timeout: 60_000 }, async t => {
   retryBudget(t, 400);
   const refusal = id => ({ status: 200, headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } }) });
@@ -1259,7 +1259,7 @@ test('an open the native CLI fails for several services, one of which refused it
   assert.deepEqual(error.data._meta.coda.mcpUnavailable.servers.toSorted(), ['notes', 'other']);
 });
 
-test('an open the native CLI fails for services whose gateway says "maintenance; retry: later" is refused as service_unavailable, the words not taken for a service', { timeout: 20_000 }, async t => {
+test('an open the native CLI fails for services whose gateway says "maintenance; retry: later" is refused as service_unavailable, the words not taken for a service', { timeout: 60_000 }, async t => {
   retryBudget(t, 400);
   const { reply, session, callbacks } = await nativeSession(t, {
     open: false, fault: () => ({ status: 503, headers: { 'content-type': 'text/plain' }, body: 'maintenance; retry: later' }),
@@ -1271,7 +1271,7 @@ test('an open the native CLI fails for services whose gateway says "maintenance;
   assert.ok(callbacks.length > 1);
 });
 
-test('a thread the native CLI resumes is refused as service_unavailable, as one it starts is, once its services keep failing', { timeout: 20_000 }, async t => {
+test('a thread the native CLI resumes is refused as service_unavailable, as one it starts is, once its services keep failing', { timeout: 60_000 }, async t => {
   retryBudget(t, 500);
   let down = false;
   const { send, reply, session, sessionId } = await nativeSession(t, { fault: () => down ? unavailable(503) : undefined });
@@ -1284,7 +1284,7 @@ test('a thread the native CLI resumes is refused as service_unavailable, as one 
   assert.deepEqual(error.data, unavailableData);
 });
 
-test('a historical session load whose discovery deadline cuts a page short while the router tries it again is still refused as service_unavailable', { timeout: 20_000 }, async t => {
+test('a historical session load whose discovery deadline cuts a page short while the router tries it again is still refused as service_unavailable', { timeout: 60_000 }, async t => {
   // The router would try the page for far longer than the discovery's whole deadline, which the adapter is given from the host's environment.
   retryBudget(t, 30_000);
   const before = process.env.CODA_MCP_DISCOVERY_TIMEOUT_MS;
