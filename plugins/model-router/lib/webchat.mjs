@@ -230,7 +230,8 @@ export class WebChat {
       }
       const type = reply.headers['content-type'] ?? '';
       if (!/^(text\/event-stream|application\/json)(;|$)/i.test(type)) { reply.destroy(); return answer(res, 502, '网页桥响应格式不符'); }
-      res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+      // 网页回复的用量是估算的：Coda 的模型服务入口见到这个头就不记。
+      res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store', 'x-coda-usage': 'estimated' });
       await pipeline(reply, res, { signal });
     } catch {
       if (!res.destroyed && !res.headersSent) answer(res, 503, reconnect);

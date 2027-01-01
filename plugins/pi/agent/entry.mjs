@@ -12,6 +12,7 @@ import { readSessionDefaults, writeSessionDefaults } from './session-defaults.mj
 import { classifyPiFailure, isPiAuthError, getBase64DecodedSize } from './errors.mjs';
 import { handleCompactionEvent } from './compaction.mjs';
 import { usageUpdateFromStats } from './usage.mjs';
+import { TurnUsage, providerServices, answeredWith, failedWith } from './turn-usage.mjs';
 import { convertCodaMcpServers } from './coda-mcp.mjs';
 import { titleMaterial, generateTitle, titleChildren, beginTitleShutdown } from './titles.mjs';
 import { envForPi } from './pi-env.mjs';
@@ -31,6 +32,8 @@ const settings = (() => {
   try { return JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}'); } catch { return {}; }
 })();
 const pluginState = process.env.CODA_PLUGIN_STATE || join(tmpdir(), 'pi-agent-state');
+// The model services the provider rows are on, which a turn's usage names (turn-usage.mjs).
+const services = providerServices();
 const pluginPath = process.env.CODA_PLUGIN_PATH || '.';
 const codaNode = process.env.CODA_NODE || process.execPath;
 
@@ -444,6 +447,7 @@ function handlePiEvent(session, record) {
   // Compaction is session-scoped and may start or end between turns, before
   // the turn guard below, and must not be silenced by a cancelled turn.
   if (['compaction_start', 'compaction_end', 'summarization_retry_scheduled', 'summarization_retry_attempt_start'].includes(record.type)) {
+    session.turn?.usage.record(record, session.currentModelValue);
     const update = handleCompactionEvent(session, record);
     // ACP: only clients advertising session.compaction may receive updates.
     if (update && session.compactionSupported) {
@@ -483,6 +487,9 @@ function handlePiEvent(session, record) {
 
   const turn = session.turn;
   if (!turn) return;
+
+  // What was used counts however the turn ends, so it is read before anything below drops a record.
+  turn.usage.record(record, session.currentModelValue);
 
   // Cancellation is read before anything later in the input stream. Once read,
   // Pi is told to stop and no more work updates are reported for this turn.
@@ -1192,20 +1199,22 @@ const methods = {
           settled = true;
           if (session.turn === turn) session.turn = null;
           clearPendingExtUI(session);
-          resolve(val);
+          resolve(answeredWith(val, turn.usage.take()));
         },
         reject: (err) => {
           if (settled) return;
           settled = true;
           if (session.turn === turn) session.turn = null;
           clearPendingExtUI(session);
+          const used = turn.usage.take();
           if (turn.cancelled) {
-            resolve({ stopReason: 'cancelled' });
+            resolve(answeredWith({ stopReason: 'cancelled' }, used));
             return;
           }
           const errObj = err instanceof Error ? err : Object.assign(new Error(err?.message || String(err)), { code: err?.code });
           if (err?.code !== undefined && errObj.code === undefined) errObj.code = err.code;
           if (err?.data !== undefined) errObj.data = err.data;
+          if (used) errObj.data = failedWith(errObj.data, used);
           reject(errObj);
         },
         text: '',
@@ -1219,6 +1228,7 @@ const methods = {
         lastWillRetry: null,
         finalRetryError: null,
         steered: null,
+        usage: new TurnUsage(services),
       };
       session.turn = turn;
       // Do not retain a webpage prompt for later naming, including after a failed
@@ -1257,10 +1267,11 @@ const methods = {
           const piPrompt = { message: messageText };
           if (images.length) piPrompt.images = images;
 
-          pi.send('prompt', piPrompt, { timeout: 300000 })
+          // The failure class of a turn hangs on its disposition (finishTurn), and what ends it may be read right behind.
+          const onResponse = data => { turn.disposition = data?.disposition; };
+          pi.send('prompt', piPrompt, { timeout: 300000, onResponse })
             .then(data => {
               if (session.turn === turn && session.pi === pi) {
-                turn.disposition = data?.disposition;
                 if (data?.disposition === 'handled') {
                   turn.settled = true;
                   turn.stopReason = 'end_turn';

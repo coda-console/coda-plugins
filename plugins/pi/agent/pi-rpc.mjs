@@ -84,6 +84,7 @@ export class PiRpc {
         if (record.success === false) {
           entry.reject(Object.assign(new Error(record.error ?? 'Pi command failed'), { piError: true }));
         } else {
+          entry.onResponse?.(record.data);
           entry.resolve(record.data);
         }
       }
@@ -98,8 +99,9 @@ export class PiRpc {
     this._onEvent?.(record);
   }
 
-  // Send a command to pi, returns a promise for the response data
-  send(type, params = {}, { timeout = 30000, id } = {}) {
+  // Send a command to pi, returns a promise for the response data. `onResponse` is given the data of a successful one as
+  // it is read, before the records after it: the promise's own callbacks run only once the whole chunk has been read.
+  send(type, params = {}, { timeout = 30000, id, onResponse } = {}) {
     if (this._exited) return Promise.reject(new Error('Pi process has exited'));
     const reqId = id ?? String(this._nextId++);
     const command = { id: reqId, type, ...params };
@@ -108,7 +110,7 @@ export class PiRpc {
         this._pending.delete(reqId);
         reject(new Error(`Pi command ${type} timed out after ${timeout}ms`));
       }, timeout);
-      this._pending.set(reqId, { resolve, reject, timer });
+      this._pending.set(reqId, { resolve, reject, timer, onResponse });
       this._child.stdin.write(JSON.stringify(command) + '\n');
     });
   }
