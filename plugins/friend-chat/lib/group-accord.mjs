@@ -50,6 +50,9 @@ export function visitor(caller, blocked) {
   return { author: f.bindingAuthor, machine: f.machine, channel: f.channel, scope: f.scope };
 }
 
+/** 来访者（visitor 给的）绑了个人身份：裸机器钥匙好友的绑定作者就是机器钥匙。只看来访自带的绑定，不查好友快照（它可能比来访晚更新）；证书此刻过期照样算。 */
+export const personal = peer => peer.author !== peer.machine;
+
 /**
  * 已有与 `author` 的直连关系：有一条 `node:` 或 `link:` 通道绑定署名是他、不冲突，个人公钥与机器钥匙都没拉黑；给了 `machine` 还须是这台机器。
  * 对方 24h 证书暂时过期（`bound: false`）照样算，用来防重复申请、重复建链。

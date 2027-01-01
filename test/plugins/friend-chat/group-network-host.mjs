@@ -7,7 +7,7 @@
 // （对端个人证书过期时 `author: null`，`machine`、`bindingAuthor` 照给），中止或断网时两头一起断。
 // 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
 // 测试可给一端设 `gate(sent, signal)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
-// 一端的 `certified` 为 false 时，它在好友表里是裸机器钥匙好友（`certified: false`）。
+// 一端的 `certified` 为 false 时，它是裸机器钥匙好友：好友表里 `certified: false`，它打来的流 `author`、`bindingAuthor` 都是机器钥匙。
 // 群内加好友另模拟 Level 39 的 `accept`（凭 `sealInvite` 发出的一次性口令接入签发人的通道，`linkId` 已被别的通道占用即 conflict）与
 // `handshake`（签发人离线即 peer_offline，互认成功即两端成为好友），`faults` 里排着的错误依次让下一次 accept / handshake / sign 失败（排 null 表示这次放行）。
 // 接入过的通道在本端好友表里叫 `link:<linkId>`，经它也拨得通；`bindings` 按好友名覆写本端好友表里那条的字段（如另一台 machine），
@@ -98,7 +98,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         ...(node.root ? { certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until } } : {}),
         friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
           ? { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
-          : { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified,
+          : { node: channelOf(node, other), mode: 'link', scope: SCOPE, ...(other.certified ? { author: other.root, bound: certActive(other) } : { author: other.machine, bound: true }), machine: other.machine, certified: other.certified,
             ...node.bindings.get(other.name) })).concat(structuredClone(node.extraFriends)),
         networkRemovals: [],
         blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
@@ -226,7 +226,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const ctrl = new AbortController(), pipe = { from, to, ctrl };
     signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
     const request = new Request(`http://stream/${search ?? ''}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), body, headers, duplex: 'half', signal: ctrl.signal });
-    const friend = { author: certActive(from) ? from.root : null, machine: from.machine, bindingAuthor: from.root, channel: `link:${from.name}`, scope: SCOPE };
+    const friend = { ...(from.certified ? { author: certActive(from) ? from.root : null, bindingAuthor: from.root } : { author: from.machine, bindingAuthor: from.machine }), machine: from.machine, channel: `link:${from.name}`, scope: SCOPE };
     const sent = { from: from.name, to: to.name, id, stream, method: request.method, body: typeof body === 'string' ? JSON.parse(body) : undefined, ...friend };
     log.push(sent);
     pipes.add(pipe);
@@ -578,6 +578,12 @@ export async function signGroupEvent(node, fields, version) {
     kind: GROUP_EVENT_KIND, id, body, version, expectAuthor: node.root,
   });
   return record;
+}
+
+/** 绕过宿主的个人身份代签，直接用机器钥匙签一条群事件（不带证书）：改过插件的裸机器钥匙好友能这样签。 */
+export function signWithMachine(node, fields, version) {
+  const event = { author: node.machine, kind: GROUP_EVENT_KIND, version, body: { v: 2, ...fields } }, record = { ...event, id: eventId(event) };
+  return { ...record, sig: signText(node.keys.machine.privateKey, signedPart(record)) };
 }
 
 /** `from` 直接经好友通道开 `to` 的一条群流（记录 ID 是 `to` 那台后端派生的）。 */

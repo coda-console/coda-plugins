@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inviteState } from '../../../plugins/friend-chat/lib/group-delivery.mjs';
+import { deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
-import { groupNetwork, invite, openGroupStream, until } from './group-network-host.mjs';
+import { groupNetwork, invite, openGroupStream, signWithMachine, until } from './group-network-host.mjs';
 
 const groupOf = (node, group) => node.engine.membership.getGroup(group);
 const names = async (node, group) => (await groupOf(node, group)).members.map(one => one.author).sort();
@@ -183,4 +184,32 @@ test('明确拒收的停投、仍显示等对方上线；再邀请一次给回�
   assert.deepEqual(await a.engine.membership.inviteFriend(group, { author: b.root }), first);
   await until(async () => (await groupOf(b, group)).active, 'B 入群');
   assert.equal((await admits(a, group)).length, 1);
+});
+
+test('只绑了机器钥匙的好友投来签名有效的邀请：答 403，不入群、不签 join、什么都不记', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
+  a.certified = false;
+  net.befriend(a, b);
+  await b.settled();
+  const nonce = '0123456789abcdef', group = deriveGroupId(a.machine, a.machine, nonce), at = net.clock.now();
+  const create = signWithMachine(a, { group, type: 'create', nonce, title: '小组' }, at);
+  const admit = signWithMachine(a, { group, type: 'admit', invitee: b.root }, at + 1);
+  const { status } = await openGroupStream(a, b, 'invite', { group, events: [create, admit], admitHash: eventHash(admit) });
+  const { active, size } = await groupOf(b, group);
+  assert.deepEqual({ status, active, size, groups: await b.engine.membership.listGroups(), joins: b.signs.filter(one => one.body.type === 'join').length },
+    { status: 403, active: false, size: 0, groups: [], joins: 0 });
+});
+
+test('绑了个人身份的好友证书此刻已过期，投来有效期内签的邀请：照常入群', async t => {
+  const net = groupNetwork(t), a = await net.node('A', { certHours: 1 }), b = await net.node('B');
+  net.befriend(a, b);
+  const { group } = await a.engine.membership.createGroup({ title: '小组' });
+  net.offline(b);
+  await a.engine.membership.inviteFriend(group, { author: b.root });
+  net.clock.pass(2 * 3_600_000);
+  net.online(b);
+  await joins(net, b, group);
+  await until(() => sentTo(net, b).at(-1).status === 200, 'B 答 200');
+  const { author, bindingAuthor } = sentTo(net, b).at(-1);
+  assert.deepEqual({ author, bindingAuthor }, { author: null, bindingAuthor: a.root });
 });

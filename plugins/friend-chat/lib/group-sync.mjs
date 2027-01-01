@@ -6,7 +6,7 @@
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
 // 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，
 // 断了退避重连；本机签的新事件另向已连上的群友 push（pushOut）。拨号前经 group-endpoint.mjs 读好友的名片拿到同步记录 ID。
-import { ACCORD } from './group-accord.mjs';
+import { ACCORD, personal } from './group-accord.mjs';
 import { GROUP_SYNC, MAX_EVENTS, PAGE, RETRY_FIRST, RETRY_MAX } from './group-constants.mjs';
 import { isGroupId } from './group-events.mjs';
 import { runAll } from './teardown.mjs';
@@ -159,7 +159,7 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   // ---- 入站 ------------------------------------------------------------------------------------------------------------
   async function onInvite(request, ctx) {
     const peer = identity.visitor(ctx.caller);
-    if (!peer) return refuse(403, '不接受这位好友的邀请');
+    if (!peer || !personal(peer)) return refuse(403, '不接受这位好友的邀请');
     const { group, events, admitHash } = (await readJson(request)) ?? {};
     if (!isGroupId(group) || !Array.isArray(events) || events.length > MAX_EVENTS || typeof admitHash !== 'string') return refuse(400, '邀请不合法');
     const { refusal } = await ledger.admitInvite(group, events, admitHash, peer);
