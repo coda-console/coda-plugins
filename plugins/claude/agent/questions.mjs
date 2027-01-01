@@ -13,13 +13,26 @@ function supplement(response) {
   return { note: of('text').map(block => block.text).join('\n').trim(), images: of('image') };
 }
 
+// A picture of a file on this machine as Markdown writes one. Coda takes the first of an option's words as the option's
+// picture, by the same rule: not one quoted or escaped, and a web picture stays as written.
+const PICTURE = /(?<![`\\])!\[(?:[^\]\\]|\\.)*\]\(\s*(?:<(\/[^<>\n]*)>|(\/(?:[^\s<>()]|\([^\s<>()]*\))*))(?:\s+"[^"\n]*")?\s*\)/g;
+const picture = text => [...String(text ?? '').matchAll(PICTURE)].find(([, angled, plain]) => /\.(png|jpe?g|gif|webp|heic|heif|bmp|tiff?|svg|avif)$/i.test(angled ?? plain))?.[0];
+
+// An option of Claude's as a choice. Of its `preview` only a picture is shown, which Claude may well put there: it goes with
+// the description, unless the label or the description has one of its own.
+function choice({ label, description, preview }) {
+  const shown = picture(label) || picture(description) ? undefined : picture(preview);
+  const words = [description, shown].filter(Boolean).join(' ');
+  return { const: label, title: label + (words ? ` — ${words}` : '') };
+}
+
 // `attach`: takes the pictures of an answer into the turn that asks; without one the form takes text alone, which goes in the
 // note of the last question, the one place of the tool's input Claude Code tells the model beside the answers.
 export function questionForm({ sessionId, toolCallId, input, attach }) {
   const questions = Array.isArray(input?.questions) ? input.questions : [];
   const properties = {};
   questions.forEach((q, i) => {
-    const choices = [...(q.options ?? []).map(o => ({ const: o.label, title: o.label + (o.description ? ` — ${o.description}` : '') })),
+    const choices = [...(q.options ?? []).map(choice),
       { const: OTHER, title: '其他（写在下面）' }];
     properties[`q${i}`] = { title: q.question, description: q.header ?? '', ...(q.multiSelect
       ? { type: 'array', items: { anyOf: choices }, minItems: 1 } : { type: 'string', oneOf: choices }) };

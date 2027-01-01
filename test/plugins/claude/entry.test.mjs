@@ -1017,6 +1017,29 @@ test('a declined question tells Claude the host\'s reason as it is; a decline wi
   assert.deepEqual(await ask({ action: 'decline', _meta: { coda: { reason: '用户没有回答，原因：先别做' } } }, 'r-4'), { behavior: 'deny', message: '用户没有回答，原因：先别做' });
 });
 
+test('a picture in an option\'s preview is shown with the option; the value handed back stays its label', async t => {
+  const c = await setup(t); await c.open();
+  const options = [
+    { label: '只有图', preview: '布局草图：\n\n![草图](/tmp/a.png)\n![第二张](/tmp/b.png)' },
+    { label: '有说明', description: '左右分栏', preview: '![分栏](</tmp/two words/c.jpg> "分栏")' },
+    { label: '说明里有图', description: '![已有](/tmp/d.png)', preview: '![草图](/tmp/a.png)' },
+    { label: '名字里有图 ![名](/tmp/e.webp)', preview: '![草图](/tmp/a.png)' },
+    { label: '说明里是网页图', description: '![网](https://example.com/w.png)', preview: '![草图](/tmp/a.png)' },
+    { label: '没有本机图', description: '纯文字', preview: '```\n+---+\n```\n![网](https://example.com/w.png) `![引](/tmp/q.png)` ![文](/tmp/notes.txt) ![相](sketch.png)' },
+  ];
+  const titles = ['只有图 — ![草图](/tmp/a.png)', '有说明 — 左右分栏 ![分栏](</tmp/two words/c.jpg> "分栏")', '说明里有图 — ![已有](/tmp/d.png)',
+    '名字里有图 ![名](/tmp/e.webp)', '说明里是网页图 — ![网](https://example.com/w.png) ![草图](/tmp/a.png)', '没有本机图 — 纯文字'];
+  const input = { questions: [{ question: '选一个', options, multiSelect: false }, { question: '选多个', options, multiSelect: true }] };
+  for (const context of [{}, { agentID: 'agent-1' }]) {
+    const { request, answered } = await asks(c, input, context);
+    const choices = [...options.map(({ label }, i) => ({ const: label, title: titles[i] })), { const: OTHER, title: '其他（写在下面）' }];
+    assert.deepEqual(request.params.requestedSchema.properties.q0.oneOf, choices);
+    assert.deepEqual(request.params.requestedSchema.properties.q1.items.anyOf, choices);
+    c.answer(request.id, { action: 'accept', content: { q0: '只有图', q1: ['有说明', '没有本机图'] } });
+    assert.deepEqual((await answered).updatedInput.answers, { 选一个: '只有图', 选多个: '有说明, 没有本机图' });
+  }
+});
+
 // What the user adds to an answer (`_meta.coda.supplement`): text, written with the last question, and pictures, a message into
 // the turn that asked.
 const ONE = { questions: [{ question: '选一个', options: [{ label: 'A' }, { label: 'B' }], multiSelect: false }] };
