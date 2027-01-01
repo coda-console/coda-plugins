@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { accordView } from '../../../plugins/friend-chat/lib/group-accord.mjs';
+import { accordView, personal, visitor } from '../../../plugins/friend-chat/lib/group-accord.mjs';
 import { key } from './group-fixtures.mjs';
 
 const ROOT = key(0x11), MACHINE = key(0x22), NO_IDENTITY = '请先在「设置 › 身份」绑定个人身份';
@@ -16,3 +16,9 @@ for (const [what, record, reason] of [
   const { certified, reason: given } = accordView(record);
   assert.deepEqual([certified, given], [reason === null, reason]);
 });
+
+for (const [what, friend, expected] of [
+  ['绑了个人身份的收', { author: ROOT, bindingAuthor: ROOT }, true],
+  ['绑了个人身份、证书已过期的收', { author: null, bindingAuthor: ROOT }, true],
+  ['只绑了机器钥匙的不收', { author: MACHINE, bindingAuthor: MACHINE }, false],
+]) test(`谁的邀请可以收：${what}`, () => assert.equal(personal(visitor({ friend: { machine: MACHINE, ...friend } }, new Set())), expected));

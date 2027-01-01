@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { titleOf, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
-import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
-import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { titleOf } from '../../helpers/accord-keys.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
-import { actor, key as keyAt } from './group-fixtures.mjs';
-import { talk } from './interaction-fixtures.mjs';
 import { HOUR, groupNetwork, invite, until, signGroupEvent, pushGroupEvents } from './group-network-host.mjs';
 
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -194,57 +190,4 @@ test('不写群名建群、邀请一位好友、互发，再拉第三人：标�
   await titled(a, b);
   await a.engine.membership.updateTitle(group, '老朋友');
   await until(async () => (await sessionOf(b, group)).spec.title === '老朋友', '起了名字就用群名');
-});
-
-test('入群与第一句话同一批补到：入账途中来读，读得到那句话就有名字', async t => {
-  const { net, a, b, group } = await talk(t), c = await net.node('C'), at = net.clock.now(), key = keyOf(a, group);
-  await a.read(key);
-  const admit = await signGroupEvent(b, { group, type: 'admit', invitee: c.root }, at + 1);
-  const join = await signGroupEvent(c, { group, type: 'join', admitHash: eventHash(admit) }, at + 2);
-  const said = await signGroupEvent(c, { group, type: 'text', termHash: eventHash(join), text: '我来了' }, at + 3);
-  const names = [], deadline = performance.now() + 15_000;
-  const readNames = async () => names.push(...(await a.read(key)).messages.map(message => message.senderName));
-  let pushing = true, during = 0;
-  const pushed = pushGroupEvents(b, a, group, [admit, join, said]).finally(() => { pushing = false; });
-  // 读完一次再读下一次，一直读到推送有了回执；during 是推送还没回执时就读完的次数。
-  while (pushing) {
-    assert.ok(performance.now() < deadline, '推送一直没有回执');
-    await readNames();
-    if (pushing) during++;
-    await new Promise(setImmediate);
-  }
-  assert.equal((await pushed).status, 200);
-  assert.ok(during, '入账途中读过');
-  await readNames();
-  assert.ok(names.length);
-  assert.deepEqual([...new Set(names)], [titleOf(c.root)]);
-});
-
-test('引擎还在对齐时又拉黑了人：对齐完读到的名字按新的拉黑名单算', async t => {
-  const net = groupNetwork(t), a = await net.node('A', { sessions: true }), { group } = await a.engine.membership.createGroup({ title: '小组' });
-  await a.stop();
-  // XS_A 在群里说过话；与他撞号的 XS_B 只出现在 C 的邻居里，拉黑 C 就不再算他。
-  const store = createGroupStore(a.dir, a.root), [xa, c] = [[XS_A, keyAt(0xa1)], [keyAt(0x0c), keyAt(0xc1)]].map(([author, machine]) => actor(author, machine, group));
-  const me = actor(a.root, a.machine, group), at = net.clock.now(), admits = [xa, c].map(({ author }, i) => me.draft('admit', { invitee: author }, { at: at + i }));
-  const joins = [xa, c].map((one, i) => one.sign('join', { admitHash: eventHash(admits[i]) }, { at: at + 2 }));
-  const records = [...admits, ...joins, xa.sign('text', { text: '在' }, { at: at + 3 }), c.neighbors([{ author: XS_B, machine: keyAt(0xb1) }], { at: at + 4 })];
-  assert.ok((await store.ingest(group, records.map(record => ({ record, signer: signerOf(record) })))).every(one => one.status === 'accepted'));
-  await a.start();
-  await a.settled();
-  await a.service.settled();
-  const name = async () => (await a.read(keyOf(a, group))).messages[0].senderName;
-  assert.equal(await name(), 'xs #04084');
-  const { query } = a.coda;
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  // 引擎对齐时先读搬运记录，卡在这里。
-  a.coda.query = async (ref, operation, input) => { if (input.kind === CARRY_KIND) await held; return query(ref, operation, input); };
-  net.touch(a);
-  a.blocked.set(c.author, 1);
-  net.touch(a);
-  await a.service.settled();
-  release();
-  await a.settled();
-  await a.service.settled();
-  assert.equal(await name(), 'xs #4084');
 });

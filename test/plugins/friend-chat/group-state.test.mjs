@@ -249,4 +249,13 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
     feed(state, ...prefix, ...events);
     assert.deepEqual(state.invited(KA), expected ? [{ author: KB, hash: eventHash(expected) }] : []);
   });
+  for (const [name, events, probe, expected] of [
+    ['用过的邀请算已用过，没用过的不算', [unused, used, joinB], state => [used, unused].map(admit => state.consumed(eventHash(admit))), [true, false]],
+    ['leftAt 没退过为 0', [used, joinB], state => state.leftAt(KB), 0],
+    ['leftAt 是最近一次退群的签名时间', [used, joinB, leaveB, again, latest, rejoinB, leaveLast], state => state.leftAt(KB), leaveLast.version],
+  ]) test(`邀请的效力：${name}`, () => {
+    const state = fresh();
+    feed(state, ...prefix, ...events);
+    assert.deepEqual(probe(state), expected);
+  });
 }

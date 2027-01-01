@@ -31,10 +31,9 @@ const order = [home, ...machines.map(m => m.id).filter(id => id !== home)].filte
 // notes：写在原处的结果与错误，按「范围|操作|行」记，换身份再回来仍在。
 // leaving：开着退群确认的那个「范围|群」。choice：邀请下拉框的选择，按「范围|群」记所选好友，换身份再回来仍在。
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
-// 只看一个群：打开参数给的会话记录 ID `{ session, group, since }`，group 是对上的群，同一身份下对上后不再变（群换了机器发布，会话 ID 会变）；
-// since：各台都有了不早于这一代的读的结果，才能说找不到。null 为整页。
-let only = null;
-// generation：读的代次。asked、readAt：各台最近一次发出的读、最近一次有结果（读不到也算）的代次；snaps：各台最新的快照，读不到就拿掉；down：各台最近一次读失败的原因。
+// 只看一个群：打开参数给的会话记录 ID，每次画都按它在当前数据里找群；没有就是整页。
+let only = coda.args?.session;
+// generation：读的代次。asked、readAt：各台最近一次发出的读、最近一次读成的代次；snaps：各台最新的快照，读不到就拿掉；down：各台最近一次读失败的原因。
 // bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。ready：打开页面的那台有了结果（或等够了），可以画了。
 let seen = '', generation = 0, stamp = 0, bound = null, ready = false;
 const asked = new Map(), readAt = new Map(), reading = new Map(), snaps = new Map(), down = new Map();
@@ -169,13 +168,10 @@ async function read(machine, mine) {
   reading.set(machine, (reading.get(machine) ?? 0) + 1);
   try { data = await ask('groupSnapshot', {}, machine); } catch (e) { error = `${e?.message ?? e}`; } finally { reading.set(machine, reading.get(machine) - 1); }
   if (mine !== asked.get(machine)) return;
-  readAt.set(machine, mine);
-  if (data) { snaps.set(machine, data); down.delete(machine); } else { snaps.delete(machine); down.set(machine, error); }
+  if (data) { snaps.set(machine, data); readAt.set(machine, mine); down.delete(machine); } else { snaps.delete(machine); down.set(machine, error); }
   if (machine === home) ready = true;
   if (ready) refresh(machine);
 }
-// 各台都有过结果（读不到的也算）；只看一个群时，要的是不早于 since 的那次读。
-const allRead = () => order.every(id => readAt.get(id) >= (only?.since ?? 0));
 // 把各台此刻的快照合成一份换上；`machine` 是刚读过的那台（读失败的也算）。
 function refresh(machine) {
   const held = rename && !rename.caught, data = merge();
@@ -183,7 +179,7 @@ function refresh(machine) {
   const error = data ? null : snaps.size ? '这几台电脑上的「好友对话」都要升级到 0.15.0 或更新，才能在这里管理群聊' : down.size === order.length ? `读取失败：${down.get(home)}` : null;
   if (!data && !error) return;
   const pendingChanged = observe(machine, data);
-  const next = JSON.stringify([data, error, allRead()]);
+  const next = JSON.stringify([data, error]);
   ui.loaded = true;
   if (next === seen && !pendingChanged) {
     // 晚到的改名成功会暂时推进基线。回执后的首次有效读取即使内容没变，也要让当前群名框重新跟上快照。
@@ -362,7 +358,7 @@ async function approveFriend(group, { requestId, at: machine }) {
   draw();
   load();
 }
-// 换了个人身份：两个输入框按旧范围暂存、换上新范围的，展开的群、退群确认与顶部提示清掉；只看一个群时按会话 ID 在新身份的群里重新找。
+// 换了个人身份：两个输入框按旧范围暂存、换上新范围的，展开的群、退群确认与顶部提示清掉。
 function rebind() {
   const who = scope();
   if (who === bound) return;
@@ -370,7 +366,6 @@ function rebind() {
     drafts.set(`create|${bound}`, { value: createInput.value, rev: createInput.rev });
     drafts.set(`block|${bound}`, { value: blockInput.value, rev: blockInput.rev });
     Object.assign(ui, { notice: null, open: null, leaving: null });
-    if (only) only.group = null;
   }
   bound = who;
   Object.assign(createInput, drafts.get(`create|${who}`) ?? { value: '', rev: 0 });
@@ -759,7 +754,7 @@ function elsewhere(data) {
     const info = data.groups.find(one => one.group === job.row);
     return !job.row || job.op === 'block' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
   };
-  const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job) && (!only || job.row === only.group));
+  const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job) && (!only || job.row === ui.open));
   return jobs.length ? h('ul', { class: 'cards' }, jobs.map(job => h('li', { class: 'card' },
     h('div', { class: 'name' }, `${OPS[job.op]}${job.title ? `「${job.title}」` : ''}`), noteOf(job.op, job.row)))) : null;
 }
@@ -816,42 +811,30 @@ function blocklist(data) {
 }
 
 // 只看一个群：没有群列表、新建与拉黑名单，这个群直接展开；拉黑成员的结果跟在后面。
-function single(data) {
-  const info = data.groups.find(one => one.group === only.group);
-  if (!info) return [elsewhere(data), h('p', { class: 'empty' }, allRead() ? NO_GROUP : '正在读取…')];
+function single(data, info) {
+  if (!info) return h('p', { class: 'empty' }, NO_GROUP);
   return [requests(data, [info]), h('section', {}, h('h2', { class: 'sec' }, info.title), elsewhere(data), detail(data, info), blockNotes(data, info.members))];
 }
-// 打开参数换了就切过去；没有 `session` 是整页。
-function focusOn(session) {
-  if (session === only?.session) return;
-  only = session ? { session, group: null, since: 0 } : null;
-  Object.assign(ui, { open: null, leaving: null, notice: null });
-}
-const findGroup = () => (only.group ??= ui.data?.groups.find(info => info.sessions.includes(only.session))?.group ?? null);
 
 const page = h('div', { class: 'page' });
 function draw() {
   const data = ui.data, focused = [createInput, blockInput, ...editing].find(node => node === document.activeElement);
-  if (only) ui.open = findGroup();
+  const info = only && data?.groups.find(one => one.sessions.includes(only));
+  if (only) ui.open = info?.group ?? null;
   drawing = true;
   try {
     bindRename();
-    fill(page, status(data), data ? only ? single(data) : [requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
+    fill(page, status(data), data ? only ? single(data, info) : [requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
     focused?.focus();
   } finally { drawing = false; }
 }
 root.replaceChildren(page);
-focusOn(coda.args?.session);
 draw();
+// 打开参数换了就切过去。
 coda.on('context', ({ args }) => {
-  const before = only;
-  focusOn(args?.session);
-  // 换了会话而手上没有它：立即再读一次，由这次读说了算。
-  if (only && only !== before && !findGroup()) {
-    seen = '';
-    load();
-    only.since = generation;
-  }
+  if (args?.session === only) return;
+  only = args?.session;
+  Object.assign(ui, { open: null, leaving: null, notice: null });
   draw();
 });
 

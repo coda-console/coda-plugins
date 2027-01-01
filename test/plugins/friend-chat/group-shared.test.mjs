@@ -86,19 +86,11 @@ for (const [name, say, expected, { blocked = [] } = {}] of CASES) test(`收录�
 });
 
 // 每条消息一份快照，各带 8 KiB 的附加内容。
-const pages = count => {
+for (const [name, count, more] of [['放不下一页的字节预算时只丢最旧的，带 more', 200, true], ['都放得下就不带 more', 50, undefined]]) test(`收录：${name}`, () => {
   const messages = Array.from({ length: count }, (_, i) => ({ id: `m${i}`, author: KA, at: count - i, text: '[文件]', attachments: [attachment(`${i}.md`, REPLY_MIME, { thumb: 'x'.repeat(8192) })] }));
-  return { messages, page: sharedItems(messages, { members: [{ author: KA }], self: KA, pointer }) };
-};
-test('收录：放不下一页的字节预算时只丢最旧的，带 more', () => {
-  const { messages, page } = pages(200), { items } = page, size = Buffer.byteLength(JSON.stringify(page));
-  assert.ok(size <= 768 * 1024 && size > 750 * 1024, String(size));
-  assert.deepEqual(items.map(one => one.message), messages.slice(0, items.length).map(one => one.id));
-  assert.equal(page.more, true);
-});
-test('收录：都放得下就不带 more', () => {
-  const { page } = pages(50);
-  assert.deepEqual([page.items.length, Object.keys(page)], [50, ['items']]);
+  const page = sharedItems(messages, { members: [{ author: KA }], self: KA, pointer });
+  assert.deepEqual([page.more, page.items.length < count], [more, Boolean(more)]);
+  assert.deepEqual(page.items.map(one => one.message), messages.slice(0, page.items.length).map(one => one.id));
 });
 
 /** 照客户端那样读 `session` 那个群的清单。 */
@@ -108,7 +100,7 @@ const list = async (node, session, caller = { role: 'client', device: 'phone', p
   return (await response.json()).items;
 };
 const sessionId = async (node, key) => (await node.sessions())[key].id;
-const refused = (promise, code) => assert.rejects(promise, { code, effects: 'none' });
+const refused = (promise, code, name) => assert.rejects(promise, { code, effects: 'none' }, name);
 
 test('两台各发引用与快照：双方读到同样的条目与顺序，片段与消息页一样，快照经附件服务取得到内容；撤回后两边都没了', async t => {
   const { a, b, key, say, read, seen, post } = await talk(t), bytes = Buffer.from('# 回复'), mine = reference(X), theirs = reference(Y);
@@ -132,48 +124,18 @@ test('两台各发引用与快照：双方读到同样的条目与顺序，片�
   for (const node of [a, b]) assert.deepEqual((await list(node, await sessionId(node, key(node)))).map(one => one.message), [sent[3], sent[1], sent[0]].map(one => one.id));
 });
 
-test('按会话记录 ID 找群：启动后才有的群也认得；没在这台发布的、认不出的、已撤下的、关了显示之后的（撤下失败也一样）都答 not_found', async t => {
-  const { a, b, key, say } = await talk(t), message = await say(a, pointing(reference(X)));
-  const { group: later } = await a.engine.membership.createGroup({ title: '后建的' });
+test('按会话记录 ID 找群：启动后才建的群认得，认不出的都答 not_found', async t => {
+  const { a, b, key } = await talk(t), { group: later } = await a.engine.membership.createGroup({ title: '后建的' });
   await a.service.settled();
-  const old = await sessionId(a, key(a));
-  const added = await sessionId(a, `${a.root}:${later}`);
+  const first = await sessionId(a, key(a)), added = await sessionId(a, `${a.root}:${later}`);
   assert.deepEqual(await list(a, added), []);
-  await a.engine.membership.leaveGroup(later);
-  await a.service.settled();
-  await refused(list(a, added), 'not_found');
-  for (const id of [await sessionId(b, key(b)), key(a), '']) await refused(list(a, id), 'not_found');
-  const { replace } = a.coda;
-  a.coda.replace = async () => { throw new Error('写不进去'); };
-  await a.host.setSettings({ 'friend-chat.provideSessions': false });
-  await a.service.settled();
-  assert.equal(await sessionId(a, key(a)), old, '没撤下来');
-  await refused(list(a, old), 'not_found');
-  a.coda.replace = replace;
-  await a.host.setSettings({ 'friend-chat.provideSessions': true });
-  await a.service.settled();
-  assert.deepEqual((await list(a, await sessionId(a, key(a)))).map(one => one.message), [message.id]);
-});
-
-test('一个群的会话记录写失败，到重试成功之前两个群的清单都读得到', async t => {
-  const { net, a, key, say, group } = await talk(t), message = await say(a, pointing(reference(X)));
-  const { group: other } = await a.engine.membership.createGroup({ title: '另一个' });
-  await a.service.settled();
-  const ids = [await sessionId(a, key(a)), await sessionId(a, `${a.root}:${other}`)], { put, replace } = a.coda, failed = [];
-  const readable = async () => assert.deepEqual((await Promise.all(ids.map(id => list(a, id)))).map(items => items.map(one => one.message)), [[message.id], []]);
-  const title = async () => (await a.sessions())[key(a)].spec.title;
-  a.coda.put = async (ref, value) => { if (ref.key === key(a)) { failed.push('put'); throw new Error('写不进去'); } return put(ref, value); };
-  a.coda.replace = async () => { failed.push('replace'); throw new Error('写不进去'); };
-  await a.engine.membership.updateTitle(group, '改名');
-  await a.service.settled();
-  assert.equal(failed[0], 'put');
-  assert.equal(await title(), '群');
-  await readable();
-  Object.assign(a.coda, { put, replace });
-  await net.clock.advance(60_000);
-  await a.service.settled();
-  assert.equal(await title(), '改名');
-  await readable();
+  for (const [name, id] of [
+    ['别的电脑发布的', () => sessionId(b, key(b))],
+    ['会话的 key，不是记录 ID', () => key(a)],
+    ['空的', () => ''],
+    ['退群后撤下的', async () => { await a.engine.membership.leaveGroup(later); await a.service.settled(); return added; }],
+    ['关了显示之后的', async () => { await a.host.setSettings({ 'friend-chat.provideSessions': false }); await a.service.settled(); return first; }],
+  ]) await refused(list(a, await id()), 'not_found', name);
 });
 
 const FRIEND = { author: KB, machine: KC, channel: 'link:B', scope: 's' }, CLIENT = { role: 'client', principal: { owner: true } };

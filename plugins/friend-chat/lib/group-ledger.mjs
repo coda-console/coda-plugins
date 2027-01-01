@@ -2,8 +2,8 @@
 // - 签发：本人签一条群事件并随即入账；
 // - 入账：别人送来的逐条验签后交给状态机；
 // - 邀请验收：直连好友投来的首跳邀请逐条验签、沙箱状态机验收邀请人的入群证明，确认是这位好友发给本人的有效 admit 后当场签 join 入群，不问本人；
-// - 非成员自证入群：来访者还不是成员时只收它推来的资格事件（夹带正文即 403），在本机状态的隔离副本上推演能让来访者本人有效入过群
-//   （此刻在籍或已退群都行），才写入证明它所需的最小资格事件，否则 403、一条不写。
+// - 非成员自证入群：来访者还不是成员时只收它推来的资格事件（夹带正文即 403），在本机状态的隔离副本上推演能让来访者本人在籍，
+//   才写入证明它所需的最小资格事件，否则 403、一条不写。
 import { ACCORD, accordView } from './group-accord.mjs';
 import { MAX_EVENTS, PAGE } from './group-constants.mjs';
 import { EVENT_VERSION, GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, eventHash, eventId, groupEventProblem, originalOf, qualification, signerOf } from './group-events.mjs';
@@ -154,7 +154,7 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
     },
 
     // 非成员自证群籍的窄通道：只收资格事件与它本人的邻居快照，夹带正文或别的、有一条验签不过都整批拒收；在本机状态的隔离副本上
-    // 推演，确实让来访者本人有效入过群（此刻在籍或已退群都行，漏收的进退群记录这样补上），才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
+    // 推演，确实让来访者本人在籍，才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
     // 否则一条不写、不转发。拒收给 `{ refusal: [status, message] }`，收下给与 `records` 逐条对应的 `{ results }`。
     async enter(group, records, peer) {
       const items = [], slots = [];
