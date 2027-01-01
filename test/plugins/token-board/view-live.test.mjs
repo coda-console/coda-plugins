@@ -113,6 +113,28 @@ test('10:12 最后来过数据、10:28 断开：本机和好友都写从 10:12 �
   has(rows()[1], '50', '46 分钟前更新');
 });
 
+test('切走页面再回来：离开前写进目录的那条还没含没入账的用量，不拿它换，总数不先掉再涨；真断开的照旧换', async t => {
+  const { page, rows, settle, feed } = await open(t), mine = version => entries().filter(({ spec }) => spec.record === 'usage' && spec.sourceId === 'x').map(entry => ({ ...entry, version }));
+  const at = seconds => mock.timers.setTime(NOW + seconds * 1000);
+  at(5);
+  page.streams[0].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 1 }));
+  await settle();
+  at(20);
+  page.see(false);
+  at(25);
+  feed(mine(NOW + 10_000));
+  page.see(true);
+  await settle();
+  has(rows()[0], '1,340');
+  page.streams[1].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 1 }));
+  await settle();
+  at(40);
+  page.streams[1].end();
+  feed(mine(NOW + 30_000));
+  await settle();
+  has(rows()[0], '1,300');
+});
+
 test('这台还没升级、没有这条流：照目录里的画，不报错', async t => {
   const { page, rows, settle } = await open(t);
   const before = rows();
