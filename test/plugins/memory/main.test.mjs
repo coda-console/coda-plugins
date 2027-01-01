@@ -158,22 +158,27 @@ test('失败的 effects：没写是 none，记下之后才出错是 some；建�
 });
 
 // 登记失败后的重试：假时钟走时间；failing 为真时 replace 失败，gate 给了就先等它；timers 是还等着的计时器。
-// pass 走过一段时间，返回这期间 replace 被调了几次：失败的一轮 1 次（停在节点记录），成功的一轮 2 次。
+// during 做一件事、pass 走过一段时间，都断言这期间 replace 恰好被调 times 次：失败的一轮 1 次（停在节点记录），成功的一轮 2 次。
+// 成功的一轮两次之间要读真实的盘，所以等到调满次数、都有了结果，再多等一会儿看有没有多调；不靠数事件循环的轮数。
 const RETRY = 30_000;
-const settle = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const settle = async () => { for (let i = 0; i < 50; i++) await turn(); };
+const until = async done => { for (const end = performance.now() + 5_000; !done() && performance.now() < end;) await turn(); };
 function flaky(t) {
-  let calls = 0;
+  let calls = 0, ended = 0;
   const timers = new Set();
   t.mock.method(console, 'error', () => {});
   return {
-    failing: true, gate: null, count: () => calls, timers,
+    failing: true, gate: null, timers,
     prepare({ coda }) {
       const replace = coda.replace.bind(coda);
       coda.replace = async (...args) => {
         calls++;
-        await this.gate;
-        if (this.failing) throw new Error('目录库忙');
-        return replace(...args);
+        try {
+          await this.gate;
+          if (this.failing) throw new Error('目录库忙');
+          return await replace(...args);
+        } finally { ended++; }
       };
       t.mock.timers.enable({ apis: ['setTimeout'] });
       const { setTimeout: set, clearTimeout: clear } = globalThis;
@@ -184,13 +189,15 @@ function flaky(t) {
       });
       t.mock.method(globalThis, 'clearTimeout', timer => { timers.delete(timer); clear(timer); });
     },
-    async pass(ms) {
+    async during(act, times) {
       await settle();
       const before = calls;
-      t.mock.timers.tick(ms);
+      act();
+      await until(() => calls - before >= times && (this.gate || ended === calls));
       await settle();
-      return calls - before;
+      assert.equal(calls - before, times);
     },
+    pass(ms, times) { return this.during(() => t.mock.timers.tick(ms), times); },
   };
 }
 // 盘上有一本 alpha、replace 由 `host` 管着的一台机器。
@@ -200,12 +207,12 @@ test('启动时登记失败不让激活失败：每隔 30 秒再试，成功后�
   const host = flaky(t), a = await unready(t, host);
   assert.deepEqual(await a.records(BOOK), []);
   assert.match(console.error.mock.calls[0].arguments[0], /登记.*目录库忙/);
-  assert.equal(await host.pass(RETRY), 1);
+  await host.pass(RETRY, 1);
   host.failing = false;
-  assert.equal(await host.pass(RETRY - 1), 0);
-  assert.equal(await host.pass(1), 2);
+  await host.pass(RETRY - 1, 0);
+  await host.pass(1, 2);
   assert.deepEqual([await a.records(ENGINE), await a.records(BOOK)], [[{ key: 'local', spec: { machine: '甲机' } }], [book('alpha')]]);
-  assert.equal(await host.pass(RETRY * 3), 0);
+  await host.pass(RETRY * 3, 0);
 });
 
 test('改机器名后登记失败也会再试，接连失败几次只留一个计时器', async t => {
@@ -213,13 +220,13 @@ test('改机器名后登记失败也会再试，接连失败几次只留一个�
   host.failing = false;
   const a = await unready(t, host);
   host.failing = true;
-  a.rename('乙机'); a.rename('丙机');
-  await settle();
+  await host.during(() => { a.rename('乙机'); a.rename('丙机'); }, 2);
+  assert.equal(host.timers.size, 1);
   host.failing = false;
   assert.deepEqual(await a.records(BOOK), [book('alpha')]);
-  assert.equal(await host.pass(RETRY), 2);
+  await host.pass(RETRY, 2);
   assert.deepEqual(await a.records(BOOK), [book('alpha', '丙机')]);
-  assert.equal(await host.pass(RETRY * 3), 0);
+  await host.pass(RETRY * 3, 0);
 });
 
 test('停用时取消等着的重试', async t => {
@@ -228,7 +235,7 @@ test('停用时取消等着的重试', async t => {
   assert.equal(host.timers.size, 1);
   await a.host.dispose();
   assert.equal(host.timers.size, 0);
-  assert.equal(await host.pass(RETRY * 2), 0);
+  await host.pass(RETRY * 2, 0);
 });
 
 for (const failing of [true, false]) {
@@ -236,15 +243,13 @@ for (const failing of [true, false]) {
     const host = flaky(t), a = await unready(t, host);
     let open;
     host.gate = new Promise(resolve => { open = resolve; });
-    assert.equal(await host.pass(RETRY), 1);
+    await host.pass(RETRY, 1);
     a.rename('乙机');
     await a.host.dispose();
     host.failing = failing;
-    const before = host.count();
-    open();
-    await settle();
+    host.gate = null;
+    await host.during(open, 0);
     assert.equal(host.timers.size, 0);
-    await host.pass(RETRY * 2);
-    assert.equal(host.count(), before);
+    await host.pass(RETRY * 2, 0);
   });
 }
