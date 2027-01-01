@@ -62,7 +62,7 @@ function track({ method, id, params }) {
 const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
 const turns = new Turns({ input: () => !fault && input.writable ? input : null, changed: sessionId => live.changed(sessionId) });
 // What a turn uses, told as it goes to a borrower that takes it (usage.mjs).
-const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: (sessionId, report) => turns.settled(sessionId, report), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
 let diagnostics; // for the project machine to read next to the answer, once the runner is started
 const output = new PassThrough();
@@ -108,8 +108,8 @@ async function* screening() {
     // Turns may have changed the answer of a prompt; every other line goes on as it came.
     if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
     yield line + '\n';
-    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer.
-    if (kind === 'session/prompt') live.written(reply);
+    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer, or a report of `settle`.
+    live.written(reply);
   }
   // Core ends the prompts agy left unanswered itself: what they used is told apart.
   if (lost) for (const report of turns.unanswered()) { yield JSON.stringify(report) + '\n'; live.written(report); }

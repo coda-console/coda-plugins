@@ -51,7 +51,7 @@ export class Turns {
     this.held = new Map(); // session -> { message, text }: the final error notice of a running prompt
     this.opens = new Map(); // request id -> session (undefined for a new one): the requests of Coda's whose answer says the model (OPTIONS)
     this.models = new Map(); // session -> the model Coda has it on
-    this.answered = new Map(); // session -> { total, cells }: what answers not written to Coda yet tell
+    this.answered = new Map(); // session -> [{ total, cells }]: what answers and reports not written to Coda yet tell, in order
   }
 
   // The Background, or null while there is no home; whatever goes wrong with reading the transcript is the turn's own business, not the relay's.
@@ -115,7 +115,8 @@ export class Turns {
 
   // The answer to a prompt to go on becomes the one of Coda's prompt: an error leaves the first answer as it was. What both have is the
   // later one's, their `usage` added up and their `_meta` merged key by key. What the one that failed used is added too, but not where the
-  // session may be a lent one (`lent`): an answer is what that is settled by. `own` as for `tell`, which is given what is returned.
+  // session may be a lent one (`lent`): an answer is what that is settled by, so it is told `apart`. `own` as for `tell`, which is given
+  // what is returned.
   conclude({ id, first, stopped, counts }, message, own) {
     const { error, result } = message, spent = !error ? own : this.lent ? undefined : own ?? counts.total;
     if (error) this.warn('goOnFailed', error.message);
@@ -123,6 +124,13 @@ export class Turns {
     const usage = sum(first.usage, spent), _meta = first._meta && result?._meta ? { ...first._meta, ...result._meta } : undefined;
     Object.assign(message, { id, result: { ...first, ...result, ...(usage && { usage }), ...(_meta && { _meta }), ...(stopped && { stopReason: 'cancelled' }) } });
     return spent;
+  }
+
+  // What the prompt to go on `turn` used, where `message`, its answer, is an error and the answer to Coda's is not to have it: a report of
+  // its own, to be told before that answer. `_coda/wait` is counted, and nothing lent is settled by it.
+  apart(turn, message, own) {
+    const usage = this.lent && message.error ? this.spent(turn, own) : null;
+    return usage ? [usageReport(turn.sessionId, usage)] : [];
   }
 
   // What the answer to Coda's prompt says was used is told with when, and an error with what was used before it. `own`: what agy's last
@@ -140,8 +148,7 @@ export class Turns {
 
   // `usage` as it is handed over, with when it was used (`cells`); kept until it is written (`settled`).
   handing(sessionId, usage, cells) {
-    const was = this.answered.get(sessionId);
-    this.answered.set(sessionId, { total: sum(was?.total, usage), cells: joined(was?.cells ?? [], cells) });
+    this.answered.set(sessionId, [...this.answered.get(sessionId) ?? [], { total: usage, cells }]);
     return timed(usage, cells, this.models.get(sessionId), this.now());
   }
 
@@ -168,11 +175,13 @@ export class Turns {
     });
   }
 
-  settled(sessionId) { this.answered.delete(sessionId); }
+  // An answer of the session is written; `report`: a report with usage is, and an answer to come after it may tell more.
+  settled(sessionId, report = false) { if (report) this.answered.get(sessionId)?.shift(); else this.answered.delete(sessionId); }
 
   // What of the session agy has told was used and no answer written to Coda tells, as its answer would tell it now; null for none.
   unsaid(sessionId) {
-    let { total, cells } = this.answered.get(sessionId) ?? { total: null, cells: new Map() };
+    let total = null, cells = new Map();
+    for (const given of this.answered.get(sessionId) ?? []) { total = sum(total, given.total); cells = joined(cells, given.cells); }
     for (const { first, counts, before } of this.running(sessionId)) {
       if (!counts.total && !first) continue;
       total = sum(sum(total, first?.usage), counts.total); cells = joined(joined(cells, before), counts.cells());
@@ -180,13 +189,14 @@ export class Turns {
     return total && cells.size ? timed(total, cells, this.models.get(sessionId), this.now()) : null;
   }
 
-  // agy ended: the answers of the prompts it was going on with, which it had answered before.
+  // agy ended: the answers of the prompts it was going on with, which it had answered before, each after what is told `apart`. A notice
+  // such a prompt left held is dropped.
   settle() {
-    return [...this.prompts].filter(([, turn]) => turn.first).map(([own, turn]) => {
-      this.prompts.delete(own);
-      const message = { jsonrpc: '2.0', error: { message: 'agy 已退出' } };
+    return [...this.prompts].filter(([, turn]) => turn.first).flatMap(([own, turn]) => {
+      this.prompts.delete(own); this.held.delete(turn.sessionId);
+      const message = { jsonrpc: '2.0', error: { message: 'agy 已退出' } }, before = this.apart(turn, message);
       this.tell(turn, message, this.conclude(turn, message));
-      return message;
+      return [...before, message];
     });
   }
 
@@ -247,7 +257,7 @@ export class Turns {
         delete message.result;
         message.error = failedError(failure);
       }
-      if (turn.first) own = this.conclude(turn, message, own);
+      if (turn.first) { before.push(...this.apart(turn, message, own)); own = this.conclude(turn, message, own); }
       else if (endTurn && message.result && this.goOn(turn, message.result)) return { before, keep: false };
       before.push(...this.tell(turn, message, own));
       return { before, keep: true };

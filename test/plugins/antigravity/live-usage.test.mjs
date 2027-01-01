@@ -27,7 +27,7 @@ function relay(t, { params = TAKES, model = MODEL, lent = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-31T10:05:00Z') });
   const messages = [], prompts = [], asked = [], write = message => messages.push(message);
   const turns = new Turns({ lent, input: () => ({ write: line => asked.push(JSON.parse(line)) }), warn() {}, changed: id => live.changed(id) });
-  const live = toldAsItGoes({ read: id => turns.unsaid(id), settled: id => turns.settled(id), write });
+  const live = toldAsItGoes({ read: id => turns.unsaid(id), settled: (id, report) => turns.settled(id, report), write });
   const coda = message => { turns.heard(message); live.asked(message); };
   const say = message => { const given = structuredClone({ jsonrpc: '2.0', ...message }), { before, keep } = turns.screen(given); for (const each of [...before, ...keep ? [given] : []]) { write(each); live.written(each); } };
   coda({ method: 'initialize', id: 'init', params });
@@ -162,15 +162,19 @@ test('a turn gone on with tells both of agy\'s prompts, with the times of both',
   c.answer(c.asked[0].id, used(20, 2));
   assert.deepEqual(c.told().slice(-2), [['batch', both], ['live', null]]);
 });
-test('of one that agy could not go on with both are told; the first alone where it may be lent, as before, since that is what it is settled by', t => {
-  for (const lent of [false, true]) for (const end of [{ error: { code: -1, message: 'x' } }, 'exit']) {
+test('of one that agy could not go on with both are told: in the answer, or where it may be lent, and settled by its answer, the second in a report before it', t => {
+  for (const lent of [false, true]) for (const end of [{ error: { code: -1, message: 'x' } }, 'exit', 'notice', 'notice, then exit']) {
     const c = relay(t, { lent });
     c.prompt(1); c.use(100, 10); c.update(chunk('先确认：')); c.answer(1, used(100, 10));
-    c.tick(7 * 60_000); c.use(20, 2);
-    if (end === 'exit') c.settle(); else c.say({ id: c.asked[0].id, ...end });
-    const first = at('2026-12-31T10:05:00.000Z', 100, 10);
-    assert.deepEqual(c.messages.findLast(message => message.id === 1).result.usage, lent ? { ...used(100, 10), breakdown: [first] } : { ...used(120, 12), breakdown: [first, at('2026-12-31T10:12:00.000Z', 20, 2)] });
-    assert.equal(liveOf(c.messages.at(-1)), null);
+    c.tick(7 * 60_000); c.use(20, 2); c.tick(1000);
+    if (String(end).startsWith('notice')) c.update(chunk('⚠ UNAVAILABLE (code 503): No capacity available for this model'));
+    if (end === 'notice') c.answer(c.asked[0].id, used(20, 2)); else if (typeof end === 'string') c.settle(); else c.say({ id: c.asked[0].id, ...end });
+    const first = at('2026-12-31T10:05:00.000Z', 100, 10), alone = { ...used(100, 10), breakdown: [first] }, both = { ...used(120, 12), breakdown: [first, at('2026-12-31T10:12:00.000Z', 20, 2)] };
+    assert.deepEqual(c.messages.findLast(message => message.id === 1).result, { stopReason: 'end_turn', usage: lent ? alone : both });
+    // What is told never falls (audit), and comes to both in the end.
+    assert.deepEqual(c.told().slice(lent ? -5 : -3), lent ? [['live', both], ['batch', used(20, 2)], ['live', alone], ['batch', alone], ['live', null]] : [['live', both], ['batch', both], ['live', null]]);
+    assert.equal(c.messages.filter(validWait).length, lent ? 1 : 0);
+    assert.equal(c.messages.some(message => message.params?.update?.content?.text?.startsWith('⚠')), false);
     t.mock.timers.reset();
   }
 });
@@ -211,11 +215,11 @@ else {
   return layerFixture(path, hash(bytes));
 }
 const captured = p => { let said = ''; p.child.stdout.on('data', data => { said += data; }); return () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)); };
-async function entry(t, kind, params) {
+async function entry(t, kind, params, turns = TURNS, ids = ['p1', 'p2', 'p3']) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'antigravity-live-')));
   mkdirSync(join(home, 'bin'));
   writeFileSync(join(home, 'bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FIXTURE)}\n`, { mode: 0o755 });
-  const fake = { FAKE_AGY_TURN: JSON.stringify(TURNS) }, { command, isolated } = manifest('antigravity').contributes.agents[0];
+  const fake = { FAKE_AGY_TURN: JSON.stringify(turns) }, { command, isolated } = manifest('antigravity').contributes.agents[0];
   const p = new AgentProcess({ command: kind === 'ordinary' ? command : isolated.command, cwd: home,
     env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, 'bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
       ...(kind === 'ordinary' ? fake : { ...runner(home, fake), CODA_ISOLATED_DIR: home, CODA_ISOLATED_MCP: 'unused' }) } });
@@ -224,9 +228,9 @@ async function entry(t, kind, params) {
   await p.request('initialize', params, { timeout: 5000, id: 'init' });
   await p.request('session/new', { cwd: '/work', mcpServers: [] }, { timeout: 5000, id: 'new' });
   const ask = id => p.request('session/prompt', { sessionId: S1, prompt: [{ type: 'text', text: 'go' }] }, { timeout: 5000, id });
-  for (const id of ['p1', 'p2']) await ask(id);
+  for (const id of ids.slice(0, -1)) await ask(id);
   const ended = new Promise(resolve => p.child.once('close', resolve));
-  await ask('p3').catch(() => {}); // agy exits in it: the isolated entry leaves its end to Core
+  await ask(ids.at(-1)).catch(() => {}); // agy exits in it: the isolated entry leaves its end to Core
   await ended;
   return messages();
 }
@@ -247,3 +251,15 @@ for (const kind of ['ordinary', 'isolated']) {
     assert.deepEqual(without.map(apart), withIt.filter(message => liveOf(message) === undefined).map(apart));
   });
 }
+test('the isolated entry hands over what the second part used before the answer of the first, where that part fails or agy exits in it; the answer is as it was', async t => {
+  const answer = JSON.stringify({ jsonrpc: '2.0', id: 'p1', result: { received: { sessionId: S1, prompt: [{ type: 'text', text: 'go' }] }, stopReason: 'end_turn', config: { model: 'm', thought_level: 'medium' },
+    usage: used(20, 2), _meta: { coda: { runtimeDiagnostics: { v: 1, substrate: 'nocturne', runnerVersion: 'test' } } } } });
+  await Promise.all([{ error: { code: -32603, message: 'x' } }, { exit: 3 }].map(async end => {
+    const second = [TURNS[0], { updates: [usageUpdate(used(5, 1)), chunk('好。')], ...end }];
+    const messages = await entry(t, 'isolated', TAKES, end.exit ? second : [...second, TURNS[3]], end.exit ? ['p1'] : ['p1', 'p2']);
+    const told = audit(messages, ['p1', 'p2'], S1), until = messages.findIndex(message => message.id === 'p1'), before = messages.slice(0, until).filter(usageIn);
+    assert.deepEqual(before.map(message => [validWait(message), message.params.state, message.params.usage]), [[true, 'done', used(5, 1)]]);
+    assert.equal(told.filter(([kind]) => kind === 'batch').slice(0, 2).reduce((sum, [, batch]) => sum + tokens(batch), 0), 28);
+    assert.equal(JSON.stringify(messages[until]), answer);
+  }));
+});

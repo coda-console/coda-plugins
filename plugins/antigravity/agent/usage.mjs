@@ -78,18 +78,19 @@ export function timed(usage, cells, asked, now) {
 }
 
 // What is used is told Coda as the turn goes, where its `initialize` takes that. `read(sessionId)`: what of the session is used and not written
-// to Coda yet; `settled(sessionId)`: an answer of it is; `write` writes a message to Coda. A relay tells it what Coda asks (`asked`) and, of each
-// message, that it is written (`written`): right after a prompt's answer, or a report with usage, what is left is told.
+// to Coda yet; `settled(sessionId, report)`: an answer of it is, or a report with usage (`report`); `write` writes a message to Coda. A relay
+// tells it what Coda asks (`asked`) and, of each message, that it is written (`written`): right after a prompt's answer, or a report with
+// usage, what is left is told.
 export function toldAsItGoes({ read, settled, write }) {
   const prompts = new Map(), live = new LiveUsage({ read, say: write });
   return {
     changed: sessionId => live.changed(sessionId),
     asked({ method, id, params }) {
       if (method === 'initialize') live.enabled = takesLiveUsage(params);
-      else if (live.enabled && method === 'session/prompt' && id !== undefined) prompts.set(id, params?.sessionId);
+      else if (method === 'session/prompt' && id !== undefined) prompts.set(id, params?.sessionId);
     },
     written({ method, id, params }) {
-      if (method === '_coda/wait' && params?.usage) { settled(params.sessionId); live.handed(params.sessionId); return; }
+      if (method === '_coda/wait' && params?.usage) { settled(params.sessionId, true); live.handed(params.sessionId); return; }
       if (method || !prompts.has(id)) return;
       const sessionId = prompts.get(id);
       prompts.delete(id); settled(sessionId); live.handed(sessionId);
