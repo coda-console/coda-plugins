@@ -202,13 +202,20 @@ test('入群与第一句话同一批补到：入账途中来读，读得到那�
   const admit = await signGroupEvent(b, { group, type: 'admit', invitee: c.root }, at + 1);
   const join = await signGroupEvent(c, { group, type: 'join', admitHash: eventHash(admit) }, at + 2);
   const said = await signGroupEvent(c, { group, type: 'text', termHash: eventHash(join), text: '我来了' }, at + 3);
-  const reads = [];
-  let pushing = true;
+  const names = [], deadline = performance.now() + 15_000;
+  const readNames = async () => names.push(...(await a.read(key)).messages.map(message => message.senderName));
+  let pushing = true, during = 0;
   const pushed = pushGroupEvents(b, a, group, [admit, join, said]).finally(() => { pushing = false; });
-  while (pushing) { reads.push(a.read(key)); await new Promise(setImmediate); }
+  // 读完一次再读下一次，一直读到推送有了回执；during 是推送还没回执时就读完的次数。
+  while (pushing) {
+    assert.ok(performance.now() < deadline, '推送一直没有回执');
+    await readNames();
+    if (pushing) during++;
+    await new Promise(setImmediate);
+  }
   assert.equal((await pushed).status, 200);
-  reads.push(a.read(key));
-  const names = (await Promise.all(reads)).flatMap(page => page.messages.map(message => message.senderName));
+  assert.ok(during, '入账途中读过');
+  await readNames();
   assert.ok(names.length);
   assert.deepEqual([...new Set(names)], [titleOf(c.root)]);
 });

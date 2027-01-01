@@ -291,6 +291,9 @@ test('带会话 ID 打开只看那一个群：直接展开、没有整页的栏�
   };
   shows('甲群', '乙群');
   assert.match(page.text(), /已邀请1Carol/);
+  reads.b = new Error('离线');
+  await click(page, '刷新');
+  shows('甲群', '乙群');
   reads.b = snapshot({ groups: [first()] });
   reads.a = snapshot({ groups: [first({ session: 's3' }), second] });
   await click(page, '刷新');
@@ -315,6 +318,69 @@ test('单群页：各台都读过仍对不上才说找不到，不退回整页�
   await click(page, '刷新');
   await click(page, '拉黑');
   assert.match(page.text(), /拉黑「Bob」.*已拉黑/);
+});
+
+test('单群页换了个人身份：不沿用上一个身份认出的群，没有这个群的操作入口，也不向新身份的机器写；换回来照旧', async t => {
+  const shared = (self, session) => [group('共同的群', { session, members: [member(self, '我', { self: true })] })], friends = [{ author: CAROL, name: 'Carol' }];
+  const mine = snapshot({ groups: shared(ME, 's1'), friends });
+  const reads = { a: mine, b: snapshot({ root: OTHER, groups: shared(OTHER, 's2'), friends }) }, writes = [];
+  const wrote = type => (_, machine) => { writes.push([type, machine]); return {}; };
+  const page = await open(t, reads, { groupInvite: wrote('invite'), groupRename: wrote('rename'), groupLeave: wrote('leave') }, { args: { session: 's1' } });
+  const entries = () => [...['邀请入群', '退出群聊'].map(label => page.all(n => n.tag === 'button' && n.textContent === label).length), page.all(n => n.attrs['aria-label'] === '群名').length];
+  assert.deepEqual(entries(), [1, 1, 1]);
+  const title = labeled(page, '群名');
+  title.focus();
+  type(title, '改了一半');
+  reads.a = new Error('工作 Mac 离线');
+  await click(page, '刷新');
+  assert.deepEqual(entries(), [0, 0, 0]);
+  assert.match(page.text(), /找不到这个群/);
+  assert.doesNotMatch(page.text(), /共同的群/);
+  globalThis.document.activeElement = null;
+  title.fire('blur', { relatedTarget: null });
+  await flush();
+  assert.deepEqual(writes, []);
+  reads.a = mine;
+  await click(page, '刷新');
+  assert.deepEqual(entries(), [1, 1, 1]);
+  assert.equal(title.value, '改了一半');
+});
+
+test('单群页切到还没读到的会话：立即再读一次，读完前显示正在读取，切换前发起的读不算数；参数没变不读', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let count = 0, answer = snapshot({ groups: [group('甲群', { session: 's1' })] });
+  const old = deferred(), fresh = deferred(), before = answer, after = snapshot({ groups: [...before.groups, group('乙群', { group: SECOND, session: 's2' })] });
+  const page = await open(t, { get a() { count++; return answer; } }, {}, { args: { session: 's1' } });
+  await page.context({ session: 's1' });
+  assert.equal(count, 1);
+  answer = old.promise;
+  await click(page, '刷新');
+  answer = fresh.promise;
+  await page.context({ session: 's2' });
+  assert.equal(count, 3);
+  const waits = () => { assert.match(page.text(), /正在读取…/); assert.doesNotMatch(page.text(), /找不到这个群|甲群/); };
+  waits();
+  old.resolve(before);
+  await flush();
+  waits();
+  fresh.resolve(after);
+  await flush();
+  assert.match(page.text(), /乙群/);
+  assert.doesNotMatch(page.text(), /正在读取|找不到这个群/);
+
+  const same = deferred();
+  answer = same.promise;
+  await page.context({ session: 's3' });
+  assert.equal(count, 4);
+  waits();
+  same.resolve(after);
+  await flush();
+  assert.match(page.text(), /找不到这个群/);
+  assert.doesNotMatch(page.text(), /正在读取/);
+  await page.context({ session: 's3' });
+  await page.context({ session: 's1' });
+  assert.match(page.text(), /甲群/);
+  assert.equal(count, 4, '参数没变、手上已有的群都不另读');
 });
 
 test('共享两个群的人只在乙群申请过好友：单开甲群没有同意入口，单开乙群和整页都有', async t => {

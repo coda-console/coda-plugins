@@ -31,9 +31,10 @@ const order = [home, ...machines.map(m => m.id).filter(id => id !== home)].filte
 // notes：写在原处的结果与错误，按「范围|操作|行」记，换身份再回来仍在。
 // leaving：开着退群确认的那个「范围|群」。choice：邀请下拉框的选择，按「范围|群」记所选好友，换身份再回来仍在。
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
-// 只看一个群：打开参数给的会话记录 ID `{ session, group }`，group 是对上的群，对上后不再变（群换了机器发布，会话 ID 会变）；null 为整页。
+// 只看一个群：打开参数给的会话记录 ID `{ session, group, since }`，group 是对上的群，同一身份下对上后不再变（群换了机器发布，会话 ID 会变）；
+// since：各台都有了不早于这一代的读的结果，才能说找不到。null 为整页。
 let only = null;
-// generation：读的代次。asked、readAt：各台最近一次发出的读、最近一次读成的代次；snaps：各台最新的快照，读不到就拿掉；down：各台最近一次读失败的原因。
+// generation：读的代次。asked、readAt：各台最近一次发出的读、最近一次有结果（读不到也算）的代次；snaps：各台最新的快照，读不到就拿掉；down：各台最近一次读失败的原因。
 // bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。ready：打开页面的那台有了结果（或等够了），可以画了。
 let seen = '', generation = 0, stamp = 0, bound = null, ready = false;
 const asked = new Map(), readAt = new Map(), reading = new Map(), snaps = new Map(), down = new Map();
@@ -168,12 +169,13 @@ async function read(machine, mine) {
   reading.set(machine, (reading.get(machine) ?? 0) + 1);
   try { data = await ask('groupSnapshot', {}, machine); } catch (e) { error = `${e?.message ?? e}`; } finally { reading.set(machine, reading.get(machine) - 1); }
   if (mine !== asked.get(machine)) return;
-  if (data) { snaps.set(machine, data); readAt.set(machine, mine); down.delete(machine); } else { snaps.delete(machine); down.set(machine, error); }
+  readAt.set(machine, mine);
+  if (data) { snaps.set(machine, data); down.delete(machine); } else { snaps.delete(machine); down.set(machine, error); }
   if (machine === home) ready = true;
   if (ready) refresh(machine);
 }
-// 各台都有过结果（读不到的也算）。
-const allRead = () => order.every(id => snaps.has(id) || down.has(id));
+// 各台都有过结果（读不到的也算）；只看一个群时，要的是不早于 since 的那次读。
+const allRead = () => order.every(id => readAt.get(id) >= (only?.since ?? 0));
 // 把各台此刻的快照合成一份换上；`machine` 是刚读过的那台（读失败的也算）。
 function refresh(machine) {
   const held = rename && !rename.caught, data = merge();
@@ -360,7 +362,7 @@ async function approveFriend(group, { requestId, at: machine }) {
   draw();
   load();
 }
-// 换了个人身份：两个输入框按旧范围暂存、换上新范围的，展开的群、退群确认与顶部提示清掉。
+// 换了个人身份：两个输入框按旧范围暂存、换上新范围的，展开的群、退群确认与顶部提示清掉；只看一个群时按会话 ID 在新身份的群里重新找。
 function rebind() {
   const who = scope();
   if (who === bound) return;
@@ -368,6 +370,7 @@ function rebind() {
     drafts.set(`create|${bound}`, { value: createInput.value, rev: createInput.rev });
     drafts.set(`block|${bound}`, { value: blockInput.value, rev: blockInput.rev });
     Object.assign(ui, { notice: null, open: null, leaving: null });
+    if (only) only.group = null;
   }
   bound = who;
   Object.assign(createInput, drafts.get(`create|${who}`) ?? { value: '', rev: 0 });
@@ -821,17 +824,15 @@ function single(data) {
 // 打开参数换了就切过去；没有 `session` 是整页。
 function focusOn(session) {
   if (session === only?.session) return;
-  only = session ? { session, group: null } : null;
+  only = session ? { session, group: null, since: 0 } : null;
   Object.assign(ui, { open: null, leaving: null, notice: null });
 }
+const findGroup = () => (only.group ??= ui.data?.groups.find(info => info.sessions.includes(only.session))?.group ?? null);
 
 const page = h('div', { class: 'page' });
 function draw() {
   const data = ui.data, focused = [createInput, blockInput, ...editing].find(node => node === document.activeElement);
-  if (only) {
-    only.group ??= data?.groups.find(info => info.sessions.includes(only.session))?.group ?? null;
-    ui.open = only.group;
-  }
+  if (only) ui.open = findGroup();
   drawing = true;
   try {
     bindRename();
@@ -842,7 +843,17 @@ function draw() {
 root.replaceChildren(page);
 focusOn(coda.args?.session);
 draw();
-coda.on('context', ({ args }) => { focusOn(args?.session); draw(); });
+coda.on('context', ({ args }) => {
+  const before = only;
+  focusOn(args?.session);
+  // 换了会话而手上没有它：立即再读一次，由这次读说了算。
+  if (only && only !== before && !findGroup()) {
+    seen = '';
+    load();
+    only.since = generation;
+  }
+  draw();
+});
 
 try { coda.header?.({ text: '群聊' })?.catch?.(() => {}); } catch {}
 load();
