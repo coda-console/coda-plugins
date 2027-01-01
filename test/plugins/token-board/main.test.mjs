@@ -119,6 +119,7 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
         signal.addEventListener('abort', () => { host.liveOpen -= 1; });
         return new Response(new ReadableStream({ start(controller) {
           controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: 'snapshot', at: now, ...host.live })}\n`));
+          host.liveSend = frame => controller.enqueue(new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
           signal.addEventListener('abort', () => controller.error(signal.reason));
         } }));
       },
@@ -3118,6 +3119,49 @@ test('发布的当天曲线带上好友可以拨的这台（state 记录的 ID �
   assert.deepEqual(latest().live, { id: 'id-state', machine: 'ed25519:machine' });
   assert.ok(readTodayRecord({ id: 'machine-1', body: latest() }));
   assert.ok(!('live' in host.usageRecords().find(spec => spec.kind === todayKind).body));
+});
+
+test('全新安装、已经绑了身份：第一轮同步发布的当天曲线就带上好友可以拨的这台，之后没有再补发', async t => {
+  freeze(t);
+  const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
+  host.machine = 'machine-1';
+  host.accord = { spec: { author: AUTHOR }, status: { certificate: { key: 'ed25519:machine', root: AUTHOR } } };
+  activate(host.coda);
+  await host.boot();
+  const sent = host.published.filter(item => item.kind === todayKind);
+  assert.deepEqual(sent.map(item => item.body.live), [{ id: 'id-state', machine: 'ed25519:machine' }]);
+  assert.equal(host.status().syncState, 'synced');
+});
+
+for (const [what, text] of [['能解析、内容不对', null], ['解析不了', '{']]) test(`补算文件坏了（${what}）：看着榜单的流不断，没有异常漏出去，这台没有实时，目录里的记录照旧；同样的错只记一次，文件好了就有`, async t => {
+  freeze(t);
+  const state = mkdir(t), host = fake({ state, usage: [bucket(startOfBucket(now))] }), file = join(state, 'recovered.json'), leaked = [], said = [];
+  const leak = error => leaked.push(error);
+  process.on('uncaughtException', leak).on('unhandledRejection', leak);
+  t.after(() => process.off('uncaughtException', leak).off('unhandledRejection', leak));
+  host.machine = 'machine-1';
+  host.live = { buckets: [{ ...bucket(startOfBucket(now)), person: AUTHOR, service: null, asked: 'opus', served: null, model: null }], sessions: [] };
+  activate(host.coda);
+  await host.boot();
+  const today = () => host.usageRecords().find(spec => spec.kind === todayKind), before = today();
+  writeFileSync(file, text ?? JSON.stringify({ sourceId: 'machine-1', buckets: [{}] }));
+  t.mock.method(console, 'error', (...parts) => said.push(parts.join('')));
+  const seen = await visit(host, 'live');
+  await comes(() => said.length || leaked.length);
+  // 又来几帧、又重看几遍：还是算不出来。
+  for (let i = 0; i < 3; i++) {
+    host.liveSend({ type: 'session', at: now, key: 1, person: AUTHOR, agent: 'claude', model: 'opus', running: true, said: { at: now, usage: { asked: 'opus', inputTokens: 5 + i } } });
+    await host.friendsChanged(); await host.debounced();
+    await new Promise(resolve => realSetTimeout(resolve, 250));
+  }
+  assert.deepEqual([leaked, seen.frames, seen.ended, host.liveOpen], [[], [], false, 1]);
+  assert.equal(said.filter(line => line.includes('补算')).length, 1, said.join('\n'));
+  assert.deepEqual(today(), before);
+  rmSync(file);
+  await host.friendsChanged(); await host.debounced();
+  await comes(() => seen.frames.length);
+  assert.deepEqual(seen.frames[0].running, { opus: 1 });
+  seen.leave();
 });
 
 test('实时里先冒出来的新型号：价格记录补写一次，不等下一分钟；走了以后后端的流关掉，也不再写', async t => {

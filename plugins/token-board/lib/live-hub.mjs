@@ -16,6 +16,7 @@ const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024, MAX_FRAME_BYTES = 256 * 1024;
 export const MAX_FRIEND_SOURCES = 32;    // 一位好友最多给这么多份来源（一台机器一份）
 const WINDOW_MS = 48 * 3_600_000;
 const USAGE = { kind: 'coda/usage@1', id: 'local' }, ACCORD = { kind: 'coda/accord@1', id: 'local' };
+const CHECK = '看不了该接哪些实时用量', LABELS = '读不到同型号映射或补算文件，实时先用上一份', COMPUTE = '算不出本机的实时用量';   // failures 的键，也是日志里的话
 const message = e => String(e?.message ?? e).slice(0, 200);
 
 const sleep = (ms, signal) => new Promise(resolve => {
@@ -33,7 +34,15 @@ export class LiveHub {
     this.links = new Map();      // 名字 → { name, ctrl, error }：此刻接着（或正在重试）的各条
     this.sources = new Map();    // sourceKey → { link, source }
     this.local = null;           // 本机这条接着时：{ usage, same, recovery, rows }
+    this.failures = new Map();   // 定时器与后台循环里的一件事 → 上次报的错
     this.stopped = false;
+  }
+
+  // 从定时器与后台循环里做的事没有人接它的错，漏出去整个插件宿主会退出：都记在这里，同样的错只记一次，做成了再出才重新记。
+  #failed(what, e) {
+    if (this.failures.get(what) === message(e)) return;
+    this.failures.set(what, message(e));
+    console.error(`Token 消耗榜${what}：`, message(e));
   }
 
   // ——— 来看的人 ———
@@ -79,7 +88,7 @@ export class LiveHub {
   async run() {
     while (!this.stopped) {
       this.kicked = false;
-      await this.#reconcile();
+      try { await this.#reconcile(); this.failures.delete(CHECK); } catch (e) { this.#failed(CHECK, e); }   // 这次没看成，下次再看
       if (this.kicked) continue;
       await new Promise(resolve => {
         const timer = this.viewers.size ? setTimeout(resolve, CHECK_MS) : null;
@@ -100,9 +109,9 @@ export class LiveHub {
     for (const [name, follow] of wanted) if (!this.links.has(name)) {
       const link = { name, ctrl: new AbortController(), error: null };
       this.links.set(name, link);
-      this.#keep(link, follow);
+      this.#keep(link, follow).catch(e => this.#failed('接不上实时用量', e));
     }
-    if (this.local) this.#refreshLabels(this.local);
+    if (this.local) this.#relabel(this.local);
   }
   async #plan() {
     const wanted = new Map(), scopes = new Set([...this.viewers].map(viewer => viewer.scope));
@@ -159,35 +168,41 @@ export class LiveHub {
   // ——— 本机 ———
 
   async #followLocal(link) {
-    const { signal } = link.ctrl, local = { link, usage: new LiveUsage(), same: [], recovery: null, rows: new WeakMap(), due: null, at: 0, labeling: null };
+    const { signal } = link.ctrl, local = { link, usage: new LiveUsage(), same: [], recovery: undefined, rows: new WeakMap(), due: null, at: 0, labeling: null };
     // 窗口的起点同 buildTodayBody 的 48 小时窗口。
     const from = (Math.floor(Date.now() / SLOT_MS) + 1) * SLOT_MS - WINDOW_MS;
     const response = await this.coda.openStream(USAGE, 'live', { search: `?from=${from}`, signal });
     try {
       await this.#read(link, response, MAX_SNAPSHOT_BYTES, async frame => {
         local.usage.take(frame);
-        if (!this.local) { await this.#relabel(local); this.local = local; }   // 第一份读不成，这条就算没接上
+        if (this.local !== local) { this.local = local; await this.#relabel(local); }
         this.#computeSoon(local);
       });
     } finally { clearTimeout(local.due); local.due = null; if (this.local === local) this.local = null; }
   }
-  // 同型号映射、服务的接口与补算文件：接上时读一次，之后每分钟在后台读一次，读的时候照旧用上一份。
+  // 同型号映射、服务的接口与补算文件：接上时读一次，之后每分钟在后台读一次；读的时候、读不成时照旧用上一份，一份也没读成过（`recovery` 还是 undefined）就先不算。
   #relabel(local) {
     return local.labeling ??= this.board.liveLabels([...local.usage.counted, ...local.usage.pending]).then(labels => {
       Object.assign(local, labels, { rows: new WeakMap() });
+      this.failures.delete(LABELS);
       if (this.local === local) this.#computeSoon(local);
-    }).finally(() => { local.labeling = null; });
+    }).catch(e => this.#failed(LABELS, e)).finally(() => { local.labeling = null; });
   }
-  #refreshLabels(local) { this.#relabel(local).catch(e => console.error('Token 消耗榜读不到同型号映射：', message(e))); }
+  // 算不出来（补算文件坏了）：这次不算，手里有的那份照旧；一次也没算成就是这台没有实时，页面用目录里的。
   #computeSoon(local) {
-    local.due ??= setTimeout(() => { local.due = null; local.at = Date.now(); this.#compute(local); }, Math.max(0, local.at + LOCAL_GAP_MS - Date.now()));
+    if (local.recovery === undefined) return;
+    local.due ??= setTimeout(() => {
+      local.due = null;
+      local.at = Date.now();
+      try { this.#compute(local); this.failures.delete(COMPUTE); } catch (e) { this.#failed(COMPUTE, e); }
+    }, Math.max(0, local.at + LOCAL_GAP_MS - Date.now()));
   }
   #compute(local) {
     const { board } = this, { usage, recovery, rows } = local, now = Date.now();
     usage.drop(now - WINDOW_MS);
     const own = list => {
       const mine = ownBuckets(list, board.person), unseen = mine.filter(row => !rows.has(row));
-      if (!local.same.length && needsSame(unseen)) this.#refreshLabels(local);
+      if (!local.same.length && needsSame(unseen)) this.#relabel(local);
       board.labelled(unseen, local.same).forEach((row, i) => rows.set(unseen[i], row));
       return mine.map(row => rows.get(row));
     };

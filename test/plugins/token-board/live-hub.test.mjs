@@ -159,6 +159,23 @@ test('断了：那一份来源没了，5 秒后重开，期间别的照常；后
   assert.ok(Date.now() - at >= 5000, '没到 5 秒就重开了');
 });
 
+test('后台循环里出了错：记一行、不往外抛，来看的流不断，下一次照样重看', async t => {
+  const { a } = setup(t), said = [];
+  a.snapshot = { buckets: [cell(100)], sessions: [] };
+  const { friends } = a.board;
+  Object.defineProperty(a.board, 'friends', { configurable: true, get() { throw new Error('名单坏了'); } });
+  const log = console.error;
+  console.error = (...parts) => { if (parts.join('').includes('名单坏了')) said.push(parts.join('')); else log(...parts); };
+  t.after(() => { console.error = log; });
+  const view = watch(t, a);
+  for (let i = 0; i < 3; i++) { await wait(50); a.hub.refresh(); }
+  await until(() => said.length);
+  assert.deepEqual([said.length, view.sources.size, a.hub.viewers.size], [1, 0, 1]);
+  Object.defineProperty(a.board, 'friends', { value: friends });
+  a.hub.refresh();
+  await until(() => view.of(A, 'a') && view.of(B, 'f'), '出错一次以后就不再重看了');
+});
+
 test('一位好友最多给 32 份来源：满了还能更新已有的，再多一份就断开、全丢掉，5 秒后重试；别的来源照常', async t => {
   const { a, f } = setup(t);
   a.snapshot = { buckets: [cell(100)], sessions: [] };

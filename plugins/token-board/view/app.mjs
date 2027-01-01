@@ -434,7 +434,7 @@ function trendPlot({ starts, ends }, lines) {
     const points = line.points.map(([at, v]) => [x(at), y(v)]), [cx, cy] = points.at(-1);
     return s('g', attrs,
       s('path', { d: smooth(points), fill: 'none', 'stroke-dasharray': line.dashed ? '5 4' : undefined, 'stroke-width': line.self ? 2.5 : 1.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', style: { stroke: line.color } }),
-      line.running ? s('circle', { class: 'halo', cx: cx.toFixed(2), cy: cy.toFixed(2), r: 3, style: { fill: line.color } }) : null,
+      line.running && !line.dashed ? s('circle', { class: 'halo', cx: cx.toFixed(2), cy: cy.toFixed(2), r: 3, style: { fill: line.color } }) : null,
       s('circle', { cx: cx.toFixed(2), cy: cy.toFixed(2), r: 3, style: { fill: line.color } }));
   });
 

@@ -79,8 +79,11 @@ function untilOf(ends, from, { inc, updatedAt }) {
   return ends[inc.findLastIndex(v => v > 0)] ?? null;
 }
 // 累计曲线的点 `[时刻, 值]`：窗口起点的 0，各桶结束时刻的累计值，最后一点在 `until`、等于这一行的总数。
-export function curvePoints({ starts, ends }, { until, cum, val }) {
-  return until === null ? [] : [[starts[0], 0], ...ends.map((at, i) => [at, cum[i]]).filter(([at]) => at < until), [until, val]];
+// 有会话在跑、最后这个不满的桶里还没有用量（刚跨过半小时）：不画它起点上的那一点，免得末段是平的。
+export function curvePoints({ starts, ends }, { until, inc, cum, val, running }) {
+  if (until === null) return [];
+  const bare = running > 0 && starts.length > 1 && until > starts.at(-1) && !inc.at(-1) ? starts.at(-1) : null;
+  return [[starts[0], 0], ...ends.map((at, i) => [at, cum[i]]).filter(([at]) => at < until && at !== bare), [until, val]];
 }
 const cumulative = inc => { let sum = 0; return inc.map(v => sum += v); };
 
@@ -147,7 +150,7 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
   if (tail.length) {
     const inc = starts.map((_, i) => tail.reduce((sum, row) => sum + row.inc[i], 0)), cum = cumulative(inc);
     const untils = tail.map(row => row.until).filter(Boolean);
-    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null });
+    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null, running: tail.reduce((sum, row) => sum + row.running, 0) });
   }
   return { starts, ends, summary: totals(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
 }

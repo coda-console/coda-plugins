@@ -147,7 +147,7 @@ class Board {
     this.queue = Promise.resolve();
     this.writes = Promise.resolve();   // 写目录记录排成一个序列
     this.stopped = false;
-    this.ready = false;                // 第一轮同步做完之前不写记录：写出去的是全集，不能拿半份换掉上次的
+    this.ready = false;                // 第一轮同步各部分都算好之前不写记录：写出去的是全集，不能拿半份换掉上次的
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || key.includes(`:${LENDING_SYNC_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
     this.builtin = { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
@@ -712,7 +712,10 @@ class Board {
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;
-        const { certState, pausedKinds = [] } = gateway.status, live = await this.liveEndpoint();
+        const { certState, pausedKinds = [] } = gateway.status;
+        let live = await this.liveEndpoint();
+        // 全新安装还没写过记录，好友拨不到：这时各部分都算好了，先写一次，第一次发布就带得上。
+        if (!live && !this.ready) { this.ready = true; await this.project(); live = await this.liveEndpoint(); }
         const sent = [];
         let switched = false;
         for (const [kind, id, body] of jobs) {

@@ -118,17 +118,19 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
 
 // 实时的记录体算到此刻为止：钟过了半点、新窗口的那一份还没到，也不当它没更新到现在。
 const upTo = (body, now) => ({ ...body, windowEnd: Math.max(body.windowEnd, (Math.floor(now / body.slotMs) + 1) * body.slotMs) });
+const LEFT_MS = 10 * 60_000;   // 断开这么久以后不再用实时的那份
 /**
- * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是断开的时刻，目录里有更新的就用目录的，这份不再要（从 `live` 删掉）。
+ * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是最后收到它的数据的时刻（`seen`）。
+ * 断开了的，目录里有更新的、或断开（`at`）超过 10 分钟（不看新旧），就用目录的，这份不再要（从 `live` 删掉）。
  * 还接着的条目带 `running`（`{ 型号名: 几个在跑 }`）。自己的机器按来源 ID 认，目录里还没有它的用量记录就先不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
  */
 export function withLive(entries, live, now) {
   if (!live.size) return entries;
   const idOf = ({ record, kind, sourceId, author, id }) => (kind !== TODAY_CURVE_KIND ? null : record === 'usage' ? sourceId : record === 'mirror' ? sourceKey({ author, sourceId: id }) : null);
   const listed = Map.groupBy(entries.filter(({ spec }) => spec && idOf(spec)), ({ spec }) => idOf(spec)), swapped = new Map(), added = [];
-  for (const [key, { source: { own, author, sourceId, body, running }, at }] of live) {
-    const held = listed.get(own ? sourceId : key) ?? [], version = at ?? now;
-    if (at !== null && held.some(({ version: written, spec }) => Number(own ? written : spec.version) >= at)) { live.delete(key); continue; }
+  for (const [key, { source: { own, author, sourceId, body, running }, seen, at }] of live) {
+    const held = listed.get(own ? sourceId : key) ?? [], version = at === null ? now : seen;
+    if (at !== null && (now - at > LEFT_MS || held.some(({ version: written, spec }) => Number(own ? written : spec.version) >= seen))) { live.delete(key); continue; }
     if (own && !held.length) continue;
     const spec = own ? held[0].spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
     const entry = { ...held[0], version, spec: { ...spec, body: upTo(body, now) }, ...(at === null && { running }) };

@@ -75,6 +75,7 @@ test('切到昨天、页面看不见就关掉流，也不写几个在跑；回�
 
 test('断了：最后收到的总数还在，不再写几个在跑；目录里那条比它新了才换掉。好友那头断了也一样', async t => {
   const { page, rows, settle, feed } = await open(t);
+  mock.timers.setTime(NOW + 5_000);
   page.streams[0].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 2 }), source('phone', B, [...phone, bucket(NOW - 1000, 5)], { opus: 1 }));
   await settle();
   has(rows()[1], '55', '1 个在跑');
@@ -89,6 +90,27 @@ test('断了：最后收到的总数还在，不再写几个在跑；目录里�
   await settle();
   has(rows()[1], '59');
   has(rows()[0], '1,340');
+});
+
+test('10:12 最后来过数据、10:28 断开：本机和好友都写从 10:12 起多久；断开满 10 分钟目录还没更新，也退回目录里的', async t => {
+  const list = entries().map(entry => (entry.spec.record === 'usage' ? { ...entry, version: NOW - 30 * 60_000 } : entry)), { page, rows, settle, feed } = await open(t, list);
+  const at = async minutes => { mock.timers.setTime(NOW + minutes * 60_000); feed([list.at(-1)]); await settle(); };
+  await at(12);
+  page.streams[0].send(source('x', A, [...mac, bucket(NOW + 11 * 60_000, 40)], { opus: 1 }), source('y', A, rig, {}), source('phone', B, [...phone, bucket(NOW + 11 * 60_000, 5)], { opus: 1 }));
+  await settle();
+  has(rows()[1], '55', '1 个在跑');
+  await at(28);
+  page.streams[0].send({ type: 'gone', author: B, sourceId: 'phone' });
+  page.streams[0].end();
+  await settle();
+  has(rows()[0], '1,340', '16 分钟前更新');
+  has(rows()[1], '55', '16 分钟前更新');
+  await at(38);
+  has(rows()[0], '1,340', '26 分钟前更新');
+  has(rows()[1], '55', '26 分钟前更新');
+  await at(39);
+  has(rows()[0], '1,300', '1 小时前更新');
+  has(rows()[1], '50', '46 分钟前更新');
 });
 
 test('这台还没升级、没有这条流：照目录里的画，不报错', async t => {
@@ -115,7 +137,7 @@ test('点开一个人：各型号写各自几个在跑；在跑、还没有用�
 
 const boardAt = (list, live, now, from = now - 24 * 3_600_000) => summarize(withLive(list, live, now), { from, to: now + 1, now, prices: {}, range: '24h' });
 const totalsOf = ({ cube }) => Object.fromEntries(queryCube(cube, {}).rows.map(row => [row.author, row.totalTokens]));
-const held = (frame, at = null) => [JSON.stringify([frame.author, frame.sourceId]), { source: applyFrame(undefined, frame), at }];
+const held = (frame, at = null, seen = at) => [JSON.stringify([frame.author, frame.sourceId]), { source: applyFrame(undefined, frame), at, seen }];
 
 test('钟过了半点，新窗口的那一份还没到：总数不掉；曲线画到此刻，终点等于总数', () => {
   const rows = [...mac, bucket(NOW - 60_000, 40)], live = new Map([held(source('x', A, rows, { opus: 1 }, { now: NOW - 1 }))]);
@@ -128,10 +150,48 @@ test('钟过了半点，新窗口的那一份还没到：总数不掉；曲线�
 });
 
 test('离线的好友只画到最后更新，接着实时的画到此刻', () => {
-  const live = new Map([held(source('x', A, mac, {})), held(source('phone', B, phone, {}), NOW - 3 * 3_600_000)]);
+  const live = new Map([held(source('x', A, mac, {})), held(source('phone', B, phone, {}), NOW - 5 * 60_000, NOW - 3 * 3_600_000)]);
   const list = entries().filter(({ spec }) => spec.author !== B), q = queryCube(boardAt(list, live, NOW).cube, {});
   const until = Object.fromEntries(q.series.map(row => [row.author, row.until]));
-  assert.ok(until[A] >= NOW - 1 && until[B] <= NOW - 3 * 3_600_000 + SLOT, JSON.stringify(until));
+  assert.ok(until[A] >= NOW - 1 && until[B] === NOW - 3 * 3_600_000, JSON.stringify(until));
+});
+
+// 10:12 最后一帧、10:28 断开；目录里的那条更旧，断开一个多钟头都没更新。
+test('断开以后看的是最后收到数据的时刻：曲线终点、更新时刻、和目录比新旧；断开超过 10 分钟不看新旧，都用目录里的', () => {
+  const at = minutes => NOW + minutes * 60_000;
+  for (const [who, sourceId, author, rows, listed] of [['本机', 'x', A, mac, 1300], ['好友', 'phone', B, phone, 50]]) {
+    const live = written => new Map([held(source(sourceId, author, [...rows, bucket(at(11), 40)], { opus: 1 }, { now: at(12) }), at(28), at(12))]);
+    const read = (now, version) => {
+      const list = entries().map(entry => (entry.spec.record === 'usage' || entry.spec.record === 'mirror' ? { ...entry, version, spec: entry.spec.record === 'mirror' ? { ...entry.spec, version } : entry.spec } : entry));
+      const { cube } = boardAt(list, live(), now), q = queryCube(cube, {}), row = q.series.find(one => one.author === author);
+      return [row.totalTokens, row.updatedAt, curvePoints(q, row).at(-1)];
+    };
+    for (const now of [at(28), at(31), at(38)]) assert.deepEqual(read(now, at(5)), [listed + 40, at(12), [at(12), listed + 40]], `${who} ${new Date(now).toISOString()}`);
+    for (const now of [at(38) + 1, at(95)]) assert.deepEqual(read(now, at(5)), [listed, at(5), [at(5), listed]], `${who} ${new Date(now).toISOString()}`);
+    assert.deepEqual(read(at(29), at(20)), [listed, at(20), [at(20), listed]], `${who}：目录里的是 10:20 写的，比 10:12 新`);
+  }
+});
+
+test('刚跨过半小时、这一格还没有用量：有会话在跑的末段从再前一个边界直接连到此刻，没有在跑的照旧平着', () => {
+  const now = NOW + 20_000, rows = [...mac, bucket(NOW - 2 * SLOT, 30), bucket(NOW - 60_000, 40)], windows = { '6h': now - 6 * 3_600_000, '24h': now - 24 * 3_600_000, today: DAY };
+  const list = [...entries().filter(({ spec }) => spec.author !== B), mirrorToday(X, B, 'phone', phone, NOW - 7 * 60_000)];
+  for (const [range, start] of Object.entries(windows)) for (const topN of [0, 6]) {
+    const from = Math.ceil(start / SLOT) * SLOT, tail = (running, more = []) => {
+      const live = new Map([held(source('x', A, [...rows, ...more], running, { now })), held(source('y', A, rig, {}, { now }))]);
+      const q = queryCube(summarize(withLive(list, live, now), { from, to: now + 1, now, prices: {}, range }).cube, { topN });
+      const line = q.series.find(row => (topN ? row.author === A : row.otherCount));
+      return curvePoints(q, line).slice(-3).map(([at, v]) => [at, v - line.val]);
+    };
+    assert.deepEqual(tail({ opus: 1 }), [[NOW - 2 * SLOT, -70], [NOW - SLOT, -40], [now, 0]], `${range} ${topN}：在跑`);
+    assert.deepEqual(tail({}), [[NOW - SLOT, -40], [NOW, 0], [now, 0]], `${range} ${topN}：没在跑`);
+    assert.deepEqual(tail({ opus: 1 }, [bucket(NOW + 1000, 5)]), [[NOW - SLOT, -45], [NOW, -5], [now, 0]], `${range} ${topN}：这一格有用量了`);
+  }
+});
+
+test('在跑、但前一格也没有用量：只管最后这一格，更早的空格照实画平', () => {
+  const now = NOW + 20_000, live = new Map([held(source('x', A, [...mac, bucket(NOW - SLOT - 60_000, 40)], { opus: 1 }, { now }))]);
+  const q = queryCube(boardAt(entries(), live, now, NOW - 24 * 3_600_000).cube, {}), points = curvePoints(q, q.series.find(row => row.author === A));
+  assert.deepEqual(points.slice(-3), [[NOW - 2 * SLOT, 1300], [NOW - SLOT, 1340], [now, 1340]]);
 });
 
 test('自己别的机器还没有用量记录：先不算它的实时，免得同一份用量换来源时算两遍', () => {
