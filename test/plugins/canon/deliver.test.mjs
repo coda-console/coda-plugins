@@ -4,8 +4,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { inspect } from 'node:util';
 import { readWorkflow } from '@coda-console/protocol/workflow';
-import { cardOptions, needsOf, parseRegistration } from '../../../plugins/canon/scripts/deliver-lib.mjs';
+import { cardOptions, needsOf, parseRegistration, readyOf } from '../../../plugins/canon/scripts/deliver-lib.mjs';
 import { agent, digest, later, PLUGIN, RUN, sha, walk, world } from './engine.mjs';
 
 // 工作区的改动清单 v2：成员按仓实例认，没有入口仓。state、reasons 是 delivery 里的两项。
@@ -113,10 +114,8 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
     bad(() => f.put(ready('api', { pr: { number: 2, url: api.pr.url } })), /合格凭据不合法：pr 与 repo、编号对不上/),
     bad(() => f.put(ready('api', { repo: 'github.com/acme/app' })), /合格凭据不合法：pr 与 repo、编号对不上/),
     bad(() => f.put(ready('api', { pr: { number: 1, url: `${api.pr.url}/files` } })), /合格凭据不合法：pr$/m),
-    ...[undefined, 'x', [null], [{}], [{ workflow: 'guard' }], [{ workflow: 'guard', runId: ' ' }], [{ workflow: 1, runId: 'guard' }]].map(approvalRuns => bad(() => f.put(ready('api', { checks: { ...api.checks, approvalRuns } })), /合格凭据不合法：checks\.approvalRuns/)),
-    ...[[{ items: [] }, 'items'], [{ items: [item(2, GOAL)] }, 'items'], [{ results: undefined }, 'results'], [{ results: [] }, 'results'], [{ results: [answer(1, GOAL, { result: 'pass' })] }, 'results'], [{ results: [answer(1, GOAL, { saw: '' })] }, 'results'],
-      [{ results: [answer(1, GOAL, { screenshots: 'a.png' })] }, 'results'], [{ results: [answer(1, GOAL, { result: 'unverified' })] }, 'clean'], [{ clean: 'yes' }, 'clean'], [{ reworded: null }, 'reworded'], [{ reworded: [{ id: 1, from: '旧的', text: '对不上' }] }, 'reworded'],
-      [{ openCounterexamples: [null] }, 'openCounterexamples']].map(([over, key]) => bad(() => f.put(ready('api', over)), new RegExp(`合格凭据不合法：${key}$`, 'm'))),
+    bad(() => f.put(ready('api', { checks: { ...api.checks, approvalRuns: [{ workflow: 'guard', runId: ' ' }] } })), /^登记没有通过：run-api 的合格凭据不合法：checks\.approvalRuns$/m),
+    bad(() => f.put(ready('api', { results: [answer(1, GOAL, { saw: '' })] })), /^登记没有通过：run-api 的合格凭据不合法：results$/m),
     bad(() => f.put(ready('api', { checkedBase: '' })), /合格凭据不合法：checkedBase/),
     bad(() => f.put(api, { state: 'running' }), /run-api 还没有过门禁并成功结束（running）/),
     bad(() => f.put(api, { status: { outputs: { outcome: 'stopped', result: '{"v":3}' } } }), /run-api 的结束输出 outcome 不是 ready（stopped）/),
@@ -134,8 +133,21 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
   const texts = result.cards('collect').map(card => card.text);
   cases.forEach(([, why], i) => assert.match(texts[i + 1], why));
   assert.match(texts.at(-1), /用户选了暂不合并。\n再等等/);
-  assert.deepEqual([result.end, f.merges(), result.outcome], ['stopped', [], 'stopped']);
+  assert.deepEqual([result.end, f.merges(), result.outcome, result.times('approve')], ['stopped', [], 'stopped', 1]);
   assert.deepEqual(JSON.parse(result.result), { v: 3, title: '跨仓需求', members: ['api', 'app'].map(name => ({ projectId: `p-${name}`, instanceId: `i-${name}`, mount: name, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: '', runId: `run-${name}`, localSync: '', afterMerge: '', state: 'registered' })) });
+});
+
+test('登记核对凭据：保护检查、条目与结论读不懂的逐项给出原因', () => {
+  const { checks } = ready('api');
+  const cases = [
+    ...[undefined, 'x', [null], [{}], [{ workflow: 'guard' }], [{ workflow: 'guard', runId: ' ' }], [{ workflow: 1, runId: 'guard' }]].map(approvalRuns => [{ checks: { ...checks, approvalRuns } }, 'checks.approvalRuns']),
+    [{ items: [] }, 'items'], [{ items: [item(2, GOAL)] }, 'items'],
+    [{ results: undefined }, 'results'], [{ results: [] }, 'results'], [{ results: [answer(1, GOAL, { result: 'pass' })] }, 'results'], [{ results: [answer(1, GOAL, { saw: '' })] }, 'results'], [{ results: [answer(1, GOAL, { screenshots: 'a.png' })] }, 'results'],
+    [{ results: [answer(1, GOAL, { result: 'unverified' })] }, 'clean'], [{ clean: 'yes' }, 'clean'],
+    [{ reworded: null }, 'reworded'], [{ reworded: [{ id: 1, from: '旧的', text: '对不上' }] }, 'reworded'],
+    [{ openCounterexamples: [null] }, 'openCounterexamples'],
+  ];
+  for (const [over, field] of cases) assert.deepEqual(readyOf(record(ready('api', over)), { id: 'run-api', delivery: RUN }), { error: `run-api 的合格凭据不合法：${field}` }, inspect(over, { depth: null, breakLength: Infinity }));
 });
 
 test('多出预计的目录须先核对范围；没有改动也没有成员才能按无成员结束；放弃不合并', async t => {
