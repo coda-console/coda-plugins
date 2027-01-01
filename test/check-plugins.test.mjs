@@ -121,10 +121,9 @@ test('constructed acceptance and floating character code must stay identical in 
     'antigravity/agent/lend.mjs': 'same', 'codex/agent/lend.mjs': 'same', 'claude/agent/lend.mjs': 'same',
     'antigravity/agent/lend-file.mjs': 'one', 'codex/agent/lend-file.mjs': 'two', 'claude/agent/lend-file.mjs': 'three',
     'desktop-pet/view/float.js': 'one', 'space-butler/view/float.js': 'two',
-    'composer/scripts/details.mjs': '', 'review/scripts/details.mjs': '',
+    'composer/scripts/details.mjs': '', 'review/scripts/details.mjs': '', 'canon/scripts/details.mjs': '',
     'composer/scripts/constructed-acceptance.mjs': 'one',
     'review/scripts/constructed-acceptance.mjs': 'two',
-    ...Object.fromEntries(['details', 'delivery-baseline'].flatMap(name => ['composer', 'canon'].map(id => [`${id}/scripts/${name}.mjs`, '']))),
   });
   // 副本在 plugins/ 之外（examples/）的那条不在这个临时目录里。
   assert.deepEqual(copyProblems(dir, COPIES.filter(([, copy]) => !copy.startsWith('../'))), [

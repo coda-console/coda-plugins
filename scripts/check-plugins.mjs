@@ -30,7 +30,6 @@ export const COPIES = [
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],
   ['composer/scripts/details.mjs', 'canon/scripts/details.mjs'],
-  ['composer/scripts/delivery-baseline.mjs', 'canon/scripts/delivery-baseline.mjs'],
   // observe 的生产方辅助库：正本在 observe，示例生产方（examples/，不发布）与别的生产方照抄副本。
   ['observe/producer/observe-producer.mjs', '../examples/observe-producer/lib/observe-producer.mjs'],
   ['observe/producer/observe-catalog.mjs', '../examples/observe-producer/lib/observe-catalog.mjs'],

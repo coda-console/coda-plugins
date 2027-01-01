@@ -15,7 +15,8 @@ afterEach(deactivate);
 test('提示词：二十来行，说清分工与何时开流程，两类角色各列一段，没配的写明沿用自己的', () => {
   const full = on(roles);
   for (const text of ['持续生效到收到关闭通知', '用户的明确指示优先', '主会话负责界定问题', '无需启动工作流', '`spawn`', '先结论，后证据', '由执行者按需选择验证手段', '在原会话追问', '重试或换人',
-    '`canon/develop`', '`canon/deliver`', '`canon/intent`', 'outcome="ready"', '自动复用 `verify` 角色', '由机主在批准卡决定']) assert.ok(full.includes(text), text);
+    '发起 `canon` 流程', '`confirm: true`', '意图三段', '留在对话里', '「交上改动」', 'PR 正文', '自动复用 `verify` 角色', '回到同一张卡', '由机主批准合并', '合并策略自动合并']) assert.ok(full.includes(text), text);
+  assert.doesNotMatch(full, /develop|deliver|处理卡|登记/);
   assert.match(full, /`code`（写代码）：\n- agent=coda:\/\/agents\/one\n`verify`（调研／核验）：\n- agent=checker model=m1 effort=high mode=agent options=\{"tier":"fast"\}：查线上问题$/);
   assert.match(on([]), /`code`（写代码）：未配置，沿用当前会话自身的 Agent 与模型。\n`verify`（调研／核验）：未配置，沿用/);
   assert.ok(full.split('\n').length <= 30);
@@ -238,7 +239,7 @@ test('退出：给过说明的告知一次关闭；没给过的不多话；插�
 });
 
 test('停用：activate 返回的 dispose 与 deactivate 都放掉全部登记，各放一次；中途失败也不留下', async () => {
-  const all = ['run', 'prior-develop', 'owner-context', 'pull-request-runs', 'node-history', 'submission', 'threads', 'coda/composer@1'].sort();
+  const all = ['run', 'owner-context', 'pull-request-runs', 'node-history', 'submission', 'threads', 'coda/composer@1'].sort();
   for (const stop of [r => r.active.dispose(), () => deactivate()]) {
     const r = await rig();
     await stop(r);
