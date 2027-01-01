@@ -3,11 +3,11 @@ import { applyFrame, sourceKey } from '../lib/live-source.mjs';
 
 const RETRY_FIRST_MS = 5_000, RETRY_MAX_MS = 60_000;
 
-/** `changed()`：来源变了。返回 `{ sources, want }`：`sources` 是 sourceKey → `{ source, seen, at, left }`，`seen` 是最后收到它的数据的时刻，`at` 是断开的时刻，还接着是 null，`left` 是页面自己不看了才断的；`want(url)` 说现在要看哪条流，不看是 null。 */
+/** `changed()`：来源变了。返回 `{ sources, want }`：`sources` 是 sourceKey → `{ source, seen, at }`，`seen` 是最后收到它的数据的时刻，`at` 是断开的时刻，还接着是 null；`want(url)` 说现在要看哪条流，不看是 null。 */
 export function liveSources(changed) {
   const sources = new Map();
   let url = null, ctrl = null;
-  const leave = (held, left = false) => { if (held.at === null) Object.assign(held, { at: Date.now(), left }); };
+  const leave = held => { if (held.at === null) held.at = Date.now(); };
   function take(frame) {
     const key = sourceKey(frame), held = sources.get(key);
     if (frame.type === 'source') sources.set(key, { source: applyFrame(held?.source, frame), seen: Date.now(), at: null });
@@ -46,7 +46,7 @@ export function liveSources(changed) {
     want(next) {
       if (next === url) return;
       ctrl?.abort();
-      for (const held of sources.values()) leave(held, true);
+      for (const held of sources.values()) leave(held);
       url = next;
       ctrl = url && new AbortController();
       if (ctrl) follow(ctrl);

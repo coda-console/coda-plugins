@@ -12,6 +12,7 @@ import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { buildArchiveBodies, buildTodayBody, modelName, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
+import { applyFrame, sourceKey } from '../../../plugins/token-board/lib/live-source.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
 import { MODELS_DEV_URL, PRICE_URL, mergePrices, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
@@ -3190,5 +3191,69 @@ test('老后端没有实时流：页面开着也不报错，目录里的记录�
   const seen = await visit(host, 'live');
   await host.curve();
   assert.deepEqual([seen.status, seen.frames, seen.ended, host.status().lastError], [200, [], false, null]);
+  seen.leave();
+});
+
+// 看的人此刻手里各份来源加起来的总 Token。
+function shownTotal({ frames }) {
+  const sources = new Map();
+  for (const frame of frames) if (frame.type === 'gone') sources.delete(sourceKey(frame)); else sources.set(sourceKey(frame), applyFrame(sources.get(sourceKey(frame)), frame));
+  return [...sources.values()].reduce((sum, { sourceId, body }) => sum + slotsTotal({ id: sourceId, body }), 0);
+}
+// 机主带 person 的一行（116 个 Token）在后端实时流里；`say(n)` 是一个会话又用了 n 个、还没入账。
+function owned(t) {
+  const host = fake({ state: mkdir(t), usage: [tagged(startOfBucket(now), AUTHOR)] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [{ ...bucket(startOfBucket(now)), person: AUTHOR, service: null, asked: 'opus', served: null, model: null }], sessions: [] };
+  const say = n => host.liveSend({ type: 'session', at: now, key: 1, person: AUTHOR, agent: 'claude', model: 'opus', running: true, said: { at: now, usage: { asked: 'opus', inputTokens: n } } });
+  return { host, say };
+}
+
+test('看着榜单时好友网关变成还没就绪（插件重启、好友插件没起来）：机主沿用上次知道的，自己和好友看到的数照常涨，不掉成 0、不撤走', async t => {
+  freeze(t);
+  const { host, say } = owned(t);
+  activate(host.coda);
+  await host.boot();
+  const mine = await visit(host, 'live'), theirs = await visit(host, 'shared', { caller: visitor(FRIEND) });
+  const both = async total => {
+    await comes(() => shownTotal(mine) === total && shownTotal(theirs) === total).catch(() => {});
+    assert.deepEqual([shownTotal(mine), shownTotal(theirs)], [total, total], '[自己页面, 好友] 看到的总数');
+    assert.ok([mine, theirs].every(seen => seen.frames.every(frame => frame.type === 'source')), '中途撤走过');
+  };
+  await both(116);
+  host.listError = gone('service_unavailable');
+  await host.curve();
+  say(5);
+  await both(121);
+  // 下一次读网关还没回来的这段，也不当它读到了。
+  const { list } = host.coda;
+  let answer;
+  host.coda.list = async (kind, ...rest) => { if (kind === SOCIAL) await new Promise(resolve => { answer = resolve; }); return list(kind, ...rest); };
+  await host.curve();
+  say(9);
+  await both(125);
+  host.coda.list = list;
+  host.listError = null;
+  answer();
+  await host.settle();
+  say(20);
+  await both(136);
+  mine.leave();
+  theirs.leave();
+});
+
+test('刚启动时好友网关就还没就绪：还不知道机主是谁，不接后端、不发来源；读到以后才发，数是对的', async t => {
+  freeze(t);
+  const { host } = owned(t);
+  host.listError = gone('service_unavailable');
+  activate(host.coda);
+  await host.boot();
+  const seen = await visit(host, 'live');
+  await new Promise(resolve => realSetTimeout(resolve, 500));
+  assert.deepEqual([seen.frames, host.liveOpen], [[], 0]);
+  host.listError = null;
+  await host.sync();
+  await comes(() => shownTotal(seen) === 116);
+  assert.equal(seen.frames[0].author, AUTHOR);
   seen.leave();
 });

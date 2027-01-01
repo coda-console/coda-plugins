@@ -119,20 +119,31 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
 // 实时的记录体算到此刻为止：钟过了半点、新窗口的那一份还没到，也不当它没更新到现在。
 const upTo = (body, now) => ({ ...body, windowEnd: Math.max(body.windowEnd, (Math.floor(now / body.slotMs) + 1) * body.slotMs) });
 const LEFT_MS = 10 * 60_000;   // 断开这么久以后不再用实时的那份
+// 目录里的这条（写于 `written`）能不能换掉断开后手里的记录体 `body`：目录只记已入账的，写得不比最后收到数据早、总数也不比手里少才算追上了；撤回立刻算数。
+// 总数只比两边都有的时段：窗口滑过一格，目录里会少掉最老的那格。
+function caughtUp(spec, written, body, seen) {
+  if (written < seen) return false;
+  if (withdrawn(spec)) return true;
+  const listed = readTodayRecord(spec), kept = readTodayRecord({ id: spec.id, body });
+  if (!listed || !kept) return false;
+  const from = Math.max(listed.windowStart, kept.windowStart);
+  const total = ({ slots }) => slots.filter(({ start }) => start >= from).flatMap(({ rows }) => rows).reduce((sum, row) => sum + tokensOf(row), 0);
+  return total(listed) >= total(kept);
+}
 /**
- * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是最后收到它的数据的时刻（`seen`）。
- * 断开了的，目录里有比 `seen` 新的、或断开（`at`）超过 10 分钟（不看新旧），就用目录的，这份不再要（从 `live` 删掉）。
- * 页面自己不看了才断的（`left`），离开时它还是准的，和目录比新旧用离开的时刻：目录里早于那时的一条可能还没含没入账的用量，换过去回来时会先掉再涨。
+ * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是最后有它消息的时刻：`seen`（最后收到它的数据）与目录里那条写下的时刻中较晚的。
+ * 断开了的，目录里那条追上了（caughtUp）、或断开（`at`）超过 10 分钟（不看目录里的是什么），就用目录的，这份不再要（从 `live` 删掉）。
  * 还接着的条目带 `running`（`{ 型号名: 几个在跑 }`）。自己的机器按来源 ID 认，目录里还没有它的用量记录就先不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
  */
 export function withLive(entries, live, now) {
   if (!live.size) return entries;
   const idOf = ({ record, kind, sourceId, author, id }) => (kind !== TODAY_CURVE_KIND ? null : record === 'usage' ? sourceId : record === 'mirror' ? sourceKey({ author, sourceId: id }) : null);
   const listed = Map.groupBy(entries.filter(({ spec }) => spec && idOf(spec)), ({ spec }) => idOf(spec)), swapped = new Map(), added = [];
-  for (const [key, { source: { own, author, sourceId, body, running }, seen, at, left }] of live) {
-    const held = listed.get(own ? sourceId : key) ?? [], version = at === null ? now : seen;
-    if (at !== null && (now - at > LEFT_MS || held.some(({ version: written, spec }) => Number(own ? written : spec.version) >= (left ? at : seen)))) { live.delete(key); continue; }
+  for (const [key, { source: { own, author, sourceId, body, running }, seen, at }] of live) {
+    const held = listed.get(own ? sourceId : key) ?? [], writtenAt = entry => Number(own ? entry.version : entry.spec.version);
+    if (at !== null && (now - at > LEFT_MS || held.some(entry => caughtUp(entry.spec, writtenAt(entry), body, seen)))) { live.delete(key); continue; }
     if (own && !held.length) continue;
+    const version = at === null ? now : Math.max(seen, ...held.map(writtenAt));
     const spec = own ? held[0].spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
     const entry = { ...held[0], version, spec: { ...spec, body: upTo(body, now) }, ...(at === null && { running }) };
     for (const one of held) swapped.set(one, null);

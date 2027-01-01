@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { FakeNode, deferred, flush, openPage } from './dom.mjs';
 import { A, B, C, DAY, NOW, X, Y, bucket, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
-import { buildTodayBody } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildTodayBody, withdrawnBody } from '../../../plugins/token-board/lib/usage.mjs';
 import { curvePoints, queryCube } from '../../../plugins/token-board/lib/cube.mjs';
 import { applyFrame, frameOf } from '../../../plugins/token-board/lib/live-source.mjs';
 import { summarize, withLive } from '../../../plugins/token-board/lib/merge.mjs';
@@ -73,7 +73,7 @@ test('切到昨天、页面看不见就关掉流，也不写几个在跑；回�
   assert.deepEqual([page.streams.length, open_()], [3, 1]);
 });
 
-test('断了：最后收到的总数还在，不再写几个在跑；目录里那条比它新了才换掉。好友那头断了也一样', async t => {
+test('断了：最后收到的总数还在，不再写几个在跑；目录里那条追上了才换掉。好友那头断了也一样', async t => {
   const { page, rows, settle, feed } = await open(t);
   mock.timers.setTime(NOW + 5_000);
   page.streams[0].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 2 }), source('phone', B, [...phone, bucket(NOW - 1000, 5)], { opus: 1 }));
@@ -113,26 +113,20 @@ test('10:12 最后来过数据、10:28 断开：本机和好友都写从 10:12 �
   has(rows()[1], '50', '46 分钟前更新');
 });
 
-test('切走页面再回来：离开前写进目录的那条还没含没入账的用量，不拿它换，总数不先掉再涨；真断开的照旧换', async t => {
+test('目录里只有已入账的用量，写得再晚、总数更少也不换：先写后断、切走页面再回来、插件重启时先断后写，总数都不先掉再涨', async t => {
   const { page, rows, settle, feed } = await open(t), mine = version => entries().filter(({ spec }) => spec.record === 'usage' && spec.sourceId === 'x').map(entry => ({ ...entry, version }));
-  const at = seconds => mock.timers.setTime(NOW + seconds * 1000);
-  at(5);
-  page.streams[0].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 1 }));
-  await settle();
-  at(20);
-  page.see(false);
-  at(25);
-  feed(mine(NOW + 10_000));
-  page.see(true);
-  await settle();
-  has(rows()[0], '1,340');
-  page.streams[1].send(source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 1 }));
-  await settle();
-  at(40);
-  page.streams[1].end();
-  feed(mine(NOW + 30_000));
-  await settle();
-  has(rows()[0], '1,300');
+  const frame = source('x', A, [...mac, bucket(NOW - 1000, 40)], { opus: 1 });
+  const step = async (seconds, act) => { mock.timers.setTime(NOW + seconds * 1000); act(); await settle(); has(rows()[0], '1,340'); };
+  await step(5, () => page.streams[0].send(frame));
+  await step(10, () => feed(mine(NOW + 10_000)));
+  await step(20, () => page.streams[0].end());
+  await step(25, () => page.see(false));
+  await step(30, () => { feed(mine(NOW + 30_000)); page.see(true); });
+  await step(35, () => page.streams[1].send(frame));
+  await step(40, () => page.streams[1].end());
+  await step(41, () => feed(mine(NOW + 41_000)));
+  await step(45, () => { page.see(false); page.see(true); });
+  await step(46, () => page.streams[2].send(frame));
 });
 
 test('这台还没升级、没有这条流：照目录里的画，不报错', async t => {
@@ -178,8 +172,8 @@ test('离线的好友只画到最后更新，接着实时的画到此刻', () =>
   assert.ok(until[A] >= NOW - 1 && until[B] === NOW - 3 * 3_600_000, JSON.stringify(until));
 });
 
-// 10:12 最后一帧、10:28 断开；目录里的那条更旧，断开一个多钟头都没更新。
-test('断开以后看的是最后收到数据的时刻：曲线终点、更新时刻、和目录比新旧；断开超过 10 分钟不看新旧，都用目录里的', () => {
+// 10:12 最后一帧、10:28 断开；目录里的那条写得更早，或写得更晚但还没追上。
+test('断开以后曲线终点、更新时刻取最后收到数据与目录写下时刻中较晚的；目录没追上也只留 10 分钟，超过就用目录里的', () => {
   const at = minutes => NOW + minutes * 60_000;
   for (const [who, sourceId, author, rows, listed] of [['本机', 'x', A, mac, 1300], ['好友', 'phone', B, phone, 50]]) {
     const live = written => new Map([held(source(sourceId, author, [...rows, bucket(at(11), 40)], { opus: 1 }, { now: at(12) }), at(28), at(12))]);
@@ -190,7 +184,27 @@ test('断开以后看的是最后收到数据的时刻：曲线终点、更新�
     };
     for (const now of [at(28), at(31), at(38)]) assert.deepEqual(read(now, at(5)), [listed + 40, at(12), [at(12), listed + 40]], `${who} ${new Date(now).toISOString()}`);
     for (const now of [at(38) + 1, at(95)]) assert.deepEqual(read(now, at(5)), [listed, at(5), [at(5), listed]], `${who} ${new Date(now).toISOString()}`);
-    assert.deepEqual(read(at(29), at(20)), [listed, at(20), [at(20), listed]], `${who}：目录里的是 10:20 写的，比 10:12 新`);
+    assert.deepEqual(read(at(38), at(20)), [listed + 40, at(20), [at(20), listed + 40]], `${who}：10:20 写的还没追上`);
+    assert.deepEqual(read(at(38) + 1, at(20)), [listed, at(20), [at(20), listed]], `${who}：10:20 写的还没追上，也到点了`);
+  }
+});
+
+test('断开以后目录里的追上了就换：写得不早于最后收到数据、总数不更少，窗口滑掉的那格不算；好友撤回立刻算数', () => {
+  const at = minutes => NOW + minutes * 60_000, curve = (buckets, now = at(12)) => buildTodayBody(buckets, { now });
+  for (const [who, sourceId, author, rows, listed] of [['本机', 'x', A, mac, 1300], ['好友', 'phone', B, phone, 50]]) {
+    // 手里的那份最老的一格正卡在它的窗口起点上，目录过半小时再写就没有这一格了。
+    const got = [...rows, bucket(NOW + SLOT - 48 * 3_600_000, 500), bucket(at(11), 40)];
+    const read = (written, body, now = at(29)) => {
+      const live = new Map([held(source(sourceId, author, got, {}, { now: at(12) }), at(28), at(12))]);
+      const list = entries().map(entry => (entry.spec.kind === 'coda/token-today' && (entry.spec.sourceId ?? entry.spec.id) === sourceId
+        ? { ...entry, version: written, spec: { ...entry.spec, version: written, body } } : entry));
+      return [totalsOf(boardAt(list, live, now))[author] ?? 0, live.size ? '留着' : '换了'];
+    };
+    assert.deepEqual(read(at(12), curve(got)), [listed + 40, '换了'], `${who}：一样多`);
+    assert.deepEqual(read(at(13), curve([...got, bucket(at(12), 1)])), [listed + 41, '换了'], `${who}：更多`);
+    assert.deepEqual(read(at(12) - 1, curve(got)), [listed + 40, '留着'], `${who}：一样多但写得早`);
+    assert.deepEqual(read(at(31), curve(got, at(31)), at(31)), [listed + 40, '换了'], `${who}：窗口滑过一格`);
+    if (author === B) assert.deepEqual(read(at(13), withdrawnBody('coda/token-today')), [0, '换了'], '撤回');
   }
 });
 

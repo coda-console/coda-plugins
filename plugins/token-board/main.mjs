@@ -356,7 +356,8 @@ class Board {
 
   // 哪些行算机主自用，同 readBuckets；第一轮同步读过网关才知道。
   get person() { return this.gatewayAvailable ? this.currentAuthor : this.owner; }
-  get identified() { return this.ready && this.gatewayAvailable !== null; }
+  // 网关还没就绪时 person 读出来是空的，照它算会把机主自己的行当成访客。
+  get identified() { return this.ready && this.gatewayAvailable !== null && !this.gatewayUnready; }
   async liveLabels(rows) {
     const same = await this.sameLoader()(rows);
     await this.confirmed(rows, same.flatMap(([, services]) => services));
@@ -591,9 +592,9 @@ class Board {
   }
   // 好友网关（friends/social@1）：本机记录里取第一条；没装、没权限、服务没就绪，或没有记录，都是 null（没有网关），不抛错。
   async gateway() {
-    let entry;
-    this.gatewayUnready = false;
-    try { entry = (await this.coda.list(SOCIAL, { scope: 'local' }))?.[0]; } catch (e) { if (!NO_GATEWAY.has(e?.code)) throw e; this.gatewayUnready = e.code === 'service_unavailable'; }
+    let entry, unready = false;
+    try { entry = (await this.coda.list(SOCIAL, { scope: 'local' }))?.[0]; } catch (e) { if (!NO_GATEWAY.has(e?.code)) throw e; unready = e.code === 'service_unavailable'; }
+    this.gatewayUnready = unready;
     this.gatewayAvailable = Boolean(entry);
     const status = entry?.status ?? {};
     this.observe(entry ? status.author ?? null : null);

@@ -36,6 +36,13 @@ export class LiveHub {
     this.local = null;           // 本机这条接着时：{ usage, same, recovery, rows }
     this.failures = new Map();   // 定时器与后台循环里的一件事 → 上次报的错
     this.stopped = false;
+    this.known = null;           // 上次知道的机主，见 #who
+  }
+
+  // 机主 `{ author, person }`：好友网关这会儿读不到（board.identified 为假）就沿用上次知道的，一次也没知道过是 null。
+  get #who() {
+    if (this.board.identified) this.known = { author: this.board.currentAuthor, person: this.board.person };
+    return this.known;
   }
 
   // 从定时器与后台循环里做的事没有人接它的错，漏出去整个插件宿主会退出：都记在这里，同样的错只记一次，做成了再出才重新记。
@@ -76,7 +83,7 @@ export class LiveHub {
   }
   #shown(scope, held) {
     if (!held || (scope === 'machine' && held.link.name !== 'local')) return undefined;
-    return scope === 'shared' && !(held.source.own && held.source.author && held.source.author === this.board.currentAuthor) ? undefined : held.source;
+    return scope === 'shared' && !(held.source.own && held.source.author && held.source.author === this.#who?.author) ? undefined : held.source;
   }
   #wake() { for (const viewer of this.viewers) { viewer.fresh = true; viewer.wake?.(); } }
 
@@ -115,7 +122,7 @@ export class LiveHub {
   }
   async #plan() {
     const wanted = new Map(), scopes = new Set([...this.viewers].map(viewer => viewer.scope));
-    if (!scopes.size || !this.board.identified) return wanted;   // 还不知道机主是谁，就分不清哪些行是自己的
+    if (!scopes.size || !this.#who) return wanted;   // 还不知道机主是谁，就分不清哪些行是自己的
     wanted.set('local', link => this.#followLocal(link));
     if (!scopes.has('all') && !scopes.has('shared')) return wanted;
     try {
@@ -198,17 +205,17 @@ export class LiveHub {
     }, Math.max(0, local.at + LOCAL_GAP_MS - Date.now()));
   }
   #compute(local) {
-    const { board } = this, { usage, recovery, rows } = local, now = Date.now();
+    const { board } = this, who = this.#who, { usage, recovery, rows } = local, now = Date.now();
     usage.drop(now - WINDOW_MS);
     const own = list => {
-      const mine = ownBuckets(list, board.person), unseen = mine.filter(row => !rows.has(row));
+      const mine = ownBuckets(list, who.person), unseen = mine.filter(row => !rows.has(row));
       if (!local.same.length && needsSame(unseen)) this.#relabel(local);
       board.labelled(unseen, local.same).forEach((row, i) => rows.set(unseen[i], row));
       return mine.map(row => rows.get(row));
     };
     const body = buildTodayBody([...recoverBuckets(own(usage.counted), board.sourceId, recovery), ...own(usage.pending)], { now }), running = {};
     for (const row of own(usage.running)) { const name = modelName(row); running[name] = (running[name] ?? 0) + 1; }
-    const source = { own: true, author: board.currentAuthor, sourceId: board.sourceId, body, running };
+    const source = { own: true, author: who.author, sourceId: board.sourceId, body, running };
     this.#release(local.link, key => key !== sourceKey(source));   // 换了身份或来源 ID
     this.#put(local.link, source);
   }
