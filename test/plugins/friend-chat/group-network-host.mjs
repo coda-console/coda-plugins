@@ -389,9 +389,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
    * 给了 `sameRoot`（另一端）就是同一空间里同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；
-   * 给了 `serviceClock`，好友对话服务用这个时钟，它的定时器不与引擎的混在一起；`skew` 是这台引擎的时钟比别人快多少毫秒。
+   * 给了 `serviceClock`，好友对话服务用这个时钟，它的定时器不与引擎的混在一起。
    */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, serviceClock = clock, skew = 0 } = {}) => {
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, serviceClock = clock } = {}) => {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(), machine: keypair() };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
@@ -490,7 +490,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     };
     node.start = async () => {
       const timing = ({ now, setTimer, clearTimer }) => ({ now, setTimer, clearTimer });
-      node.engine = await startGroupEngine(coda, { ...timing(clock), now: () => clock.now() + skew });
+      node.engine = await startGroupEngine(coda, timing(clock));
       if (sessions) node.service = await startService(coda, { ...timing(serviceClock), groups: node.engine });
       return node;
     };

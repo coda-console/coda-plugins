@@ -1,7 +1,6 @@
 // 群籍变动之后要办到的事，由群籍操作（group-membership.mjs）与引擎的对齐（group-engine.mjs）共用：把 admit 投给受邀人、把本人入群退群告诉群友，
-// 之后的对齐再投；重签本机邻居快照。该投哪些邀请每次从群日志现推（group-state.mjs 的 invited），没看到对方入群就一直投，答了 200 也不算完
-//（0.13.x、0.14.x 答 200 时还在等人点同意，升级后才入群）。退群时记下同群的直连好友（state.json 的 pendingLeavePeers），在后台把本人
-// leave 补投给还没确认收到的，送不到 60 秒后或 Accord 变化、重启时再试。
+// 之后的对齐再投；重签本机邻居快照。该投哪些邀请每次从群日志现推（group-state.mjs 的 invited），没送到的一直投，答过 200 或他的机器都明确拒收的不再投。
+// 退群时记下同群的直连好友（state.json 的 pendingLeavePeers），在后台把本人 leave 补投给还没确认收到的，送不到 60 秒后或 Accord 变化、重启时再试。
 import { carriers } from './group-accord.mjs';
 import { EVENT_VERSION, GROUP_NEIGHBORS_KIND, eventHash, neighborsId, nodeKey, qualification, signerOf } from './group-events.mjs';
 import { isMember } from './group-identity.mjs';
@@ -15,16 +14,17 @@ export const inviteState = ({ outdated, answered }) => (outdated ? 'outdated' : 
 
 /** `sync`：group-sync.mjs；`tunnels`：group-tunnel.mjs；`upkeep`：group-attachment-maintenance.mjs。 */
 export function createDelivery({ ledger, identity, transport, sync, tunnels, upkeep }) {
-  // 按 admit 的哈希记：delivering 在投的，answered 本次运行期间答过 200 的，rejected 本次运行期间明确拒收、不再自动投的。
+  // 按 admit 的哈希记：delivering 在投的，stopped 不再自动投的（有一台答 200，或都明确拒收）；
+  // answers 有一台答过 200（收下了）或 409（没用了）的 → 这个状态码，再邀请要签新的。都只管本次运行期间。
   // unsigned：签不出邻居快照时记下那份名单，Accord 变了再试；leaving：在投的退群通知。
-  const delivering = new Set(), answered = new Set(), rejected = new Set(), unsigned = new Map(), leaving = new Set();
+  const delivering = new Set(), stopped = new Set(), answers = new Map(), unsigned = new Map(), leaving = new Set();
 
-  // 把 admit 与邀请人的入群证明交给受邀人，他的哪台机器收下都行；除非都明确拒收，稍后再投，直到看见他入群。
+  // 把 admit 与邀请人的入群证明交给受邀人，他的哪台机器收下都行；有一台答 200，或都明确拒收就停，否则稍后再投。
   async function deliver(group, hash, peers) {
     const from = ledger.store;
     if (delivering.has(hash)) return;
     delivering.add(hash);
-    rejected.delete(hash);
+    stopped.delete(hash);
     let again = false;
     try {
       const events = qualification(await ledger.allEvents(group, from), identity.root, [hash]);
@@ -32,13 +32,14 @@ export function createDelivery({ ledger, identity, transport, sync, tunnels, upk
       for (const peer of peers) {
         try {
           const { status } = await sync.send(group, peer, 'invite', { group, events, admitHash: hash }, { timeout: INVITE_TIMEOUT });
+          if (status === 200 || status === 409) answers.set(hash, status);
+          if (status === 200) { again = false; break; }
           again ||= !refused(status);
-          if (status === 200) { answered.add(hash); break; }
         } catch { again = true; }
       }
-      if (!again) rejected.add(hash);
-    } catch { again = true; } finally { delivering.delete(hash); }
-    if (again) transport.retryLater();
+      if (!again) { stopped.add(hash); return; }
+    } catch {} finally { delivering.delete(hash); }
+    transport.retryLater();
   }
   // 把本人退群（连同入群证明，对端漏了前面的也能当场收下）推给一位还没确认收到的群友；对端答 200 且其中的退群都是 accepted / duplicate
   // 才从 pendingLeavePeers 划掉，否则稍后再试。又入了群的不投。
@@ -65,12 +66,13 @@ export function createDelivery({ ledger, identity, transport, sync, tunnels, upk
 
   const delivery = {
     deliver,
-    answered: hash => answered.has(hash),
-    /** 对齐一个在籍的群：本人邀请了、还没入群的人（`info.invited`），连得到（`reach`）的再投，明确拒收过的除外。 */
+    /** 这封邀请有一台答过的 200 或 409，都没有为 undefined。 */
+    answer: hash => answers.get(hash),
+    /** 对齐一个在籍的群：本人邀请了、还没入群的人（`info.invited`），连得到（`reach`）的再投，不再自动投的除外。 */
     retryInvites(group, info, reach) {
       for (const { author, hash } of info.invited) {
         const to = reach.filter(each => each.author === author);
-        if (to.length && !rejected.has(hash)) transport.track(deliver(group, hash, to));
+        if (to.length && !stopped.has(hash)) transport.track(deliver(group, hash, to));
       }
     },
     /** 对齐一个已退的群：还没确认收到退群、又连得到（`reach`）的群友再投。 */

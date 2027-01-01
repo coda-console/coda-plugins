@@ -48,11 +48,11 @@ function limitOf(limit) {
  */
 export function createGroupState(group) {
   // people：作者 → 各期群籍 Map<期的键, { hash（本机最早入账的那条入群）, closedAt, contents }>；期的键是所引用的 admit，建群的是 'create'。
-  // entries：入群事件哈希 → { author, term }；consumed：已被 join 用过的 admit。
+  // entries：入群事件哈希 → { author, term }；consumed：已被 join 用过的 admit；admits：还没因受邀人退群作废的 admit，按入账顺序。
   const people = new Map(), entries = new Map(), consumed = new Set(), byHash = new Map(), log = [], texts = [], profiles = [], friendEntries = [], pending = new Map();
   // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条；speakers：签过 text 的人。
   const neighbors = new Map(), interactions = createInteractions(), calls = new Map(), speakers = new Set();
-  let created = null;
+  let created = null, admits = [];
 
   const termsOf = author => [...people.get(author)?.values() ?? []], openTerm = author => termsOf(author).find(term => term.closedAt === null);
   const orderOf = entry => [entry.record.version, entry.hash];
@@ -112,9 +112,11 @@ export function createGroupState(group) {
         enter(author, 'create', hash);
         return false;
       case 'join': consumed.add(body.admitHash); enter(author, body.admitHash, hash); return false;
-      case 'admit': return false;
+      case 'admit': admits.push(entry); return false;
       case 'leave': {
         const { term } = entries.get(body.entryHash);
+        // 这一期头一条 leave 入账，之前给他的邀请都作废；同一期再来的 leave 不影响之后新签的。
+        if (term.closedAt === null) admits = admits.filter(one => one.record.body.invitee !== author);
         term.closedAt = Math.min(term.closedAt ?? Infinity, version);
         for (const content of term.contents) if (content.record.version > term.closedAt) content.void = true;
         let changed = false;
@@ -210,7 +212,7 @@ export function createGroupState(group) {
     isActive: author => Boolean(openTerm(author)),
     /** 本机见过这个人的有效入群（现在不一定在籍）。 */
     entered: author => people.has(author),
-    /** 这个人最近一次退群的签名时间，从没退过为 0；邀请须签在它之后才有效。 */
+    /** 这个人最近一次退群的签名时间，从没退过为 0；收到的邀请须签在它之后才有效。 */
     leftAt,
     /** 这个人此刻在籍的一期 `{ hash }`：本机最早入账的那条入群事件（重启不变），不在籍为 null。 */
     term(author) {
@@ -221,13 +223,12 @@ export function createGroupState(group) {
     openEntries: author => termsOf(author).filter(term => term.closedAt === null).map(term => term.hash),
     /** 这封邀请已被用过。 */
     consumed: hash => consumed.has(hash),
-    /** `self`（任一台机器）邀请了、还没入群的人 `[{ author, hash }]`：那封 admit 没被用过、对方不在籍，且签在他最近一次退群之后；一人只取最新一封。 */
+    /** `self`（任一台机器）邀请了、还没入群的人 `[{ author, hash }]`：对方不在籍，那封 admit 在他最近一次退群之后入账；一人只取最新一封。 */
     invited(self) {
       const latest = new Map();
-      for (const entry of log) {
-        const { hash, record: { author, version, body } } = entry, known = latest.get(body.invitee);
-        if (author !== self || body.type !== 'admit' || consumed.has(hash) || openTerm(body.invitee) || version <= leftAt(body.invitee)) continue;
-        if (!known || compareOrder(orderOf(known), orderOf(entry)) < 0) latest.set(body.invitee, entry);
+      for (const entry of admits) {
+        const { author, body: { invitee } } = entry.record, known = latest.get(invitee);
+        if (author === self && !openTerm(invitee) && (!known || compareOrder(orderOf(known), orderOf(entry)) < 0)) latest.set(invitee, entry);
       }
       return [...latest].map(([author, { hash }]) => ({ author, hash }));
     },

@@ -1,4 +1,4 @@
-// 邀请：对方收到就入群，不用同意；邀请方看得到还没入群的人与投递状态，没看到入群就一直投。
+// 邀请：对方收到就入群，不用同意；邀请方看得到还没入群的人与投递状态；没送到的一直投，答过 200 的不再投。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inviteState } from '../../../plugins/friend-chat/lib/group-delivery.mjs';
@@ -11,6 +11,14 @@ const admits = async (node, group) => (await createGroupStore(node.dir, node.roo
 const sentTo = (net, to) => net.log.filter(one => one.stream === 'invite' && one.to === to.name);
 /** 走时间，直到 `node` 入了群。 */
 const joins = (net, node, group) => until(async () => { await net.clock.advance(1000); return (await groupOf(node, group)).active; }, `${node.name} 入群`);
+/** 让 `node` 因 Accord 变化对齐一轮，再走过 60 秒的重试。 */
+async function realign(net, node) {
+  net.touch(node);
+  await node.settled();
+  await net.clock.advance(60_000);
+  net.touch(node);
+  await node.settled();
+}
 
 async function pair(t, options) {
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B', options);
@@ -38,13 +46,16 @@ test('邀请送到就入群，对方不用做任何事：双方名单一致，�
   assert.deepEqual((await groupOf(a, group)).invited, []);
 });
 
-test('对方答了 200 却没入群（旧版在等人点同意）：显示已送达，照样重投，升级后自动入群', async t => {
+test('对方答过 200：显示已送达，不再投；人却不在群里，再邀请就签新的一封，入群', async t => {
   const { net, a, b, group } = await pair(t);
   b.gate = ({ stream }) => (stream === 'invite' ? Response.json({ ok: true }) : undefined);
-  await a.engine.membership.inviteFriend(group, { author: b.root });
+  const first = await a.engine.membership.inviteFriend(group, { author: b.root });
   await until(async () => (await groupOf(a, group)).invited[0].state === 'delivered', 'A 看到已送达');
+  await realign(net, a);
+  assert.equal(sentTo(net, b).length, 1);
   b.gate = null;
-  await joins(net, b, group);
+  assert.notDeepEqual(await a.engine.membership.inviteFriend(group, { author: b.root }), first);
+  await until(async () => (await groupOf(b, group)).active, 'B 入群');
 });
 
 test('对方是旧版：第一次邀请就先读到名片、拒签，日志里没有 admit', async t => {
@@ -63,45 +74,77 @@ test('对方是旧版：第一次邀请就先读到名片、拒签，日志里�
   assert.deepEqual(await admits(a, group), []);
 });
 
-test('退群之后，入群前签的另一封邀请才送到也不再入群；马上重新邀请可以，哪怕对方时钟快一分钟', async t => {
-  const { net, a, b, group } = await pair(t, { skew: 60_000 }), c = await net.node('C');
+test('邀请没送到，对方经别人入群又退群：看到退群后不再投旧的，硬送过去也答 409、不入群；重新邀请可以', async t => {
+  const { net, a, b, group } = await pair(t), c = await net.node('C');
   net.befriend(a, c);
   net.befriend(b, c);
   await invite(a, c, group);
   b.gate = ({ from, stream }) => (from === 'C' && stream === 'invite' ? new Response(null, { status: 503 }) : undefined);
-  await c.engine.membership.inviteFriend(group, { author: b.root });
+  const first = await c.engine.membership.inviteFriend(group, { author: b.root });
   await until(() => sentTo(net, b).some(one => one.status === 503), 'C 的邀请没送到');
   const late = sentTo(net, b)[0].body;
+  await invite(a, b, group);
+  await until(async () => (await names(c, group)).includes(b.root), 'C 看到 B 入群');
   net.clock.pass(1000);
-  await invite(a, b, group);
   await b.engine.membership.leaveGroup(group);
+  await until(async () => !(await names(c, group)).includes(b.root), 'C 看到 B 退群');
   b.gate = null;
+  const sent = sentTo(net, b).length;
+  await realign(net, c);
+  assert.equal(sentTo(net, b).length, sent);
+  assert.deepEqual((await groupOf(c, group)).invited, []);
   assert.equal((await openGroupStream(c, b, 'invite', late)).status, 409);
   assert.equal((await groupOf(b, group)).active, false);
-  await until(async () => !(await names(a, group)).includes(b.root), 'A 看到 B 退群');
-  await invite(a, b, group);
-});
-
-test('邀请人时钟快一分钟：入群前签的那封时间落在入群之后，退群后才送到也不再入群；他重新邀请可以', async t => {
-  const { net, a, b, group } = await pair(t), c = await net.node('C', { skew: 60_000 });
-  net.befriend(a, c);
-  net.befriend(b, c);
-  await invite(a, c, group);
-  b.gate = ({ from, stream }) => (from === 'C' && stream === 'invite' ? new Response(null, { status: 503 }) : undefined);
-  await c.engine.membership.inviteFriend(group, { author: b.root });
-  await until(() => sentTo(net, b).some(one => one.status === 503), 'C 的邀请没送到');
-  const late = sentTo(net, b)[0].body;
-  await invite(a, b, group);
-  net.clock.pass(120_000);
-  await b.engine.membership.leaveGroup(group);
-  b.gate = null;
-  assert.equal((await openGroupStream(c, b, 'invite', late)).status, 409);
-  assert.equal((await groupOf(b, group)).active, false);
-  // 名单里没有 B 也可能是还没收到他入群，那时旧邀请还列在「已邀请」里。
-  await until(async () => { const { members, invited } = await groupOf(c, group); return members.length === 2 && !invited.length; }, 'C 知道 B 退群');
-  assert.notEqual((await c.engine.membership.inviteFriend(group, { author: b.root })).admitHash, late.admitHash);
+  assert.notDeepEqual(await c.engine.membership.inviteFriend(group, { author: b.root }), first);
   await until(async () => (await groupOf(b, group)).active && (await names(c, group)).includes(b.root), 'B 重新入群，C 也看到');
 });
+
+test('对方一台答 409、另一台离线：再邀请签新的一封；这封第一台也答 409，照旧等另一台，上线后收到它并入群', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b1 = await net.node('B1'), b2 = await net.node('B2', { sameRoot: b1 });
+  net.befriend(a, b1);
+  net.befriend(a, b2);
+  const { group } = await a.engine.membership.createGroup({ title: '小组' });
+  b1.gate = ({ stream }) => (stream === 'invite' ? new Response(null, { status: 409 }) : undefined);
+  net.offline(b2);
+  const refused = hash => until(() => sentTo(net, b1).some(one => one.body.admitHash === hash && one.status === 409), 'B1 答 409');
+  const first = await a.engine.membership.inviteFriend(group, { author: b1.root });
+  await refused(first.admitHash);
+  await realign(net, a);
+  const second = await a.engine.membership.inviteFriend(group, { author: b1.root });
+  assert.notDeepEqual(second, first);
+  await refused(second.admitHash);
+  net.online(b2);
+  await joins(net, b2, group);
+  assert.deepEqual(sentTo(net, b2).map(one => one.body.admitHash), [second.admitHash]);
+});
+
+// 邀请人一直不知道对方进过又退了：手里那封看着还没作废，其实对方早用掉了。
+for (const [status, name] of [[200, '他收下时答过 200'], [409, '邀请人重启后重投，他答 409']]) {
+  test(`对方拉黑邀请人后退群，进退群记录都没到：${name}，再邀请签新的一封，入群后双方名单一致`, async t => {
+    const { net, a, b, group } = await pair(t);
+    a.gate = () => new Response(null, { status: 503 });
+    const first = await a.engine.membership.inviteFriend(group, { author: b.root });
+    await until(async () => (await groupOf(a, group)).invited[0].state === 'delivered', 'A 看到已送达');
+    await b.engine.membership.blockAuthor(a.root);
+    await b.engine.membership.leaveGroup(group);
+    await b.engine.membership.unblockAuthor(a.root);
+    a.gate = null;
+    net.clock.pass(1000);
+    if (status === 409) {
+      await a.stop();
+      await a.start();
+      await until(() => sentTo(net, b).at(-1).status === 409, 'B 答 409');
+      const sent = sentTo(net, b).length;
+      await realign(net, a);
+      assert.equal(sentTo(net, b).length, sent);
+    }
+    assert.equal(sentTo(net, b).at(-1).status, status);
+    assert.equal((await groupOf(a, group)).invited.length, 1);
+    assert.notDeepEqual(await a.engine.membership.inviteFriend(group, { author: b.root }), first);
+    await until(async () => (await names(a, group)).length === 2 && (await groupOf(b, group)).active, 'B 入群，A 也看到');
+    assert.deepEqual(await names(a, group), await names(b, group));
+  });
+}
 
 test('入群记录没推到邀请人、人又退了群：恢复后补收进退群记录，「已邀请」为空，重新邀请可以入群', async t => {
   const { net, a, b, group } = await pair(t);
@@ -133,10 +176,7 @@ test('明确拒收的停投、仍显示等对方上线；再邀请一次给回�
   b.gate = ({ stream }) => (stream === 'invite' ? new Response(null, { status: 403 }) : undefined);
   const first = await a.engine.membership.inviteFriend(group, { author: b.root });
   await until(() => sentTo(net, b)[0]?.status === 403, 'B 拒收');
-  net.touch(a);
-  await a.settled();
-  await net.clock.advance(60_000);
-  await a.settled();
+  await realign(net, a);
   assert.equal(sentTo(net, b).length, 1);
   assert.deepEqual((await groupOf(a, group)).invited, [{ author: b.root, state: 'waiting' }]);
   b.gate = null;

@@ -26,10 +26,7 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
   }
   // `proof`：要与签出的这条一起入账的前置（已验签的 `{ record, signer }`），签不出就都不入账。
   async function issue(group, type, fields, { owner, from, check }, proof = []) {
-    // 邀请要签在对方最近一次退群之后才有效：他的时钟比本机快时，只把这一条往后推，不带动本机之后的签发时间。
-    const stamp = identity.stamp(), version = type === 'admit' ? Math.max(stamp, await from.leftAt(group, fields.invitee) + 1) : stamp;
-    if (version > (identity.view.certUntil ?? Infinity)) throw fail('invalid_state', '对方最近一次退群的时间超出了本机签名证书的有效期，现在签不出有效的邀请，请等证书续期后再试');
-    const event = { author: owner, kind: GROUP_EVENT_KIND, version, body: { v: EVENT_VERSION, group, type, ...fields } }, id = eventId(event);
+    const event = { author: owner, kind: GROUP_EVENT_KIND, version: identity.stamp(), body: { v: EVENT_VERSION, group, type, ...fields } }, id = eventId(event);
     const problem = groupEventProblem({ ...event, id }, group);
     if (problem) throw fail('invalid_input', problem);
     check();

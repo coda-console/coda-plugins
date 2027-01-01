@@ -1,7 +1,7 @@
 // 无群主群组的引擎：装配各模块、切换个人身份、对齐与启停。对外是四个领域：群籍（group-membership.mjs）、消息（group-messages.mjs）、
 // 附件（group-attachments.mjs）、加好友（group-friend-add.mjs）；它们与同步传输（group-sync.mjs）共用同一份账本、身份与传输（见 startGroupEngine）。
 // 群籍按人算：同一个人的任一台机器都能签发、收发，好友的每台机器各连一条，群事件因此在相邻活跃成员之间逐跳传开。
-// 对齐：对每个本人在籍的群、每台能搬运的直连好友机器（那个人也在籍）开出站同步，不该连的断开；还没入群的邀请与没送到的退群通知再投（group-delivery.mjs）。
+// 对齐：对每个本人在籍的群、每台能搬运的直连好友机器（那个人也在籍）开出站同步，不该连的断开；没送到的邀请与退群通知再投（group-delivery.mjs）。
 // 本人各台机器之间经搬运记录补齐（group-carry.mjs），在另一台退了群，这台随之收尾。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 群内免扫码加好友：邻居快照带本机长期收件公钥，申请与邀请经群日志逐跳转交；引擎在每轮对齐的收尾交给它结案与推进。
 // 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群收回刚结束那一任期的附件供应。
@@ -56,7 +56,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     pushOut: (group, records) => sync.pushOut(group, records),
     // 同步循环与后台投递登记在 background：stop() 等它们收尾（落盘写完；它们受停止信号约束，不会被名片查询拖住）。
     track(task) { background.add(task); task.finally(() => background.delete(task)); },
-    // 还没入群的邀请、送不到的退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
+    // 没送到的邀请与退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
     retryLater() {
       if (!transport.stopped && retryTimer === null) retryTimer = setTimer(() => { retryTimer = null; transport.reconcileSoon(); }, RETRY_MAX);
     },

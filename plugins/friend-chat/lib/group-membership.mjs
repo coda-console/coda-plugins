@@ -20,7 +20,7 @@ export function createMembership(coda, { accord, ledger, identity, transport, de
     const info = await ledger.requireStore().info(group), neighbors = {};
     for (const record of identity.visibleNeighbors(info)) neighbors[record.author] = [...new Set([...neighbors[record.author] ?? [], ...record.body.peers.map(peer => peer.author)])].sort();
     const active = isMember(info, identity.root);
-    const invited = active ? info.invited.map(({ author, hash }) => ({ author, state: inviteState({ outdated: endpoint.allOutdated(channelsTo(author)), answered: delivery.answered(hash) }) })) : [];
+    const invited = active ? info.invited.map(({ author, hash }) => ({ author, state: inviteState({ outdated: endpoint.allOutdated(channelsTo(author)), answered: delivery.answer(hash) === 200 }) })) : [];
     return { group, title: info.title, active, history: info.texts > 0, members: info.members, invited, speakers: info.speakers, neighbors, size: info.size };
   }
 
@@ -37,8 +37,8 @@ export function createMembership(coda, { accord, ledger, identity, transport, de
     },
 
     /**
-     * 邀请好友 `{ author }`（只认人）：签 admit、落盘后返回；经 POST invite 投给他连得到的机器在后台进行，没看到他入群就一直补投。
-     * 对他已有一封没用的邀请时不再签，给回那一封并立即再投。先把他各台的名片读一遍，都是旧版插件时不签。
+     * 邀请好友 `{ author }`（只认人）：签 admit、落盘后返回；经 POST invite 投给他连得到的机器在后台进行，没送到就一直补投。
+     * 对他已有一封没作废的邀请时不再签，给回那一封并立即再投；那封他有一台答过 200 或 409 的，签新的。先把他各台的名片读一遍，都是旧版插件时不签。
      */
     async inviteFriend(group, { author } = {}, expectedRoot) {
       const op = ledger.writer(expectedRoot);
@@ -50,7 +50,7 @@ export function createMembership(coda, { accord, ledger, identity, transport, de
         if (isMember(info, author)) throw fail('invalid_state', '对方已是群成员');
         if (identity.view.blocked.has(author)) throw fail('invalid_input', '对方已被拉黑');
         if (endpoint.allOutdated(channelsTo(author))) throw fail('invalid_state', OUTDATED);
-        return info.invited.find(one => one.author === author)?.hash ?? eventHash(await ledger.signMembership(group, 'admit', { invitee: author }, op));
+        return info.invited.find(one => one.author === author && !delivery.answer(one.hash))?.hash ?? eventHash(await ledger.signMembership(group, 'admit', { invitee: author }, op));
       });
       if (op.from === ledger.store && channelsTo(author).length) transport.track(delivery.deliver(group, admitHash, channelsTo(author)));
       return { admitHash };
