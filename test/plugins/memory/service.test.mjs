@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { ENTRY_MAX, LOG_REC, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { decodeLog, encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { lockDir, memoryRel, withBookLock } from '../../../plugins/memory/lib/queue.mjs';
-import { books, count, create, forget, nap, note, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
+import { bookNames, create, forget, nap, note, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
 import { fileHash, snapshot, temporary } from './helpers.mjs';
 
@@ -24,8 +24,6 @@ const summary = block => `摘要 ${block}`;
 const summaryLine = block => `#${block} ${summary(block)}`;
 const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 const name = 'research';
-// 续页时 main.mjs 把 next 里的 name 拿去定位，其余原样交给 service。
-const resume = ({ name: book, ...next }) => { assert.equal(book, name); return next; };
 
 // 一本已建的空记忆（create 建出的样子：空的 LOG.txt）。
 function workspace(t, root = temporary(t)) {
@@ -80,7 +78,7 @@ test('空库提示第一条的记法；首条以本机日期写入并逐字读�
   const before = snapshot(w.root);
   const empty = await wake(w.ctx, { part: 7 });
   assert.deepEqual(empty, { awake: true, name, total: 0, text: empty.text });
-  assert.match(empty.text, /research.*memory_engine_note/);
+  assert.match(empty.text, /research.*memory_book_note/);
   await assert.rejects(wake(w.ctx, { snapshot: 1 }), invalid);
   assert.deepEqual(snapshot(w.root), before);
 
@@ -98,15 +96,15 @@ test('wake 分页以 snapshot 渲染，total 跟随追加，最后一片带当�
   const digest = first.next.digest;
   assert.match(digest, /^[0-9a-f]{16}$/);
   assert.deepEqual(first, { awake: false, name, total: 5, snapshot: 5, part: 1, parts: 3, wakeLines: 96,
-    text: [raw(0), raw(1)].join('\n'), next: { name, part: 2, snapshot: 5, digest, wakeLines: 96 } });
+    text: [raw(0), raw(1)].join('\n'), next: { part: 2, snapshot: 5, digest, wakeLines: 96 } });
   const added = await note(w.ctx, { text: memoryText(5) });
   assert.equal(added.id, 5);
   assert.equal(added.nap.limit, ENTRY_MAX);
   assert.equal(added.nap.remaining, 3);
-  const second = await wake(w.ctx, resume(first.next));
+  const second = await wake(w.ctx, first.next);
   assert.deepEqual(second, { awake: false, name, total: 6, snapshot: 5, part: 2, parts: 3, wakeLines: 96,
-    text: [raw(2), raw(3)].join('\n'), next: { name, part: 3, snapshot: 5, digest, wakeLines: 96 } });
-  const last = await wake(w.ctx, resume(second.next));
+    text: [raw(2), raw(3)].join('\n'), next: { part: 3, snapshot: 5, digest, wakeLines: 96 } });
+  const last = await wake(w.ctx, second.next);
   assert.deepEqual(last, { awake: true, name, total: 6, snapshot: 5, part: 3, parts: 3, wakeLines: 96, text: raw(4), nap: last.nap });
   assert.equal(last.nap.remaining, 3);
   assert.equal(last.nap.text, [raw(0), raw(1)].join('\n'));
@@ -125,7 +123,7 @@ test('旧库 config 的 WAKE_LINES 小于 8 时，首片给出的 next 原样传
   const first = await wake(w.ctx);
   assert.equal(first.text, summaryLine('0-1'));
   assert.equal(first.next.wakeLines, 1);
-  assert.deepEqual(await wake(w.ctx, resume(first.next)), { awake: true, name, total: 3, snapshot: 3, part: 2, parts: 2, wakeLines: 1, text: raw(2) });
+  assert.deepEqual(await wake(w.ctx, first.next), { awake: true, name, total: 3, snapshot: 3, part: 2, parts: 2, wakeLines: 1, text: raw(2) });
 });
 
 test('wake 拒绝翻页期间变化的预算或正文，从新首片可以读回 #1', async t => {
@@ -136,20 +134,20 @@ test('wake 拒绝翻页期间变化的预算或正文，从新首片可以读回
   assert.equal(first.text, raw(0));
   const changed = { ...invalid, message: /记忆在翻页期间变了，请不带 part\/snapshot 从第 1 页重新 wake/ };
   writeFileSync(w.config, 'PART_LINES=2');
-  await assert.rejects(wake(w.ctx, resume(first.next)), changed);
+  await assert.rejects(wake(w.ctx, first.next), changed);
   assert.equal((await wake(w.ctx)).text, [raw(0), raw(1)].join('\n'));
   writeFileSync(w.config, 'PART_LINES=1\nPART_CHARS=100');
-  await assert.rejects(wake(w.ctx, resume(first.next)), changed);
+  await assert.rejects(wake(w.ctx, first.next), changed);
   // next 钉住了首片生效的预算：翻页中途改 config 的 WAKE_LINES 不影响这一轮。
   writeFileSync(w.config, 'PART_LINES=1\nWAKE_LINES=8');
-  assert.deepEqual(await wake(w.ctx, resume(first.next)), { ...await wake(w.ctx, resume(first.next)), wakeLines: 96, text: raw(1) });
+  assert.deepEqual(await wake(w.ctx, first.next), { ...await wake(w.ctx, first.next), wakeLines: 96, text: raw(1) });
   writeFileSync(w.config, 'PART_LINES=1\n');
   seed(w, 4, id => id === 3 ? '只有最后一片的原文变化' : memoryText(id));
-  await assert.rejects(wake(w.ctx, resume(first.next)), changed);
+  await assert.rejects(wake(w.ctx, first.next), changed);
   const current = await wake(w.ctx);
-  assert.equal((await wake(w.ctx, resume(current.next))).text, raw(1));
+  assert.equal((await wake(w.ctx, current.next)).text, raw(1));
   for (const digest of [undefined, 17, 'ABCDE', 'f'.repeat(16)]) {
-    await assert.rejects(wake(w.ctx, { ...resume(current.next), digest }), invalid);
+    await assert.rejects(wake(w.ctx, { ...current.next, digest }), invalid);
   }
 });
 
@@ -161,7 +159,7 @@ test('翻页期间从 4 条追加到 6 条，最后一页的 nap 照抄即可提
   const first = await wake(w.ctx);
   await note(w.ctx, { text: memoryText(4) });
   await note(w.ctx, { text: memoryText(5) });
-  const last = await wake(w.ctx, resume(first.next));
+  const last = await wake(w.ctx, first.next);
   assert.equal(last.text, [raw(2), raw(3)].join('\n'));
   assert.equal(last.awake, true);
   const saved = await nap(w.ctx, { block: last.nap.block, summary: '新追加的两条记忆' });
@@ -206,7 +204,7 @@ test('64 条记忆的 63 个块按层提交，wake 指出最旧的缺块，之�
       assert.equal(state.done, false);
       assert.deepEqual(state.nap, { name, block, limit: 80, source: size <= 16 ? 'raw' : 'summaries',
         text, remaining: 62 - steps, instruction: state.nap.instruction });
-      for (const hint of ['一行', '80', '长期', '不要编造', 'memory_engine_nap', 'name=research']) assert.ok(state.nap.instruction.includes(hint));
+      for (const hint of ['一行', '80', '长期', '不要编造', 'memory_book_nap']) assert.ok(state.nap.instruction.includes(hint));
       state = await nap(w.ctx, { block, summary: summary(block) });
       assert.equal(state.status, 'saved');
       assert.equal(state.block, block);
@@ -256,7 +254,7 @@ test('大块提示读取时缺少半边，给出 summary_corrupt、具体块和�
   for (const size of [2, 4, 8, 16]) seedLayer(w, size, 32 / size);
   const path = join(w.tree, '16');
   afterLayerStat(t, path, () => truncateSync(path, TREE_REC));
-  await assert.rejects(nap(w.ctx), { code: 'summary_corrupt', message: /16-31.*memory_engine_forget/ });
+  await assert.rejects(nap(w.ctx), { code: 'summary_corrupt', message: /16-31.*memory_book_forget/ });
 });
 
 test('note 的参数在追加前校验，追加成功后遇到坏摘要则回报已写编号，原文仍可读', async t => {
@@ -270,7 +268,7 @@ test('note 的参数在追加前校验，追加成功后遇到坏摘要则回报
   const bad = Buffer.alloc(TREE_REC, 0x20);
   bad[TREE_REC - 1] = 0x0a;
   writeFileSync(join(w.tree, '16'), Buffer.concat([encodeTree('左半摘要'), bad]));
-  await assert.rejects(note(w.ctx, { text: '最后一条' }), { code: 'summary_corrupt', message: /^已记为 #32，不要重记.*16-31.*memory_engine_forget/ });
+  await assert.rejects(note(w.ctx, { text: '最后一条' }), { code: 'summary_corrupt', message: /^已记为 #32，不要重记.*16-31.*memory_book_forget/ });
   assert.equal(statSync(w.log).size, 33 * LOG_REC);
   assert.equal((await zoom(w.ctx, { block: '32-33' })).text, raw(32, '最后一条'));
   const repair = await forget(w.ctx, { block: '16-31' });
@@ -392,7 +390,7 @@ test('三项预算超限时，2000 条中文记忆的 wake 各片、recall、zoo
     assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
     lines += page.text.split('\n').length;
     if (page.awake) break;
-    page = await wake(w.ctx, resume(page.next));
+    page = await wake(w.ctx, page.next);
   }
   assert.equal(lines, 1000);
   assert.equal(page.nap.text.split('\n').length, 16);
@@ -424,7 +422,7 @@ test('已有日志中的 JSON 转义和 zoom 回显的长块号也计入 1 MiB',
     assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
     lines += page.text.split('\n').length;
     if (page.awake) break;
-    page = await wake(w.ctx, resume(page.next));
+    page = await wake(w.ctx, page.next);
   }
   assert.equal(lines, count);
   assert.ok(page.nap);
@@ -573,43 +571,44 @@ test('50 个并发 note 和四个子进程各写 25 条，每个返回编号都�
 
 // ---- 按名字存放：建本、找不到与停用 ----
 
-test('没建的本：count 为 null，各操作报 book_not_found 且什么都不建；create 建空 LOG.txt 占名，重复 create 不覆盖', async t => {
+test('没建的本：各操作报 book_not_found 且什么都不建；create 建空 LOG.txt 占名，重复 create 不覆盖', async t => {
   const w = workspace(t), ctx = { ...w.ctx, name: 'fresh' }, before = snapshot(w.root);
-  assert.equal(await count(ctx), null);
   for (const call of [() => wake(ctx), () => note(ctx, { text: '写不进去' }), () => nap(ctx), () => nap(ctx, { block: '0-1', summary: '摘要' }),
     () => recall(ctx, { pattern: '.' }), () => zoom(ctx, { block: '0-1' }), () => forget(ctx, { block: '0-1' })]) {
-    await assert.rejects(call(), { code: 'book_not_found', message: /fresh.*memory_engine_list.*memory_engine_create/ });
+    await assert.rejects(call(), { code: 'book_not_found', message: /fresh.*memory-1book-21.*memory_engine_create/ });
   }
   assert.equal(existsSync(join(w.ctx.stateDir, memoryRel('fresh'))), false);
   assert.deepEqual([...snapshot(w.root).keys()].filter(path => !before.has(path) && !path.includes('locks')), []);
   assert.deepEqual(await create(ctx), { name: 'fresh', created: true, total: 0 });
   assert.equal(readFileSync(join(w.ctx.stateDir, memoryRel('fresh'), 'LOG.txt')).length, 0);
-  assert.equal(await count(ctx), 0);
   assert.deepEqual(await wake(ctx), { awake: true, name: 'fresh', total: 0, text: (await wake(ctx)).text });
   await note(ctx, { text: '第一条' });
   assert.deepEqual(await create(ctx), { name: 'fresh', created: false, total: 1 });
-  assert.equal(await count(ctx), 1);
 });
 
-test('note 带 create 时就地建出记忆本与第一条，之后照常追加', async t => {
-  const w = workspace(t), ctx = { ...w.ctx, name: 'declared-book' };
-  assert.deepEqual(await note({ ...ctx, create: true }, { text: '声明的本的第一条' }), { name: 'declared-book', id: 0, date, total: 1 });
-  assert.deepEqual(await note(ctx, { text: '第二条' }), { name: 'declared-book', id: 1, date, total: 2, nap: (await nap(ctx)).nap });
-  assert.deepEqual(readdirSync(join(w.ctx.stateDir, 'memories')).sort(), ['declared-book', 'research']);
-});
-
-test('books 列出本机已建的本与条数：跳过停用的名字、没有 LOG.txt 的目录与不合规的目录名', async t => {
+test('bookNames 列出本机已建的本：跳过没有 LOG.txt 的目录与不合规的目录名，坏了的本照样在列', async t => {
   const w = workspace(t), memories = join(w.ctx.stateDir, 'memories');
-  seed(w, 3);
-  await create({ ...w.ctx, name: 'empty' });
+  await create({ ...w.ctx, name: 'broken' });
+  writeFileSync(join(memories, 'broken', 'config'), 'NOT_A_KNOB=1\n');
   mkdirSync(join(memories, 'no-log'));
   mkdirSync(join(memories, '.claim-0000'));
   writeFileSync(join(memories, '.claim-0000', 'LOG.txt'), '');
   mkdirSync(join(memories, 'Upper'));
   writeFileSync(join(memories, 'Upper', 'LOG.txt'), '');
   symlinkSync(w.dir, join(memories, 'alias'), 'dir');
-  assert.deepEqual(await books(w.ctx), [{ name: 'empty', total: 0 }, { name: 'research', total: 3 }]);
-  assert.deepEqual(await books(w.ctx, ['research']), [{ name: 'empty', total: 0 }]);
+  assert.deepEqual(await bookNames(w.ctx.stateDir), ['broken', 'research']);
+  await assert.rejects(wake({ ...w.ctx, name: 'broken' }), { code: 'config_invalid' });
+});
+
+test('别台来的 recall：灾难性回溯以 recall_too_costly 中止，取消以 recall_cancelled 结束；本机的没有时限', async t => {
+  const w = workspace(t), remote = { ...w.ctx, remote: true };
+  seed(w, 40, () => `${'a'.repeat(28)}!`);
+  await assert.rejects(recall({ ...remote, regexMs: 50 }, { pattern: '(a+)+$' }), { code: 'recall_too_costly' });
+  await assert.rejects(recall({ ...remote, signal: AbortSignal.abort() }, { pattern: 'a' }), { code: 'recall_cancelled' });
+  assert.equal((await recall(remote, { pattern: '^#0 ' })).matches, 1);
+  // 时限为 0：别台来的一批都不给，本机的照样查完。
+  await assert.rejects(recall({ ...remote, regexMs: 0 }, { pattern: '^#0 ' }), { code: 'recall_too_costly' });
+  assert.equal((await recall({ ...w.ctx, regexMs: 0 }, { pattern: '^#0 ' })).matches, 1);
 });
 
 test('显式 wakeLines 盖过 config；digest 绑定名字、持有机与预算，换了的续页被拒', async t => {
@@ -622,22 +621,22 @@ test('显式 wakeLines 盖过 config；digest 绑定名字、持有机与预算�
   assert.equal(configured.wakeLines, 8);
   const explicit = await wake(ctx, { wakeLines: 12 });
   assert.equal(explicit.wakeLines, 12);
-  assert.deepEqual(explicit.next, { name, part: 2, snapshot: 40, digest: explicit.next.digest, wakeLines: 12 });
+  assert.deepEqual(explicit.next, { part: 2, snapshot: 40, digest: explicit.next.digest, wakeLines: 12 });
   let lines = explicit.text.split('\n').length, page = explicit;
   while (!page.awake) {
-    page = await wake(ctx, resume(page.next));
+    page = await wake(ctx, page.next);
     lines += page.text.split('\n').length;
   }
   assert.equal(lines, 12);
   const changed = { ...invalid, message: /记忆在翻页期间变了/ };
-  await assert.rejects(wake({ ...ctx, holder: '机器乙' }, resume(explicit.next)), changed);
-  await assert.rejects(wake(ctx, { ...resume(explicit.next), wakeLines: 13 }), changed);
+  await assert.rejects(wake({ ...ctx, holder: '机器乙' }, explicit.next), changed);
+  await assert.rejects(wake(ctx, { ...explicit.next, wakeLines: 13 }), changed);
   seed({ ...w, dir: join(w.ctx.stateDir, memoryRel('other')), log: join(w.ctx.stateDir, memoryRel('other'), 'LOG.txt') }, 40);
   mkdirSync(join(w.ctx.stateDir, memoryRel('other'), 'TREE'));
   for (const size of [2, 4, 8, 16, 32]) {
     writeFileSync(join(w.ctx.stateDir, memoryRel('other'), 'TREE', String(size)), readFileSync(join(w.tree, String(size))));
   }
   writeFileSync(join(w.ctx.stateDir, memoryRel('other'), 'config'), 'WAKE_LINES=8\nPART_LINES=4\n');
-  await assert.rejects(wake({ ...ctx, name: 'other' }, resume(explicit.next)), changed);
-  assert.equal((await wake(ctx, resume(explicit.next))).part, 2);
+  await assert.rejects(wake({ ...ctx, name: 'other' }, explicit.next), changed);
+  assert.equal((await wake(ctx, explicit.next)).part, 2);
 });

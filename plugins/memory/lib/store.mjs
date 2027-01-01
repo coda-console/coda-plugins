@@ -312,7 +312,7 @@ function decodeTreeBlock(buf, block) {
   } catch (error) {
     if (error.code !== 'summary_corrupt') throw error;
     const label = blockLabel(block);
-    throw fail('summary_corrupt', `块 ${label}：${error.message}，请用 memory_engine_forget 丢弃 ${label} 后重建`);
+    throw fail('summary_corrupt', `块 ${label}：${error.message}，请用 memory_book_forget 丢弃 ${label} 后重建`);
   }
 }
 
@@ -321,7 +321,7 @@ function decodeTreeBlock(buf, block) {
  * @param {Store} store
  * @param {Block} block  size 不小于 2
  * @returns {Promise<string | null>}
- * @throws summary_corrupt  记录在但空白或解码失败；消息带块的写法（如 16-31），并提示用 memory_engine_forget 丢掉它再重建
+ * @throws summary_corrupt  记录在但空白或解码失败；消息带块的写法（如 16-31），并提示用 memory_book_forget 丢掉它再重建
  * @throws store_corrupt    TREE 不是目录，或 TREE/<size> 不是普通文件
  */
 export async function treeGet(store, block) {
