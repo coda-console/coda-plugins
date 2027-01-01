@@ -36,13 +36,6 @@ const record = found => found && { ...found, spec: { project: found.project, plu
 const bridge = () => import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(async ({ activate }) => {
   const handlers = {}, nothing = { dispose() {} };
   await activate({ self: { handle: (name, handler) => { handlers[name] = handler; return nothing; } }, protocols: { register: () => nothing }, watch: async () => nothing, tell: async () => {},
-    // 与宿主一样：不带标签只有快照（进行中的，与每个项目最后结束的一条），带会话标签是那个会话的；摘要里都没有 inputs。
-    list: async (kind, { labels } = {}) => {
-      if (kind === 'coda/thread@1') return Object.entries(world.threads ?? {}).map(([id, thread]) => ({ id, status: {}, ...thread }));
-      const all = Object.values(world.runs).map(record), ended = run => ['succeeded', 'failed', 'cancelled'].includes(run.status.state);
-      const found = labels ? all.filter(run => labels['session:' + run.spec.origin?.session] === 'true') : all.filter(run => !ended(run) || run === all.filter(other => ended(other) && other.spec.project === run.spec.project).at(-1));
-      return found.map(({ id, spec: { inputs, ...spec }, status: { state } }) => ({ id, spec, status: { state } }));
-    },
     get: async ({ kind, id }) => (kind === 'coda/workflow-run@2' ? record(world.runs[id]) : (kind === 'coda/thread@1' ? world.threads : world.composers)?.[id]) ?? null,
     query: async ({ id }) => { if (!Object.hasOwn(world.requirements, id)) throw new Error('读不到'); return { message: world.requirements[id] }; } });
   say(await handlers[args[1]](input));
@@ -107,9 +100,11 @@ export function world(t, over = {}) {
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid', GH_REPO: undefined,
     // 登录脚本会改 PATH，绕过替身；真的 gh 也不给它任何登录信息。
     BASH_ENV: undefined, ENV: undefined, GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_CONFIG_DIR: at('gh-config') };
+  // 脚本步骤打进日志的文字，按走到的先后。
+  const logs = [];
   const calls = () => readFileSync(at('calls'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   const artifact = name => JSON.parse(readFileSync(at(`artifacts/${name}.json`), 'utf8'));
-  return { root, at, env, read, change, calls, artifact };
+  return { root, at, env, read, change, calls, artifact, logs };
 }
 // 真仓库：origin 是裸仓库，repo 是托管克隆，默认分支 main 上一个提交。
 export function repository(w) {
@@ -170,7 +165,7 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     const extra = Object.fromEntries(of(node, 'Env').map(({ name, value: raw }) => [name, text(value(raw))]));
     writeFileSync(w.env.GITHUB_OUTPUT, '');
     const cwd = node.checkout === false || !existsSync(w.at('repo')) ? w.root : w.at('repo');
-    await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra, ...more } }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout)) : resolve()));
+    await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra, ...more } }, (error, stdout, stderr) => { w.logs.push(stdout); return error ? reject(new Error(stderr || stdout)) : resolve(); }));
     // 两种写法都收：名字<<标记 的多行，与 名字=值 的单行。
     const found = Object.fromEntries([...readFileSync(w.env.GITHUB_OUTPUT, 'utf8').matchAll(/^([\w-]+)(?:<<([^\n]+)\n([\s\S]*?)\n\2|=(.*))$/gm)].map(([, key, , block, line]) => [key, typedValue(block ?? line)]));
     const declared = of(node, 'Output').map(output => output.name);

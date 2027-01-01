@@ -1,5 +1,5 @@
 // 单仓开发（develop.bpmn）的各步：准备分支、推送、开 PR、记下核验并决定去向、批准与合并、给交付交出合格凭据。
-// 本地分支每条运行独占：canon/<运行 ID>，主 Agent 提交到它。远端分支（也是 PR 的分支）单仓与它同名；交付的成员是 canon/<交付>，同一交付在同一仓重开时推到同一条、沿用同一个 PR。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
+// 本地分支每条运行独占：canon/<运行 ID>，主 Agent 提交到它。远端分支（也是 PR 的分支）单仓与它同名；交付的成员是 canon/<交付>，同一交付在同一仓重开时推到同一条、沿用同一个 PR。交付的成员开出本地分支时另写引用 refs/canon/<交付>/<运行 ID>，同一交付在本仓的替换运行按它找以前的核验。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
 // 意图（intent.mjs）在「准备分支」定下来，写进 develop.json 的 intent；交付的成员每次开 PR、核验前按交付此刻的意图重来一遍，自己这边机主同意改过的（reworded）接着算。
 // 核验结论只认它核验过的那个提交与那时的说法。因核验而返工至多一次：处理卡（triage）只开一次，之后没解的直接交机主。
 import { spawnSync } from 'node:child_process';
@@ -45,10 +45,12 @@ const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
 function priorVerify() {
   const none = { verify: null, reworded: [], triaged: false, reworks: 0 };
   if (!delivery) return none;
-  // 每条运行都在仓里留下本地分支 canon/<运行 ID>：别的会话发起、已经挤出运行列表的旧成员靠它找回来。
-  const candidates = (tryGit('for-each-ref', '--format=%(refname:short)', 'refs/heads/canon/') ?? '').split('\n').map(name => name.slice('canon/'.length)).filter(id => id !== runId && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id));
-  const prior = trySelf('prior-develop', { delivery, excludeRun: runId, candidates });
-  if (!prior) { console.log(`没有读到交付 ${delivery} 以前的核验，这次按首次核验处理。`); return none; }
+  // 只认本交付在本仓的运行留下的引用（case 'lane' 写的）：没有别的运行就不用问宿主。
+  const runs = git('for-each-ref', '--format=%(refname:lstrip=3)', `refs/canon/${delivery}/`).split('\n').filter(id => id && id !== runId);
+  if (!runs.length) return none;
+  let why = '';
+  const prior = trySelf('prior-develop', { delivery, excludeRun: runId, runs }, reason => { why = reason; });
+  if (!prior) { console.log(`没有读到交付 ${delivery} 以前的核验：${why}。这次按首次核验处理。`); return none; }
   const { verify, reworded, triaged, reworks } = prior, at = verify?.head;
   const reachable = at && [() => tryGit('cat-file', '-e', `${at}^{commit}`), () => tryGit('fetch', '--quiet', 'origin', at)].some(read => read() !== null);
   if (at) console.log(reachable ? `接着提交 ${at} 的核验做窄复核。` : `以前核验的提交 ${at} 已经取不到，这次重新全量核验。`);
@@ -92,6 +94,7 @@ switch (action) {
       if (ref && git('rev-parse', 'FETCH_HEAD') !== head) fail(`${ref} 的提交不是 handoffHead ${head}`);
       git('branch', '--no-track', branch, 'FETCH_HEAD');
     }
+    if (delivery) git('update-ref', `refs/canon/${delivery}/${runId}`, `refs/heads/${branch}`);
     if (!state) {
       git('fetch', '--quiet', 'origin', base);
       const start = git('rev-parse', `refs/heads/${branch}`), given = String(env.REPORT ?? '').trim(), ahead = git('rev-list', '--count', `FETCH_HEAD..${start}`) !== '0', direct = ahead && Boolean(selfReported(given));
