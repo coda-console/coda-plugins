@@ -22,14 +22,15 @@ export function foldThoughtIntoOutput(message) {
 // Coda ends a session by ending this process; the only requests it sends to end one (`session/delete`, `session/close`, of a probe's
 // session) clear it here as well.
 export class RequestedModels {
-  // `services`: the services chosen (providers.mjs), each its `ref` and `url`.
-  constructor(services) { this.services = services; this.sessions = new Map(); this.prompts = new Map(); this.opening = new Map(); }
+  // `services`: the services chosen (providers.mjs), each its `ref` and `url`. `models`: the model each session has, a service's or not, as Coda
+  // is given it (the option's value).
+  constructor(services) { this.services = services; this.sessions = new Map(); this.models = new Map(); this.prompts = new Map(); this.opening = new Map(); }
   fromCoda({ id, method, params }) {
     const sessionId = params?.sessionId;
     if (id === undefined) return;
     if (method === 'session/prompt') this.prompts.set(id, this.sessions.get(sessionId));
     else if (['session/new', 'session/load', 'session/set_config_option'].includes(method)) this.opening.set(id, sessionId);
-    else if (method === 'session/close' || method === 'session/delete') this.sessions.delete(sessionId);
+    else if (method === 'session/close' || method === 'session/delete') { this.sessions.delete(sessionId); this.models.delete(sessionId); }
   }
   fromAgent(message) {
     const update = message.params?.update;
@@ -49,6 +50,7 @@ export class RequestedModels {
   learn(sessionId, configOptions) {
     const value = Array.isArray(configOptions) ? configOptions.find(option => option?.category === 'model')?.currentValue : undefined;
     if (typeof value !== 'string') return;
+    this.models.set(sessionId, value);
     const [provider, ...model] = value.split('/');
     const chosen = this.services.find(service => providerId(service.ref) === provider), service = chosen && serviceReference(chosen.url);
     if (service) this.sessions.set(sessionId, { service, asked: model.join('/') });
