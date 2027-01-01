@@ -133,8 +133,8 @@ const actions = {
     const taken = links.map(receive), problems = taken.flatMap(({ problem }) => problem ?? []), prs = taken.flatMap(({ pr }) => pr ?? []);
     if (!links.length) return back('备注里没有 PR 链接：每行写一个，例如 https://github.com/owner/repo/pull/1。');
     if (problems.length) return back(`交上来的 PR 收不下：\n${problems.map(problem => `- ${problem}`).join('\n')}`);
-    // 交的都已经合了：刚补记的去收尾，没有就说明白。
-    if (!prs.length) return unsettled().length ? outputs({ route: 'merge' }) : back('交上来的 PR 都已经合并过了，没有新的要看。');
+    // 交的都已经合了：不用再看，直接去收尾，还差什么由「收尾」说。
+    if (!prs.length) return outputs({ route: 'merge' });
     save({ prs, words, verdict: null, retry: '', stop: '' });
     outputs({ route: 'checks', prs: rows(prs.map(pr => [pr.kind, pr.id, pr.head, pr.url])) });
   },
@@ -149,30 +149,32 @@ const actions = {
   tip() {
     outputs({ tip: viewPr(env.URL).baseTip });
   },
+  // 检查看这一批的每个 PR，几份结果的次序就是 ledger.prs 的；变没变、要机主批什么只看要合的。
   gated() {
-    const prs = chosen(), broken = prs.flatMap((pr, i) => {
+    const broken = ledger.prs.flatMap((pr, i) => {
       if (results[i]?.passed === true) return [];
       const premerge = failureIn('gates', i, both('premerge'));
       return `- ${nameOf(pr)}：${premerge ? `合并前检查 ${failedRuns(premerge)}` : `GitHub 检查\n${(results[i]?.lines || '- 读不到').replace(/^/gm, '  ')}`}`;
     });
     if (broken.length) return back(`合并前的检查没过：\n${broken.join('\n')}`);
-    const live = prs.map(pr => viewPr(pr.url));
+    const prs = chosen(), live = prs.map(pr => viewPr(pr.url));
     const moved = prs.flatMap((pr, i) => [live[i].state !== 'OPEN' && '没有开着', ...prDrift(live[i], pr), live[i].mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean).map(why => `- ${nameOf(pr)}：${why}`));
     if (moved.length) return back(`PR 和核验过的不一样了：\n${moved.join('\n')}`);
-    prs.forEach((pr, i) => { pr.needs = needsOf(pr, i); });
+    for (const pr of prs) pr.needs = needsOf(pr, ledger.prs.indexOf(pr));
     save();
     outputs({ route: 'offers' });
   },
   card() {
     const prs = chosen(), method = mergeMethod(), { say, done } = ledger.verdict;
     prs.forEach((pr, i) => Object.assign(pr, { method, offered: JSON.parse(results[i].list || '[]'), digest: results[i].digest }));
-    const { listed, left } = optionsOf(prs);
+    const { listed, left } = optionsOf(prs), unlisted = prs.filter(pr => !pr.digest).map(pr => pr.repo);
     save({ options: listed });
     outputs({ options: JSON.stringify(listed.map(({ option }) => option)), body: section([
       ledger.retry && `**上次没有批成：${ledger.retry}**`, !ledger.intent.confirmed && '**这份意图是 Agent 写的，还没经你确认。**',
       `### 核验者怎么说\n${closeFences(say)}\n\n核验者：${ledger.who}${done ? '' : '。它认为合完这些，意图还没有做完，之后会接着做'}`,
       `### 要合并的，按这个顺序\n${prs.map((pr, i) => `${i + 1}. ${pr.url}\n   合进 ${pr.base}，提交 ${short(pr.head)}，方式 ${pr.method}`).join('\n')}`,
       ...prs.map((pr, i) => { const text = decisionsText(pr.needs); return text && `**[${i + 1}] ${pr.repo}**\n\n${text}`; }),
+      unlisted.length && `没列出来合并后的流程：${unlisted.join('、')}。这次不跑，要跑就合并后另外发起。`,
       left && `合并后的流程只列出前 ${PAGE} 项，还有 ${left} 项没列，要跑就合并后另外发起。`, mergedText(), detailsBlock('意图原文', ledger.intent.text)]) });
   },
   approved() {
@@ -202,10 +204,17 @@ const actions = {
     const left = verdict.merge.filter(url => !mergedOf(url)), said = failed.length && `没成功的合并后流程：\n${failed.map(({ repo, workflow, reason }) => `- ${repo} 的 ${workflow}：${reason}`).join('\n')}`;
     if (stop || left.length) return back(section([stop ? `合并停下了：${stop}。后面的没有合。` : `还有核验者说要合的没有合：${left.join('、')}。`, said]));
     if (!verdict.done) return back(section([`这一批已经合并，意图还没有做完。核验者说：\n\n${verdict.say}`, said]));
+    const waiting = ledger.started.flatMap(stillComing);
+    if (waiting.length) return back(section([`这些 PR 发起过合并，还没收尾，现在不能结束：\n${waiting.join('\n')}\n合上以后，再交一次同一个链接。`, said]));
     const result = { v: 1, title, prs: merged.map(({ url, repo, base, head, commit }) => ({ url, repo, base, head, commit })), failed, summary: section([mergedText(), said]) };
     outputs({ route: 'done', result: JSON.stringify(result) });
   },
 };
+// 发起过合并、没记成已合并的 PR：已经合上或还在等着合的写成一行，别的（关掉了、移出队列、提交换了）不会再算在这次运行里。
+function stillComing(pr) {
+  const live = viewPr(pr.url), state = live.state === 'MERGED' ? '已经合上了' : queued(live) && '还在合并队列里，或开了自动合并';
+  return state && !prDrift(live, pr).length ? `- ${nameOf(pr)}：${state}` : [];
+}
 // 第一次进来：定下意图，建台账。
 function begin() {
   const { intent } = ownerContext({}), text = intent.text?.trim() || fail('发起时要写意图：workflow_run 的 message 写清为什么、做成什么样、不做不动。');
@@ -214,8 +223,9 @@ function begin() {
 }
 // 要机主批的改动：保护检查没成功不算没过，由 ownerDecisions 记成说不清。
 function needsOf(pr, i) {
-  const { premerge, approval, tip } = results[i], lost = approval ? null : failureIn('gates', i, both('approval')) ?? { error: '读不到原因' };
-  const runs = approval ? JSON.parse(approval) : (lost.called ?? []).map(({ run, workflow, state }) => ({ workflow, runId: run, state }));
+  const { premerge, approval, tip } = results[i];
+  const lost = !tip ? { error: '读不到目标分支现在的提交' } : approval ? null : failureIn('gates', i, both('approval')) ?? { error: '读不到原因' };
+  const runs = !lost ? JSON.parse(approval) : (lost.called ?? []).map(({ run, workflow, state }) => ({ workflow, runId: run, state }));
   return ownerDecisions({ base: pr.base, baseSha: tip, head: pr.head, approval: runs, check: pr.checks, premerge: JSON.parse(premerge), approvalFailed: Boolean(lost), approvalError: lost?.error ?? '' },
     run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, plugin: found.plugin, commit: found.spec.commit, inputs: found.spec.inputs, outputs: found.status.outputs }; });
 }

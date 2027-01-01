@@ -92,9 +92,9 @@
     <sequenceFlow id="verify-ask" sourceRef="verify-how" targetRef="ask"><conditionExpression xsi:type="tFormalExpression">=verify.route = "back"</conditionExpression></sequenceFlow>
     <sequenceFlow id="verify-gates" sourceRef="verify-how" targetRef="gates" />
 
-    <!-- 只查核验者说要合的 PR：合并前检查、GitHub 检查没过就退回；保护检查的结果（含没成功）写到批准卡上，不退回。 -->
+    <!-- 交上来的每个 PR 都查，不只是要合的：合并前检查、GitHub 检查没过就退回；保护检查的结果（含没成功）写到批准卡上，不退回。 -->
     <subProcess id="gates" name="合并前检查与保护检查" coda:status="合并前检查">
-      <multiInstanceLoopCharacteristics coda:inputCollection='=for row in split(verify.prs, "\n") return { kind: split(row, " ")[1], id: split(row, " ")[2], head: split(row, " ")[3], url: split(row, " ")[4] }' coda:inputElement="pr" />
+      <multiInstanceLoopCharacteristics coda:inputCollection='=for row in split(take.prs, "\n") return { kind: split(row, " ")[1], id: split(row, " ")[2], head: split(row, " ")[3], url: split(row, " ")[4] }' coda:inputElement="pr" />
       <startEvent id="gates-start" />
       <sequenceFlow id="gates-enter" sourceRef="gates-start" targetRef="premerge-where" />
       <exclusiveGateway id="premerge-where" name="合并前检查：按什么找仓" default="premerge-by-project" />
@@ -114,7 +114,7 @@
       <sequenceFlow id="premerge-instance-error" sourceRef="premerge-instance-broke" targetRef="gate-failed" />
       <scriptTask id="github-checks" name="等 GitHub 检查" scriptFormat="bash" coda:checkout="false" coda:timeout="60">
         <extensionElements><coda:env name="URL" value="=pr.url" /><coda:output name="passed" /><coda:output name="lines" /><coda:output name="tip" /></extensionElements>
-        <script>node "${CODA_PLUGIN_PATH}/scripts/github-checks.mjs" &amp;&amp; node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" tip</script>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/github-checks.mjs" &amp;&amp; { node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" tip || true; }</script>
       </scriptTask>
       <boundaryEvent id="github-checks-broke" attachedToRef="github-checks"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="github-checks-error" sourceRef="github-checks-broke" targetRef="gate-failed" />
@@ -160,10 +160,14 @@
         <extensionElements><coda:param name="project" value="=pr.id" /><coda:param name="hook" value="merged" /><coda:param name="commit" value="=pr.head" /></extensionElements>
       </serviceTask>
       <sequenceFlow id="offer-project-ok" sourceRef="offer-project" targetRef="offered" />
+      <boundaryEvent id="offer-project-broke" attachedToRef="offer-project"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="offer-project-error" sourceRef="offer-project-broke" targetRef="offered" />
       <serviceTask id="offer-instance" name="合并后的流程" coda:action="hook-joiners">
         <extensionElements><coda:param name="instance" value="=pr.id" /><coda:param name="hook" value="merged" /><coda:param name="commit" value="=pr.head" /></extensionElements>
       </serviceTask>
       <sequenceFlow id="offer-instance-ok" sourceRef="offer-instance" targetRef="offered" />
+      <boundaryEvent id="offer-instance-broke" attachedToRef="offer-instance"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="offer-instance-error" sourceRef="offer-instance-broke" targetRef="offered" />
       <endEvent id="offered" name="列好了"><extensionElements><coda:output name="list" value="=if offer-instance != null then offer-instance.list else offer-project.list" /><coda:output name="digest" value="=if offer-instance != null then offer-instance.optionsDigest else offer-project.optionsDigest" /></extensionElements></endEvent>
     </subProcess>
     <sequenceFlow id="offers-card" sourceRef="offers" targetRef="card" />
