@@ -36,7 +36,7 @@ plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 u
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，发起的人本人确认后还能更新这台的 Coda 后端与插件，每次操作记在状态目录里；两侧都要装
 plugins/remote-browser/  远程浏览器：在没有桌面的 Linux 机器上开一个 Chrome，人在客户端里看网页、点按、滑动、打字；给人用，不给 Agent 用
 plugins/memory/          研究记忆：零依赖 OptMem 引擎，每本记忆是一条记录，存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；在环境的插件设置里选用哪一本，空间里各机器的机主会话按记录地址读写同一本，访客不能用
-plugins/canon/           /canon 双角色输入框模式（写代码、调研／核验）与开发流程：单仓开发、多仓交付与多棒意图确认，核验者对着用户确认过的意图逐条给结论、主 Agent 至多返工一轮，没做到与没验到的由用户在批准卡上决定；结束输出供外部流程接着用；与 composer 的旧开发流程二选一
+plugins/canon/           /canon 双角色输入框模式（写代码、调研／核验）与开发流程：单仓开发、多仓交付与多棒意图确认，核验者对着用户确认过的意图逐条给结论、主 Agent 至多返工一轮，没做到与没验到的由用户在批准卡上决定；结束输出供外部流程接着用；另有试跑中的 `canon`；与 composer 的旧开发流程二选一
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates
 test/                    测试；test/plugins/ 是各插件的测试（插件目录里只放运行要用的文件）
 ```
@@ -439,8 +439,10 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 - `contributes` 只能有 Coda 认识的贡献：`agents`、`records`、`protocolImplementations`、`configuration`、`capabilities`、`instructions`、`extensionPoints`、`extensions`、`commands`、`services`、`setup`；读不懂的键一律报错，不会被悄悄忽略。
 - `setup` 是插件的设置动作：`{ "command": "…" }`，一行、不超过 4000 字（与资源命令同样的规则），没有别的键。
 
+安装或更新插件时，插件自身的文件合计不超过 100 MiB。Git 按提交中的插件目录算，npm 按包解开后的文件算。另装的依赖不计入。
+
 **从仓库安装的限制**：带 npm 依赖（`dependencies`、`optionalDependencies`）就要把 `package-lock.json` 一起提交，Coda 在插件的版本目录里
-`npm ci`（较早的 Coda 不收带 npm 依赖的插件）；不能有符号链接或子模块；整个目录不超过 10 MiB（`node_modules` 不算，也不该提交）；
+`npm ci`（较早的 Coda 不收带 npm 依赖的插件）；不能有符号链接或子模块；不要提交 `node_modules`；
 目录名只用字母、数字和 `._-`，在仓库根下两层以内。
 
 **Agent**（`contributes.agents`，例子见 `plugins/cursor/package.json`）

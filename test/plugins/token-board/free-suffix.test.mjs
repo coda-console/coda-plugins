@@ -1,6 +1,6 @@
 // -free／:free 后缀的归并边界：只对「原始未映射 ID」剥一次；同型号映射给出的名字、`normalized` 的借用记录、价格键都只套精确别名，不再剥。
-// 这里走整条链路：Magpie 的映射与设置 → markSame → 签名记录（月块与 48 小时曲线）写出再读回 → 榜单；借用执行记录 → lendingBody／同步记录 → 读回 → 借用榜；
-// 用到的型号名 → 价格记录 → mergePrices → 榜单与借用榜的计价。
+// 这里走整条链路：Magpie 的映射与设置 → markSame → 签名记录（月块与 48 小时曲线）写出再读回 → 榜单；借用执行记录 → lendingBody／同步记录 → 读回 → 借用明细；
+// 用到的型号名 → 价格记录 → mergePrices → 榜单与借用明细的计价。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sameNames, withWritten } from '../../../plugins/magpie/scripts/same.mjs';
@@ -8,7 +8,7 @@ import { buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, summariz
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { Tally, aliasModelName, lendingModels, buildArchiveBodies, buildTodayBody, canonicalModelName, markSame, modelName, readArchiveRecord, readLendingRecord, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
-import { A, B, DAY, NOW, X, lendingOf, lendingUsageOf, mirrorLending, pricesOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, DAY, NOW, X, lendingOf, mirrorLending, pricesOf, stateOf, usageOf } from './boards.mjs';
 
 const SERVICE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
 const row = (asked, over = {}) => ({ start: DAY + 3_600_000, person: '', agent: 'codex', service: SERVICE, asked, served: null, input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1, ...over });
@@ -62,6 +62,7 @@ test('modelName：served 与原始 asked／旧标签／接口种类套精确别�
 
 const BORROWED = 'b0000000-0000-4000-8000-000000000001';
 const HOUR = 3_600_000, NOW_L = Date.UTC(2026, 10, 20, 12), PAL = `ed25519:${'1'.repeat(64)}`;
+const cellOf = (summary, model) => summary.byModel.get(model)[0];
 const map = lendingMap([{ local: true, status: { lent: [], borrowed: [{ providerId: BORROWED, authorizationId: 'a', friend: PAL, agent: 'claude-sdk', title: '日常', available: true }] } }]);
 const fact = asked => ({ providerId: BORROWED, executionId: `e-${asked}`, authorizationId: 'a', startedAt: NOW_L - HOUR, endedAt: NOW_L - HOUR + 1000, state: 'completed', usage: { asked, input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const PRICED = { 'x-free': [3, 0, 0, 0], x: [9, 0, 0, 0] }, ONLY_X = { x: [9, 0, 0, 0] };
@@ -81,7 +82,7 @@ test('双后缀 x-free-free：直连与经 Magpie 的消耗榜、本机借用与
   for (const [prices, cost, unpriced] of [[PRICED, 3, 0], [ONLY_X, 0, 1_000_000]]) {
     const lending = summarizeLending(parts, { ...window, prices });
     assert.deepEqual([...lending.byModel.keys()], ['x-free']);
-    assert.deepEqual([lending.totals.in.cost, lending.totals.in.unpricedTokens], [cost, unpriced], '价目表只有 x 时不二次剥成 x');
+    assert.deepEqual([cellOf(lending, 'x-free').cost, cellOf(lending, 'x-free').unpricedTokens], [cost, unpriced], '价目表只有 x 时不二次剥成 x');
   }
   // 同步记录：发出去、读回。
   const sync = buildLendingSyncBodies([fact('x-free-free')], map, { now: NOW_L });
@@ -95,14 +96,14 @@ test('双后缀 x-free-free：直连与经 Magpie 的消耗榜、本机借用与
   assert.deepEqual(buildPriceRecord({ used, table: ONLY_X, source: 'litellm', fetchedAt: 1 }).models, {}, '价目表只有 x：x-free 不借它的价');
   const merged = mergePrices([buildPriceRecord({ used, table: PRICED, source: 'litellm', fetchedAt: 1 })]);
   assert.deepEqual(merged, { 'x-free': [3, 0, 0, 0] });
-  // 榜单与借用榜的实际计价（本机借用明细与好友同步记录两条路）。
+  // 榜单与借用明细的实际计价（本机借用明细与好友同步记录两条路）。
   const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mapped }), lendingOf(X, parts[0]),
     mirrorLending(X, B, 'friend', [], { body: sync['2026-11'] })];
   const priced = summarize(entries, { from: window.from, to: window.to, prices: merged });
   assert.deepEqual(priced.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['x-free', 3, 0]]);
   assert.deepEqual(priced.lending.byModel.size, 1);
   assert.deepEqual([...priced.lending.byModel.keys()], ['x-free']);
-  assert.equal(priced.lending.totals.in.cost, 3);
+  assert.equal(cellOf(priced.lending, 'x-free').cost, 3);
   const unpriced = summarize(entries, { from: window.from, to: window.to, prices: ONLY_X });
   assert.deepEqual(unpriced.mine.models.map(model => [model.model, model.cost, model.unpricedTokens]), [['x-free', 0, 1_000_000]]);
 });
@@ -116,14 +117,14 @@ test('没有 normalized 的旧借用记录（coda/token-lending 与本机 lendin
   assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body: body({ normalized: false }) }).rows.map(one => one.model), ['deepseek-v4.1-flash', 'x-free', 'x']);
   assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body: body({ normalized: true }) }).rows.map(one => one.model), ['deepseek-v4.1-flash-free', 'x-free-free', 'x-free'], '已归并过：不再剥');
   for (const bad of [1, 'true', null, {}]) assert.equal(readLendingRecord({ id: 'dev/2026-11', body: body({ normalized: bad }) }), null, String(bad));
-  // 旧的本机 lending 记录：summarizeLending、usedModels、汇总里的借用榜。
+  // 旧的本机 lending 记录：summarizeLending、usedModels、汇总里的借用明细。
   const old = { friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['deepseek-v4.1-flash-free', 'x-free-free'], quotas: [], incomplete: false, rows: [0, 1].map(model => [at, 0, 0, 0, model, 1_000_000, 0, 0, 0, 1]) };
   const window = { from: at - HOUR, to: at + 2 * HOUR };
   assert.deepEqual([...summarizeLending([old], window).byModel.keys()].sort(), ['deepseek-v4.1-flash', 'x-free']);
   assert.deepEqual([...usedModels([{ record: 'lending', body: old }]).keys()].sort(), ['deepseek-v4.1-flash', 'x-free']);
   assert.deepEqual([...usedModels([{ record: 'lending', body: { ...old, normalized: true } }]).keys()].sort(), ['deepseek-v4.1-flash-free', 'x-free-free']);
   const summary = summarize([stateOf(X, { author: A }), lendingOf(X, old)], { ...window, prices: { 'deepseek-v4.1-flash': [1, 0, 0, 0] } });
-  assert.deepEqual(summary.begging.mine.models.map(model => [model.model, model.cost]).sort(), [['deepseek-v4.1-flash', 1], ['x-free', 0]]);
+  assert.deepEqual([...summary.lending.byModel].map(([model, [cell]]) => [model, cell.cost]).sort(), [['deepseek-v4.1-flash', 1], ['x-free', 0]]);
 });
 
 test('价格记录：旧记录（没有 normalized）的 -free 非零价归并到基础型号继续计价，旧 :free 零价被跳过不覆盖也不造假 $0；新记录的最终键原样保留', () => {
@@ -195,7 +196,7 @@ test('新版 token-board 对接旧版 Magpie（没有 normalized）：只对自�
 
 // ——— 借用记录 normalized 的唯一判断处 ———
 
-test('normalized 不是布尔（\'true\'、1、null、{}）的借用记录在四个消费点一致整条丢弃：readLendingRecord、summarizeLending、summarize（rowsOfLending）、usedModels', () => {
+test('normalized 不是布尔（\'true\'、1、null、{}）的借用记录在四个消费点一致整条丢弃：readLendingRecord、summarizeLending、summarize、usedModels', () => {
   const at = Date.UTC(2026, 10, 20), window = { from: at - HOUR, to: at + 2 * HOUR };
   const local = extra => ({ friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['m-free'], quotas: [{ grant: 'in:p:a', friend: PAL, from: 0, to: 1, limit: 1, used: 0 }], incomplete: true,
     rows: [[at, 0, 0, 0, 0, 1_000_000, 0, 0, 0, 1]], ...extra });
@@ -207,24 +208,11 @@ test('normalized 不是布尔（\'true\'、1、null、{}）的借用记录在四
     assert.equal(lendingModels(local({ normalized: bad })), null, label);
     assert.equal(readLendingRecord({ id: 'dev/2026-11', body: sync({ normalized: bad }) }), null, label);
     const lending = summarizeLending([local({ normalized: bad })], window);
-    assert.deepEqual([lending.byModel.size, lending.friends.size, lending.incomplete, lending.totals.in.totalTokens], [0, 0, false, 0], `${label}：整条跳过，不计额度与 incomplete`);
+    assert.deepEqual([lending.byModel.size, lending.incomplete], [0, false], `${label}：整条跳过，不计 incomplete`);
     assert.equal(usedModels([{ record: 'lending', body: local({ normalized: bad }) }]).size, 0, label);
     const summary = summarize([stateOf(X, { author: A }), lendingOf(X, local({ normalized: bad }))], window);
-    assert.deepEqual([summary.begging.mine.totalTokens, summary.begging.mine.models.length, summary.lending.byModel.size], [0, 0, 0], label);
+    assert.equal(summary.lending.byModel.size, 0, label);
   }
-});
-
-test('非法的本机 lending 记录不屏蔽同设备合法的 coda/token-lending 汇总，也不变成 0 Token 的空来源上榜', () => {
-  const bad = { friends: [PAL], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['m'], quotas: [], incomplete: false, normalized: 'true', rows: [[DAY, 0, 0, 0, 0, 100, 0, 0, 0, 1]] };
-  const window = { from: DAY, to: NOW + 1 };
-  const valid = lendingUsageOf(X, { author: A, sourceId: 'x', rows: [[DAY, 0, 0, 100, 0, 0, 0, 1]], models: ['m'] });
-  const withBoth = summarize([stateOf(X, { author: A }), valid, lendingOf(X, bad)], window);
-  assert.equal(withBoth.begging.mine.totalTokens, 100, '合法的 100 Token 照常入榜，不被非法的本机记录变成 0');
-  assert.deepEqual(withBoth.begging.entries.map(entry => [entry.author, entry.totalTokens]), [[A, 100]]);
-  const onlyBad = summarize([stateOf(X, { author: A }), lendingOf(X, bad)], window);
-  assert.deepEqual([onlyBad.begging.entries.length, onlyBad.charity.entries.length, onlyBad.begging.mine.available, onlyBad.lending.byModel.size], [0, 0, false, 0], '没有别的借用记录：不产生排名条目');
-  const good = summarize([stateOf(X, { author: A }), lendingOf(X, { ...bad, normalized: true })], window);
-  assert.deepEqual(good.begging.entries.map(entry => [entry.author, entry.totalTokens]), [[A, 100]], '同样的记录 normalized 合法就正常');
 });
 
 test('旧价格记录里只有缓存读价的 -free 报价（[0, 0, 2, 0]）不被当成零价丢掉：归并到基础型号，缓存 Token 正常计价；四项全零照旧跳过', () => {

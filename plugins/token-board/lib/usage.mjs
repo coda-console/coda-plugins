@@ -4,6 +4,7 @@
 // 外来数据（好友的 Accord 记录）一律当不可信：数字夹到安全整数、字符串去控制字符并截断，只当展示数据用。
 
 import { aliasModelName, canonicalModelName, modelName } from './price-core.mjs';
+import { SLOT_MS } from './time-window.mjs';
 
 export const BUCKET_MS = 600_000;           // 用量桶宽：UTC 十分钟
 export const DAY_MS = 86_400_000;
@@ -13,7 +14,6 @@ export const DAY_ARCHIVE_KIND = 'coda/token-day';       // 月块日归档（UTC
 export const TODAY_CURVE_KIND = 'coda/token-today';     // 48 小时滚动曲线（30 分钟槽位）
 export const LENDING_SYNC_KIND = 'coda/token-lending';  // 跨好友同步的借用汇总（按模型、不含好友身份与授权；id 同月块日归档）
 export const RESOURCE_USAGE_KIND = 'coda/resource-usage';  // 消费方根签的通用资源消耗记录（只读：不进 SHARED_KINDS，不由本插件发布或撤回）
-export const SLOT_MS = 1_800_000;
 export const FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'reportedTurns'];
 
 // 插件自报桶（`scope: 'app'`）多一个 app：同一十分钟、同身份的不同插件各是一桶。Agent 轮次桶没有 app，键与以前一样。
@@ -538,7 +538,7 @@ export function readMeteredRecord(spec) {
 
 /**
  * 同一 (author, kind, id) 的 `coda/resource-usage` 只留一条：`version` 大的；同 version 按 AIP-01 取 `sig` 十六进制字典序大的；
- * 再读成 `[{ author, read }]`，不合格的记录丢掉。提供机本地回执与好友镜像（可能是同一条，也可能是不同版本）合在一起交进来。
+ * 再读成 `[{ author, version, read }]`，不合格的记录丢掉。提供机本地回执与好友镜像（可能是同一条，也可能是不同版本）合在一起交进来。
  */
 // AIP-01 的先后：version 大的胜；同 version 取 sig 十六进制字典序大的。提供机本地预去重、镜像合并与榜单读取共用这一处。
 export const outranksReceipt = (a, b) => a.version > b.version || (a.version === b.version && String(a.sig ?? '') > String(b.sig ?? ''));
@@ -551,7 +551,7 @@ export function liveReceipts(records) {
     const key = JSON.stringify([record.author, record.kind, record.id]), seen = newest.get(key);
     if (!seen || outranksReceipt(record, seen)) newest.set(key, record);
   }
-  return [...newest.values()].flatMap(record => { const read = readResourceUsageRecord(record); return read ? [{ author: record.author, read }] : []; });
+  return [...newest.values()].flatMap(record => { const read = readResourceUsageRecord(record); return read ? [{ author: record.author, version: record.version, read }] : []; });
 }
 
 // ——— 排行榜 ———
@@ -844,19 +844,20 @@ export function aggregateTodayCurve({ selfAuthor, selfSourceId, excludedSourceId
 
 // ——— 时间范围 ———
 
-export { RANGES, rangeWindow } from './time-window.mjs';
+export { RANGES, SLOT_MS, rangeWindow } from './time-window.mjs';
 
 /**
  * 趋势图的时间桶：`starts` 是各桶的起点（升序），`indexOf(start)` 把一行的 `start` 归入桶（取起点不晚于它的最后一个桶，早于窗口的归入第一个），给 Tally 的 `bucketOf`。
  * 今天：从 `from`（当地零点）起每 SLOT_MS 一桶，到包含 `to - 1` 的那一桶；超限的记录是 60 分钟一槽，按槽起点落进 30 分钟桶。
  * 近 7 天、近 30 天：每个当地日期一桶；日归档的行记在 UTC 零点上，落进它在当地的那一天。
+ * 止于此刻的窗口 `to` 是此刻加 1 毫秒：刚好从此刻开始的桶还没有内容，不放；窗口至少有一个桶。
  */
 export function trendBuckets(range, from, to) {
   const starts = [];
-  if (range === 'today' || range.granularity === 'slot') for (let start = from; start < to; start += SLOT_MS) starts.push(start);
+  if (range === 'today' || range.granularity === 'slot') for (let start = from; start < to - 1 || !starts.length; start += SLOT_MS) starts.push(start);
   else {
     const first = new Date(from);
-    for (let day = 0, start = from; start < to; start = new Date(first.getFullYear(), first.getMonth(), first.getDate() + ++day).getTime()) starts.push(start);
+    for (let day = 0, start = from; start < to - 1 || !starts.length; start = new Date(first.getFullYear(), first.getMonth(), first.getDate() + ++day).getTime()) starts.push(start);
   }
   const indexOf = start => { let low = 0, high = starts.length - 1; while (low < high) { const middle = (low + high + 1) >> 1; if (starts[middle] <= start) low = middle; else high = middle - 1; } return low; };
   return { starts, indexOf };

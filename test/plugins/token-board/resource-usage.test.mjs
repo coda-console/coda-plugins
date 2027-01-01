@@ -117,20 +117,19 @@ test('解析：model 是 i、a、s、u、m 的任意非空子集，只带 u 的�
   }
 });
 
-test('回执只让人上榜、不算分享设备用量：真实好友关了分享、只签了访客回执，照常上消耗榜，但仍计在 unshared 里，借用榜里也不当作「已分享消耗」', () => {
+test('回执只让人上榜、不算分享设备用量：真实好友关了分享、只签了访客回执，照常上消耗榜，但仍计在 unshared 里', () => {
   const lendingMirror = { owner: 'me', location: 'Mac', local: true, id: 'l', version: '1', spec: { record: 'mirror', author: GUEST, kind: 'coda/token-lending', id: 'dev/2026-03', version: 1, body: { v: 1, models: ['gpt-5'], rows: [], incomplete: false } } };
   const base = summarize([state(A, [B, GUEST]), local(receipt(B))], { ...WINDOW, prices: PRICES });
   const friend = person(base, B);
   assert.equal(friend.totalTokens, 1500, 'B 凭已签回执上榜');
   assert.deepEqual([friend.shared, friend.hasReceipts], [false, true]);
   assert.deepEqual([base.board.friends, base.board.unshared], [2, 2], 'B、GUEST 都没分享设备用量：unshared 照旧是 2，没有因为 B 有回执少算一个');
-  assert.deepEqual([base.charity.legacy, base.charity.unshared, base.begging.legacy, base.begging.unshared], [0, 2, 0, 2], '借用榜：B 不是「只分享了消耗」的旧版，和没分享的一样计在 unshared');
-  // 对照：真有设备用量记录的好友才是 shared，在借用榜里是旧版（只分享了消耗、没有借用汇总）。
+  // 对照：真有设备用量记录的好友才是 shared。
   const day = { owner: 'me', location: 'Mac', local: true, id: 'd', version: '1', spec: { record: 'mirror', author: B, kind: 'coda/token-today', id: 'phone', version: 1,
     body: buildTodayBody([{ start: SLOT, agent: 'claude', model: 'opus', input: 10, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 }], { now: NOW }) } };
   const sharing = summarize([state(A, [B, GUEST]), day, local(receipt(B))], { ...WINDOW, prices: PRICES });
-  assert.deepEqual([person(sharing, B).shared, sharing.board.unshared, sharing.charity.legacy, sharing.charity.unshared], [true, 1, 1, 1]);
-  // 访客（非好友）：有回执就上榜，不动好友数、unshared 与借用榜的计数。
+  assert.deepEqual([person(sharing, B).shared, sharing.board.unshared], [true, 1]);
+  // 访客（非好友）：有回执就上榜，不动好友数与 unshared。
   const guestOnly = summarize([state(A, [B]), local(receipt(GUEST)), lendingMirror], { ...WINDOW, prices: PRICES });
   assert.deepEqual([person(guestOnly, GUEST).shared, person(guestOnly, GUEST).hasReceipts, guestOnly.board.friends, guestOnly.board.unshared], [false, true, 1, 1]);
 });

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { identityTitles } from '@coda-console/protocol/accord';
-import { deferred, flush, openPage } from '../view-dom.mjs';
+import { deferred, flush, openPage } from './dom.mjs';
 import { DAY, NOW, X, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
 
 globalThis.codaViewMissing = ['coda-view://lib/v1/accord-name.js'];
