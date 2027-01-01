@@ -71,19 +71,19 @@ async function intentOf(coda, intent, own) {
 }
 
 // 同一交付、同一项目以前的 develop 运行留下的核验：替换运行接着它做窄复核，开过的处理卡不再开。
-// 按标签列只有那个会话最近的一段，不带标签的快照更少，旧成员可能都挤出去了，所以三路一起找：快照；相关会话各列一遍（与交付、这次运行同一根会话的，同一项目的，没有项目的活跃会话）；
-// 调用方从本机分支 canon/<运行 ID> 扫出的 candidates，按 ID 直接读。列出来的是摘要，没有 inputs，逐条读全记录才核对得了 delivery。
-async function priorDevelop(coda, { delivery, excludeRun, candidates = [] }) {
-  const [own, parent] = await Promise.all([excludeRun, delivery].map(id => coda.get({ kind: RUN, id })));
-  if (!own || !parent) throw new Error(`读不到运行 ${own ? delivery : excludeRun}`);
-  const sessions = relatedSessions(await coda.list(THREAD, { scope: 'local' }).catch(() => []), [parent, own]);
-  const listed = [...await coda.list(RUN, { scope: 'local' }), ...(await batched(sessions, s => coda.list(RUN, { scope: 'local', labels: { [`session:${s}`]: 'true' } }))).flat()];
+// runs 是调用方从本仓引用 refs/canon/<交付>/<运行 ID> 读出的运行 ID，只按 ID 读：宿主给这次查询的时间很短，列会话或运行会超时。
+// 哪一条读不到就整个失败：少算一条，可能重开处理卡、重问改过的意图。
+async function priorDevelop(coda, { delivery, excludeRun, runs }) {
+  const own = await coda.get({ kind: RUN, id: excludeRun });
+  if (!own) throw new Error(`读不到运行 ${excludeRun}`);
+  const read = async id => {
+    const no = why => { throw new Error(`读不到以前的运行 ${id}：${why}`); };
+    return await coda.get({ kind: RUN, id }).catch(error => no(error.message)) ?? no('没有这条记录');
+  };
   // 没有仓的运行记录里没有 project：两边都没有不是同一个项目。
-  const isMember = ({ spec }) => isId(spec.project) && spec.project === own.spec.project && spec.plugin === 'canon' && spec.workflow === 'develop';
-  // 成员都在交付开工之后才发起，更早的不用读。
-  const since = Date.parse(parent.status.createdAt), old = ({ status }) => Date.parse(status.createdAt) < since;
-  const ids = [...new Set([...listed.filter(run => isMember(run) && !old(run)).map(({ id }) => id), ...Array.isArray(candidates) ? candidates.filter(isId) : []])].filter(id => id !== excludeRun);
-  const earlier = (await batched(ids, id => coda.get({ kind: RUN, id }).catch(() => null))).filter(found => found && isMember(found) && found.spec.inputs?.delivery === delivery)
+  const isMember = ({ spec }) => isId(spec.project) && spec.project === own.spec.project && spec.plugin === 'canon' && spec.workflow === 'develop' && spec.inputs?.delivery === delivery;
+  const ids = [...new Set(Array.isArray(runs) ? runs.filter(isId) : [])].filter(id => id !== excludeRun);
+  const earlier = (await Promise.all(ids.map(read))).filter(isMember)
     .sort((a, b) => Date.parse(a.status.createdAt) - Date.parse(b.status.createdAt));
   const prior = { verify: null, reworded: [], triaged: false, reworks: 0 };
   for (const found of earlier) {
@@ -95,19 +95,6 @@ async function priorDevelop(coda, { delivery, excludeRun, candidates = [] }) {
     if (state) Object.assign(prior, { verify: state.verify, reworded: state.reworded, reworks: state.reworks });
   }
   return prior;
-}
-// 一批批地问，会话多时不一下子全发出去。
-async function batched(items, ask, size = 16) {
-  const found = [];
-  for (let i = 0; i < items.length; i += size) found.push(...await Promise.all(items.slice(i, i + size).map(ask)));
-  return found;
-}
-// 可能发起过旧成员的会话。threads 是本机全部会话的记录，读不到时只剩两条运行自己的会话。
-function relatedSessions(threads, runs) {
-  const parents = new Map(threads.map(({ id, spec }) => [id, spec.parent?.id])), projects = runs.map(({ spec }) => spec.project).filter(isId), own = runs.map(sessionOf).filter(isId);
-  const top = id => { const seen = new Set(); while (parents.get(id) && !seen.has(id)) { seen.add(id); id = parents.get(id); } return id; };
-  const roots = new Set(own.map(top));
-  return [...new Set([...own, ...threads.filter(({ id, spec, status }) => roots.has(top(id)) || (spec.project ? projects.includes(spec.project) : !status?.archived)).map(({ id }) => id)])];
 }
 // 凭据里的核验状态，写成与步骤写下的一样；只认第 3 代。
 function readyIn(found) {
@@ -221,9 +208,9 @@ export async function activate(coda) {
       return { found: true, id, local, project: spec.project ?? null, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status };
     }),
     // 同一交付、同一项目以前的运行留下的核验状态，给替换运行接着用。
-    coda.self.handle('prior-develop', async ({ delivery, excludeRun, candidates } = {}) => {
+    coda.self.handle('prior-develop', async ({ delivery, excludeRun, runs } = {}) => {
       if (!isId(delivery) || !isId(excludeRun)) throw new Error('需要 delivery 与 excludeRun');
-      return priorDevelop(coda, { delivery, excludeRun, candidates });
+      return priorDevelop(coda, { delivery, excludeRun, runs });
     }),
     // 这次运行的意图从哪来：有所属交付用它此刻公开的；带了多棒 intent 用那次确认的原文（给了却不能用就报错，绝不当作没有）；其余用这次运行自己的需求原文，是不是机主确认的看是不是他本人开工。
     // shared 是这份意图由几棒共用。division 是主 Agent 免确认写给这次交付、这个仓或这一棒的分工，partial 说条目可以不在这次范围。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。

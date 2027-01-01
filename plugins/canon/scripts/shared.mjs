@@ -36,11 +36,13 @@ export function saveAtomic(path, value) {
   renameSync(temporary, path);
 }
 
-// 插件模块（main.mjs）回答的；问不到时 trySelf 给 null，由调用方当作没能确认。
+// 插件模块（main.mjs）回答的；问不到时 trySelf 给 null，由调用方当作没能确认，要写明原因的传 failed。
 export const self = (name, input) => JSON.parse(command('coda', ['self', name, JSON.stringify(input)]));
-export const trySelf = (name, input) => {
+export const trySelf = (name, input, failed) => {
   const done = spawnSync('coda', ['self', name, JSON.stringify(input)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  try { return done.status === 0 ? JSON.parse(done.stdout) : null; } catch { return null; }
+  if (done.status === 0) try { return JSON.parse(done.stdout); } catch { /* 下面按失败报 */ }
+  failed?.(done.error?.message || (done.status === 0 ? '返回的不是 JSON' : done.stderr?.trim().split('\n').at(-1) || `退出码 ${done.status ?? done.signal}`));
+  return null;
 };
 // 这次运行的意图、分工与 /canon 角色名单（main.mjs 的 owner-context）。带的多棒意图不能用、读不到所属交付的意图时这一步失败，原因由只读桥写明。
 export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent });

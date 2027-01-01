@@ -47,6 +47,7 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   const f = setup(t, { answers: [block({ recordOnly: [note] })], policy: true, joiners: [hook('deploy', { default: true }), hook('notes')] });
   const result = await f.go({ report: [f.work({ note: '### 做了什么\n- 做了' }), { choice: 'done', note: REPORT }] });
   assert.equal(result.end, 'done');
+  assert.equal(f.repo.git('for-each-ref', 'refs/canon/'), '', '单仓运行不留引用');
   assert.deepEqual([result.times('report'), result.times('verify'), result.times('triage'), result.times('fix'), result.times('approve')], [2, 1, 0, 0, 0]);
   assert.doesNotMatch(result.cards('report')[0].text, /没有用上/, '没带 report 时不多话');
   assert.match(result.cards('report')[1].text, /没有「### 自报未做与未验」/);
@@ -662,19 +663,30 @@ function record(f, id, result, day) {
       ...result.end && { outputs: { outcome: result.outcome, commit: result.commit, result: result.result } } } }; });
 }
 const inMember = { spec: { inputs: { delivery: DELIVERY }, origin: { by: 'agent', session: 'member' } } };
+// prior-develop 每次收到的运行 ID。
+const priorAsked = f => f.w.calls().filter(call => call.tool === 'coda' && call.args[1] === 'prior-develop').map(call => JSON.parse(call.args[2]).runs);
 
 test('同一交付里换一条运行：接着上一条核验的提交只做窄复核，开过处理卡的不再开第二张，没解的直接进凭据交机主', async t => {
   const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }], counterexamples: [{ ...counter, id: 'C2', title: '又一处' }], items: [lacking(1)] })], runs: { [DELIVERY]: delivering } });
   f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
   const first = handoff(f, '第一版'), one = await f.go({ report: [], triage: [{ choice: 'declined', note: '到不了' }] }, { inputs: { ...first.inputs, report: REPORT } });
   assert.deepEqual([one.end, one.times('triage'), JSON.parse(one.result).triaged, JSON.parse(one.result).reworks, JSON.parse(one.result).numbered], ['delivered', 1, true, 0, { C: 1 }]);
+  // 第一次发起：自己留下引用，没有别的运行就不问，也不打日志。
+  assert.equal(f.repo.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/canon/'), `refs/canon/${DELIVERY}/${RUN} ${first.head}`);
+  assert.deepEqual(priorAsked(f), []);
+  assert.doesNotMatch(f.w.logs.join(''), /以前的核验/);
   record(f, RUN, one, 1);
+  // 别的交付的引用、没有引用的本地分支，都不是这次交付的运行。
+  f.repo.git('update-ref', 'refs/canon/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444', first.head);
+  f.repo.git('branch', 'canon/55555555-5555-4555-8555-555555555555', first.head);
 
   const second = handoff(f, '第二版'), id = another(f, 'second');
   f.w.change(now => { now.runs[id] = { ...now.runs[id], state: 'running', ...inMember, status: { createdAt: '2026-01-02T00:00:00.000Z' } }; });
   const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT }, replay: ['lane'] }), ready = JSON.parse(two.result);
   const { prompt, args } = f.w.read().prompts.at(-1);
   assert.deepEqual([two.end, two.times('verify'), two.times('triage'), f.w.read().prompts.length], ['delivered', 1, 0, 2]);
+  assert.deepEqual(priorAsked(f), [[RUN]]);
+  assert.match(f.w.logs.join(''), new RegExp(`接着提交 ${first.head} 的核验做窄复核。`));
   assert.match(prompt, new RegExp(`这是窄复核[\\s\\S]*git diff ${first.head} ${second.head}[\\s\\S]*\\*\\*C1\\*\\* 旧响应覆盖新状态`));
   assert.doesNotMatch(prompt, /这是首次核验/);
   assert.match(args[args.indexOf('--title') + 1], /^窄复核/);
@@ -687,22 +699,23 @@ test('同一交付里换一条运行：接着上一条核验的提交只做窄�
   f.w.change(now => { now.runs['run-third'] = { ...now.runs['run-third'], state: 'running', ...inMember, status: {} }; });
   const three = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } });
   assert.deepEqual([three.end, three.times('verify'), three.times('triage'), JSON.parse(three.result).openCounterexamples.map(c => c.id)], ['delivered', 0, 0, ['C2']]);
+  assert.deepEqual(priorAsked(f).at(-1), [RUN, id]);
 });
 
-test('机主同意改意图后、走到交出凭据之前就取消：替换运行接着改过的说法，不再问；旧成员在第三个会话、列不出来时靠本机分支找回', async t => {
+test('机主同意改意图后、走到交出凭据之前就取消：替换运行接着改过的说法，不再问；旧成员只有步骤输出、发起会话也不在了，靠它留下的引用找回', async t => {
   const f = setup(t, { answers: [block({ items: [lacking(1)] }), block(), block()], runs: { [DELIVERY]: delivering } });
   f.w.change(now => { Object.assign(now.runs[RUN], inMember); });
   const first = handoff(f, '第一版'), cancelled = await f.go({ report: [], triage: [{ choice: 'reword', note: '第 1 条改成：先支持三种常用型号' }], reword: [{ choice: 'agree' }] }, { inputs: { ...first.inputs, report: REPORT } });
   const old = '0f6f2a58-3a52-4b0e-9b53-6f0f5b6b1c11';
   record(f, RUN, cancelled, 1);
-  f.repo.git('branch', `canon/${old}`, first.head);
+  f.repo.git('update-ref', '-d', `refs/canon/${DELIVERY}/${RUN}`);
+  f.repo.git('update-ref', `refs/canon/${DELIVERY}/${old}`, first.head);
   f.w.change(now => {
     const { [RUN]: run } = now.runs, { outputs: _outputs, ...status } = run.status;
     assert.deepEqual(status.jobs.map(({ job }) => job), ['verified', 'triaged', 'reworded']);
     delete now.runs[RUN];
-    // 没有结束输出，发起它的会话也没有记录；同项目后来又结束了一条，快照里没有它。
+    // 没有结束输出，发起它的会话也没有记录。
     now.runs[old] = { ...run, id: old, state: 'cancelled', spec: { ...run.spec, origin: { session: 'gone' } }, status };
-    now.runs.newer = { found: true, id: 'newer', project: run.project, workflow: 'lint', state: 'succeeded', spec: { origin: { session: 'x' } }, status: {} };
   });
   const second = handoff(f, '第二版'), id = 'run-second';
   mkdirSync(f.w.at(id));
@@ -710,6 +723,7 @@ test('机主同意改意图后、走到交出凭据之前就取消：替换运�
   f.w.change(now => { now.runs[id] = { ...now.runs[old], id, state: 'running', spec: { inputs: { delivery: DELIVERY }, origin: { by: 'agent', session: 'third' } }, status: {} }; });
   const two = await f.go({ report: [] }, { inputs: { ...second.inputs, report: REPORT } }), ready = JSON.parse(two.result), { prompt } = f.w.read().prompts.at(-1);
   assert.match(prompt, /要你回答的条目[\s\S]*1\. 先支持三种常用型号[\s\S]*这是窄复核/);
+  assert.deepEqual(priorAsked(f), [[old]]);
   assert.deepEqual([two.end, two.times('triage'), two.times('reword'), ready.clean, ready.items, ready.reworded.length, ready.triaged], ['delivered', 0, 0, true, [{ id: 1, text: '先支持三种常用型号', was: '五种型号都要支持' }], 1, true]);
 });
 
@@ -725,7 +739,12 @@ test('换运行时上一条干净、没开过处理卡：窄复核发现新问�
   const declined = [{ choice: 'declined', note: '到不了' }];
   await Promise.all([
     (async () => { const { f, run } = await start(), two = await run(declined); assert.deepEqual([two.times('triage'), two.end], [1, 'delivered']); assert.match(f.w.read().prompts.at(-1).prompt, /这是窄复核/); })(),
-    (async () => { const { f, run } = await start({ priorFails: true }), two = await run(declined); assert.equal(two.times('triage'), 1); assert.match(f.w.read().prompts.at(-1).prompt, /这是首次核验/); })(),
+    (async () => {
+      const { f, run } = await start({ priorFails: true }), two = await run(declined);
+      assert.equal(two.times('triage'), 1);
+      assert.match(f.w.read().prompts.at(-1).prompt, /这是首次核验/);
+      assert.match(f.w.logs.join(''), new RegExp(`^没有读到交付 ${DELIVERY} 以前的核验：断网。这次按首次核验处理。$`, 'm'));
+    })(),
     (async () => {
       const { f, run } = await start();
       f.w.change(now => { const { outputs } = now.runs[RUN].status, lost = JSON.parse(outputs.result); outputs.result = JSON.stringify({ ...lost, head: sha('9'), triaged: true }); now.runs[RUN].status.jobs = []; });
