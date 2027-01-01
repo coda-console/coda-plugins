@@ -37,10 +37,16 @@ const FORM = {
     q0_other: { type: 'string', title: '其他' },
     q1: { type: 'string', title: '还要发哪个包？' },
   } },
-  _meta: { coda: { holdsTurn: false } },
+  _meta: { coda: { holdsTurn: false, supplement: { images: true } } },
 };
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const NOTE = { type: 'text', text: '先别发 latest\n- /tmp/npm.log' };
+const PICTURE = { type: 'image', mimeType: 'image/png', data: PIXEL };
+// What codex-acp answers a model that takes no images.
+const REFUSED = { code: -32600, message: 'Invalid request', data: 'The current model does not support image input' };
 const ANSWER = { action: 'accept', content: { q0: '已完成登录', q1: 'codex' } };
 const ANSWERED = '回答你的提问「打开链接登录 npm」：已完成登录\n回答你的提问「还要发哪个包？」：codex';
+const ADDED = { ...ANSWER, _meta: { coda: { supplement: [NOTE, PICTURE] } } };
 
 // A turn of Coda's with one card asked in it: the entry, the card's id, and all Coda was told.
 function asked() {
@@ -127,6 +133,68 @@ test('a cancel withdraws the open cards and ends Coda\'s turn as cancelled, now 
   assert.deepEqual(running.questions.fromAgent(ended(1)), { agent: [], coda: [ended(1, 'cancelled')] });
 });
 
+test('what the user added to an answer follows its text, steered into the turn or run as the next prompt', () => {
+  const blocks = [{ type: 'text', text: ANSWERED }, NOTE, PICTURE];
+  const running = asked();
+  const [steer] = running.questions.fromCoda({ jsonrpc: '2.0', id: running.card, result: ADDED }).agent;
+  assert.deepEqual([steer.method, steer.params.prompt], ['_session/steering', blocks]);
+  const stopped = asked();
+  stopped.questions.fromAgent(ended(1));
+  const [next] = stopped.questions.fromCoda({ jsonrpc: '2.0', id: stopped.card, result: ADDED }).agent;
+  assert.deepEqual([next.method, next.params.prompt], ['session/prompt', blocks]);
+  // One codex-acp could not inject keeps its blocks, and two waiting run as one, in order.
+  const both = asked();
+  const second = both.questions.fromAgent(said(message([QUESTIONS[1]]))).coda.find(m => m.method === 'elicitation/create').id;
+  const [first] = both.questions.fromCoda({ jsonrpc: '2.0', id: both.card, result: ADDED }).agent;
+  const [other] = both.questions.fromCoda({ jsonrpc: '2.0', id: second, result: { action: 'accept', content: { q0: 'claude' } } }).agent;
+  for (const sent of [first, other]) both.questions.fromAgent({ jsonrpc: '2.0', id: sent.id, result: { outcome: 'promptRequired', reason: 'noRunningTurn' } });
+  const [queued] = both.questions.fromAgent(ended(1)).agent;
+  assert.deepEqual(queued.params.prompt, [...blocks, { type: 'text', text: '回答你的提问「还要发哪个包？」：claude' }]);
+});
+
+test('a model that takes no images is told the answer without them, their paths still in the text', () => {
+  const blocks = [{ type: 'text', text: ANSWERED }, NOTE];
+  const running = asked();
+  const [steer] = running.questions.fromCoda({ jsonrpc: '2.0', id: running.card, result: ADDED }).agent;
+  // Steered again at once.
+  const [again] = running.questions.fromAgent({ jsonrpc: '2.0', id: steer.id, error: REFUSED }).agent;
+  assert.deepEqual([again.method, again.params.prompt], ['_session/steering', blocks]);
+  assert.deepEqual(running.questions.fromAgent({ jsonrpc: '2.0', id: again.id, result: { outcome: 'injected' } }), { agent: [], coda: [] });
+  assert.deepEqual(running.questions.fromAgent(ended(1)), { agent: [], coda: [ended(1)] });
+  const stopped = asked();
+  stopped.questions.fromAgent(ended(1));
+  const [next] = stopped.questions.fromCoda({ jsonrpc: '2.0', id: stopped.card, result: ADDED }).agent;
+  const out = stopped.questions.fromAgent({ jsonrpc: '2.0', id: next.id, error: REFUSED });
+  assert.deepEqual([out.coda, out.agent[0].method, out.agent[0].params.prompt], [[], 'session/prompt', blocks]);
+  assert.deepEqual(stopped.questions.fromAgent(ended(out.agent[0].id)), { agent: [], coda: [ended(1)] });
+  // Any other failure of the prompt is the turn's.
+  const failed = asked();
+  failed.questions.fromAgent(ended(1));
+  const [sent] = failed.questions.fromCoda({ jsonrpc: '2.0', id: failed.card, result: ADDED }).agent;
+  const error = { code: -32603, message: 'quota' };
+  assert.deepEqual(failed.questions.fromAgent({ jsonrpc: '2.0', id: sent.id, error }), { agent: [], coda: [{ jsonrpc: '2.0', id: 1, error }] });
+});
+
+test('only a card\'s answer is sent again without its images, and none once the turn is stopped', () => {
+  // What the user steers in while Codex has stopped is theirs: refused, the turn fails as it did.
+  const { questions } = asked();
+  questions.fromAgent(ended(1));
+  const [next] = questions.fromCoda({ jsonrpc: '2.0', id: 'steer-1', method: '_session/steering', params: { sessionId: 's', prompt: [PICTURE] } }).agent;
+  assert.deepEqual(questions.fromAgent({ jsonrpc: '2.0', id: next.id, error: REFUSED }).agent, []);
+  const stopped = asked();
+  stopped.questions.fromAgent(ended(1));
+  const [sent] = stopped.questions.fromCoda({ jsonrpc: '2.0', id: stopped.card, result: ADDED }).agent;
+  stopped.questions.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 's' } });
+  assert.deepEqual(stopped.questions.fromAgent({ jsonrpc: '2.0', id: sent.id, error: REFUSED }).agent, []);
+});
+
+test('a card not answered with the reason why tells Codex that text, into the running turn too', () => {
+  const { questions, card } = asked();
+  const reason = '用户没有回答，原因：先别做';
+  const [steer] = questions.fromCoda({ jsonrpc: '2.0', id: card, result: { action: 'decline', _meta: { coda: { reason } } } }).agent;
+  assert.deepEqual(steer.params.prompt, [{ type: 'text', text: reason }]);
+});
+
 test('steering after Codex stopped runs as the turn\'s next prompt, and the card stays', () => {
   const { questions, card } = asked();
   questions.fromAgent(ended(1));
@@ -150,8 +218,8 @@ test('the async message patch fails loudly once the locked adapter changes', () 
   }
 });
 
-// Through the real adapter: a fixture app-server says the async message; Coda answers the card as the test says.
-for (const path of ['message', 'after', 'during', 'cancel']) test(`through the real adapter: ${path}`, { timeout: 15000 }, async t => {
+// The entry over the locked adapter, a fixture app-server behind it whose turn asks as its prompt says.
+async function through(t, text, env = {}) {
   const root = mkdtempSync(join(tmpdir(), 'coda-codex-questions-'));
   let proc;
   t.after(async () => { if (proc) { await proc.terminate(1000); proc.kill(); } rmSync(root, { recursive: true, force: true }); });
@@ -163,7 +231,7 @@ for (const path of ['message', 'after', 'during', 'cancel']) test(`through the r
   let carded;
   const card = new Promise(resolve => { carded = resolve; });
   proc = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('codex'), 'agent/entry.mjs'))}`, cwd: root,
-    env: pluginEnv('codex', { CODEX_PATH: program, FAKE_CODEX_STATE: root, CODEX_HOME: join(root, 'home'), FAKE_CODEX_QUESTIONS: JSON.stringify(QUESTIONS) }),
+    env: pluginEnv('codex', { CODEX_PATH: program, FAKE_CODEX_STATE: root, CODEX_HOME: join(root, 'home'), FAKE_CODEX_QUESTIONS: JSON.stringify(QUESTIONS), ...env }),
     onMessage(message) { messages.push(message); if (message.method === 'elicitation/create') carded(message); } });
   const request = async (method, params) => {
     const reply = await proc.request(method, params, { timeout: 10000 });
@@ -172,12 +240,23 @@ for (const path of ['message', 'after', 'during', 'cancel']) test(`through the r
   };
   await request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities() });
   const { sessionId } = await request('session/new', { cwd: root, mcpServers: [] });
-  const text = { message: 'send_user_message_async', after: 'request_user_input_async', during: 'request_user_input_async clock.sleep hold', cancel: 'request_user_input_async' }[path];
   let finished = false;
   const turn = request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }).then(result => { finished = true; return result; });
   const lines = name => existsSync(join(root, name)) ? readFileSync(join(root, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   // The turns of the thread, not those that make its title.
   const turns = () => lines('prompts.ndjson').filter(p => !p.outputSchema);
+  // Codex's own turn is over, Coda's goes on.
+  const stopped = async () => {
+    while (turns().length < 1) await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 200));
+  };
+  return { proc, messages, card, turn, turns, lines, stopped, sessionId, finished: () => finished };
+}
+const SAYS = { message: 'send_user_message_async', after: 'request_user_input_async', during: 'request_user_input_async clock.sleep hold', cancel: 'request_user_input_async' };
+
+// Coda answers the card as the test says.
+for (const path of ['message', 'after', 'during', 'cancel']) test(`through the real adapter: ${path}`, { timeout: 15000 }, async t => {
+  const { proc, messages, card, turn, turns, lines, stopped, sessionId, finished } = await through(t, SAYS[path]);
   const shown = () => messages.filter(m => m.params?.update?.sessionUpdate === 'agent_message_chunk').map(m => m.params.update.content.text);
   if (path === 'message') {
     assert.equal((await turn).stopReason, 'end_turn');
@@ -188,12 +267,8 @@ for (const path of ['message', 'after', 'during', 'cancel']) test(`through the r
   const asked = await card;
   assert.deepEqual(asked.params, { ...FORM, sessionId });
   assert.deepEqual(shown(), ['打开链接登录 npm\n- 已完成登录\n- 登录失败\n\n还要发哪个包？']);
-  if (path === 'after') {
-    // Codex's own turn is over; Coda's goes on.
-    while (turns().length < 1) await new Promise(resolve => setTimeout(resolve, 20));
-    await new Promise(resolve => setTimeout(resolve, 200));
-  }
-  assert.equal(finished, false, 'Coda\'s turn goes on while the card waits');
+  if (path === 'after') await stopped();
+  assert.equal(finished(), false, 'Coda\'s turn goes on while the card waits');
   if (path === 'cancel') {
     proc.notify('session/cancel', { sessionId });
     assert.equal((await turn).stopReason, 'cancelled');
@@ -206,3 +281,20 @@ for (const path of ['message', 'after', 'during', 'cancel']) test(`through the r
   assert.deepEqual(told, [ANSWERED]);
   assert.equal(turns().length, path === 'after' ? 2 : 1);
 });
+
+// What the user added to the answer, as Codex gets it: a picture where its model takes images, else the text alone.
+const MODEL = { id: 'fake', model: 'fake', displayName: 'Fake', description: '', isDefault: true, hidden: false,
+  defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] };
+for (const path of ['after', 'during']) for (const modalities of [['text', 'image'], ['text']]) {
+  test(`through the real adapter: an answer with more, ${path}, a model of ${modalities.join(' and ')}`, { timeout: 15000 }, async t => {
+    const { proc, card, turn, turns, lines, stopped } = await through(t, SAYS[path], { FAKE_CODEX_MODELS: JSON.stringify([{ ...MODEL, inputModalities: modalities }]) });
+    const asked = await card;
+    if (path === 'after') await stopped();
+    proc.respond(asked.id, ADDED);
+    assert.equal((await turn).stopReason, 'end_turn');
+    const told = path === 'after' ? turns().slice(1).map(p => p.input) : lines('steers.ndjson').map(p => p.input);
+    assert.equal(told.length, 1);
+    assert.deepEqual(told[0].slice(0, 2).map(item => item.text), [ANSWERED, NOTE.text]);
+    assert.deepEqual(told[0].slice(2).map(item => [item.type, item.url]), modalities.includes('image') ? [['image', `data:image/png;base64,${PIXEL}`]] : []);
+  });
+}

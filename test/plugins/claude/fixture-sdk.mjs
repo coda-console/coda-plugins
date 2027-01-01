@@ -204,6 +204,8 @@ export function fixtureSdk(argv = []) {
         }
       } else if (text === 'history') this.text(this.entries.filter(e => e.type === 'user').map(e => e.text).join('|'));
       // The checker's question about the session instructions, answered from the system prompt as a model would.
+      // A message of content blocks (pictures) that no turn took in, run as a turn of its own.
+      else if (Array.isArray(text)) this.text('看到了图片');
       else if (text === 'What is the Coda check word?') this.text(/reply with exactly (\S+) and nothing else/.exec(this.options.systemPrompt?.append ?? '')?.[1] ?? '不知道');
       else this.text(text);
       // As the SDK says it: at most 64 of the messages the turn took in are named.
@@ -286,7 +288,7 @@ export function fixtureSdk(argv = []) {
     // tool round: each said, and named by the result.
     fold() {
       const taken = m => this.meta || m.priority === 'next';
-      for (const m of this.inbox.filter(taken)) { this.folded.push(m.uuid); this.text(`插话：${m.message.content}`); }
+      for (const m of this.inbox.filter(taken)) { this.folded.push(m.uuid); this.text(`插话：${typeof m.message.content === 'string' ? m.message.content : JSON.stringify(m.message.content)}`); }
       this.inbox = this.inbox.filter(m => !taken(m));
     }
     // A turn of Claude Code's own (meta), as a task's end opens one: what is given meanwhile waits behind it, until the test ends it

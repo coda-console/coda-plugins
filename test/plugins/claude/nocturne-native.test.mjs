@@ -239,6 +239,27 @@ test('Claude\'s questions and its plan are asked in Nocturne; an approved plan g
   assert.equal(c.session.current.mode, 'bypassPermissions');
 });
 
+test('lent, the text added to an answer is its question\'s note and the pictures go into the turn that asked, which ends with them taken', async t => {
+  const data = 'iVBORw0KGgo=';
+  const c = await setup(t, { answer: () => ({ action: 'accept', content: { q0: 'A' }, _meta: { coda: { supplement: [
+    { type: 'text', text: '看这张\n- /lent/alias.png' }, { type: 'image', mimeType: 'image/png', data }] } } }) });
+  await c.initialize();
+  await c.open();
+  const prompt = c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: 'manual' }] });
+  while (!c.query.received.length) await delay(2, undefined, { signal: t.signal });
+  const answer = await c.ask('AskUserQuestion', { questions: [{ question: '选一个', options: [{ label: 'A' }, { label: 'B' }], multiSelect: false }] });
+  assert.deepEqual(c.cards[0].params._meta, { coda: { supplement: { images: true } } });
+  assert.deepEqual(answer.updatedInput.annotations, { 选一个: { notes: '看这张\n- /lent/alias.png' } });
+  while (c.query.received.length < 2) await delay(2, undefined, { signal: t.signal });
+  const [asked, sent] = c.query.received;
+  assert.equal(sent.priority, 'next');
+  assert.equal(sent.message.content.at(-1).source.data, data);
+  // The result of its turn names both: the prompt is answered, nothing of it left to take.
+  c.query.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', user_message_uuids: [asked.uuid, sent.uuid], usage: {} });
+  assert.deepEqual((await prompt).result, { stopReason: 'end_turn' });
+  assert.equal(c.session.steering.size, 0);
+});
+
 const { SHELL: guestShell, CLAUDE_CODE_SHELL_PREFIX: prefix } = claudeDescriptor({ command: '/sdk/claude', args: [], env: { ANTHROPIC_API_KEY: 'k', SHELL: '/bin/zsh', CLAUDE_CODE_SHELL_PREFIX: '/lender/own' } }, '/home', { linux: false }).harness.env;
 const quote = text => `'${text.replaceAll("'", `'"'"'`)}'`;
 // As Claude Code 2.1.354 puts a command after the prefix: split at its last ` -`, the first part one word, the command one argument.

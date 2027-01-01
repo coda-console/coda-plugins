@@ -6,7 +6,16 @@ import { randomUUID } from 'node:crypto';
 // so the question stays required and this is one of its choices.
 export const OTHER = 'coda:other';
 
-export function questionForm({ sessionId, toolCallId, input }) {
+// What the user added to an answer (`_meta.coda.supplement`, ACP content blocks): its text and its pictures.
+function supplement(response) {
+  const blocks = response._meta?.coda?.supplement;
+  const of = type => Array.isArray(blocks) ? blocks.filter(block => block?.type === type) : [];
+  return { note: of('text').map(block => block.text).join('\n').trim(), images: of('image') };
+}
+
+// `attach`: takes the pictures of an answer into the turn that asks; without one the form takes text alone, which goes in the
+// note of the last question, the one place of the tool's input Claude Code tells the model beside the answers.
+export function questionForm({ sessionId, toolCallId, input, attach }) {
   const questions = Array.isArray(input?.questions) ? input.questions : [];
   const properties = {};
   questions.forEach((q, i) => {
@@ -17,6 +26,7 @@ export function questionForm({ sessionId, toolCallId, input }) {
     properties[`q${i}_other`] = { type: 'string', title: '其他' };
   });
   const params = { sessionId, ...(toolCallId ? { toolCallId } : {}), mode: 'form', message: 'Claude 需要你的回答',
+    _meta: { coda: { supplement: attach ? { images: true } : {} } },
     requestedSchema: { type: 'object', properties, required: questions.map((_, i) => `q${i}`) } };
   const answer = response => {
     if (response?.action !== 'accept') {
@@ -25,11 +35,16 @@ export function questionForm({ sessionId, toolCallId, input }) {
       return { behavior: 'deny', message: typeof reason === 'string' && reason.trim() ? reason : '用户取消了问答' };
     }
     const content = response.content ?? {};
-    return { behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(questions.map((q, i) => {
+    const answers = Object.fromEntries(questions.map((q, i) => {
       const other = String(content[`q${i}_other`] ?? '').trim() || '其他', pick = value => value === OTHER ? other : value;
       const value = content[`q${i}`];
       return [q.question, Array.isArray(value) ? value.map(pick).join(', ') : pick(value)];
-    })) } };
+    }));
+    const { note, images } = supplement(response), last = questions.at(-1)?.question;
+    if (images.length) attach?.(images);
+    const annotations = note && last !== undefined ? { ...input.annotations, [last]: { ...input.annotations?.[last],
+      notes: questions.length > 1 ? `对整张卡的补充（不只这一题）：${note}` : note } } : null;
+    return { behavior: 'allow', updatedInput: { ...input, answers, ...(annotations && { annotations }) } };
   };
   return { params, answer };
 }
