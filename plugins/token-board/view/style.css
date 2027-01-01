@@ -25,6 +25,7 @@ h2 { display: flex; align-items: baseline; justify-content: space-between; margi
 
 .card { padding: 12px 8px 8px; border-radius: var(--coda-radius-card, 12px); background: var(--coda-secondary-background, rgba(120, 120, 128, .08)); }
 .unpriced { margin-top: 12px; font-size: .85em; color: var(--coda-secondary, #6e6e73); }
+.unpriced + .unpriced { margin-top: 4px; }
 .models b { font-weight: 600; color: var(--coda-foreground, #1d1d1f); }
 .stack { display: flex; height: 8px; margin: 14px 0 10px; border-radius: 4px; overflow: hidden; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
 .stack span { display: block; height: 100%; }

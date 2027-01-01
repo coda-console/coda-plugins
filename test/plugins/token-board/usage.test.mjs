@@ -1056,4 +1056,13 @@ test('本机记账：按（UTC 日, 人）打包，机主（person 空或是机�
   assert.equal(readMeteredRecord({ body: { ...bodies[0].body, provider: 'a/b' } }), null);
   assert.equal(readMeteredRecord({ body: { ...bodies[0].body, day: '2026-02-30' } }), null);
   assert.deepEqual(readMeteredRecord({ body: { ...bodies[0].body, items: [{ app: 'x', agent: 'y', model: { m: 'm' }, slots: [[DAY0, 1, 0, 0, 0, 0, 0]] }, { app: 'x', model: { m: 'm' }, slots: [[DAY0 + DAY_MS, 1, 0, 0, 0, 0, 0]] }] } }).items, []);
+  // 好友用的（record: 'friend-use'）既没有应用也没有 Agent，折叠后也一样；本机记账里这样的一项不合格。
+  const friend = Array.from({ length: 30 }, (_, i) => ({ ...app(DAY0, 100 + i, B, '', `model-${i}`), app: undefined }));
+  for (const maxBytes of [undefined, 300]) {
+    const [{ body }] = buildMeteredBodies(friend, { provider: 'mac', maxBytes });
+    assert.equal(sum(body), friend.reduce((total, row) => total + row.input, 0));
+    assert.ok(body.items.every(item => !('app' in item) && !('agent' in item)));
+    assert.equal(readMeteredRecord({ record: 'friend-use', body }).items.length, body.items.length);
+    assert.deepEqual(readMeteredRecord({ record: 'metered', body: structuredClone(body) }).items, []);
+  }
 });

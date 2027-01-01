@@ -7,9 +7,9 @@
 // 不伪造对端；版本较旧、预算省略等没有对端明细的，写明原因，不猜。本机已确认方向、对端没确认的借用（格子的好友为空串）写「借入（对端未确认）」，不当作自用，也不记到任何好友名下。
 // 页面没有分享开关（用量默认向好友公开），最下面只写要人处理的提示；金额由各台的价格记录经 mergePrices 合成价格表后交给 summarize 折算。模型名等外来文字只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 import { DIMENSIONS, DRILL_ORDER, curvePoints, dimensionLabel, queryCube, removeFilter, sliceFacts, totals } from '../lib/cube.mjs';
-import { summarize, withLive } from '../lib/merge.mjs';
+import { UNSIGNED, summarize, withLive } from '../lib/merge.mjs';
 import { mergePrices } from '../lib/prices.mjs';
-import { cleanText } from '../lib/usage.mjs';
+import { cleanText, unreported } from '../lib/usage.mjs';
 import { RANGES, SLOT_MS, canShiftForward, midnight, relative, resolveWindow, shiftWindow } from '../lib/time-window.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { create, draw, h, patch, s, widget } from './dom.mjs';
@@ -53,6 +53,10 @@ function money(n) {
 const approx = n => `≈ ${money(n)}`;
 // 金额：全部查得到价写「≈ $x」，全部查不到写「未计价」，部分查不到写「≈ $x · <Token> 未计价」（榜单行与借用行同一种写法）。
 const worthOf = c => (!c.unpricedTokens ? approx(c.cost) : c.unpricedTokens >= c.totalTokens ? '未计价' : `${approx(c.cost)} · ${tokens(c.unpricedTokens)} 未计价`);
+// 一行 Token 是 0、又有没报用量的回合：用了多少不知道，不写「0」和「$0」。
+const SILENT = '没报用量';
+const silent = c => !c.totalTokens && unreported(c) > 0;
+const turnsOf = c => `${count(c.turns)} 回合${unreported(c) > 0 ? `（${count(unreported(c))} 个没报用量）` : ''}`;
 const hasPrice = model => Object.hasOwn(prices, model);
 const clock = at => { const d = new Date(at); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 
@@ -229,7 +233,7 @@ function light(key) {
   render();
 }
 
-function exploration({ cube, board: ranking, mine }) {
+function exploration({ cube, board: ranking, mine, friendUse }) {
   const members = [...cube.members], own = members.filter(([, m]) => m.self);
   if (!initialized && members.length) {
     initialized = true;
@@ -265,6 +269,7 @@ function exploration({ cube, board: ranking, mine }) {
     navigate(next.filters, next.groupBy);
   } }, `› ${DIMENSIONS[f.dim].label}: ${title(f)} ×`)), h('span', { class: 'spacer' }), action);
   const header = h('section', {}, crumbs,
+    selected('agent') === UNSIGNED ? h('p', { class: 'hint secondary' }, UNSIGNED_NOTE) : null,
     empty ? h('p', { class: 'empty' }, `${rangeLabel()}没有用量`) : null,
     lending.incomplete ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
   const dimensions = h('div', { class: 'choices dims' }, DRILL_ORDER.filter(dim => q.availableDims[dim]).map(dim =>
@@ -276,21 +281,22 @@ function exploration({ cube, board: ranking, mine }) {
     if (accent) usedAccent = true;
     const color = row.dashed ? cssColor(['tertiary', '#8e8e93']) : accent ? cssColor(['accent', '#0a84ff']) : seriesColor(colorIndex++);
     const name = row.dashed ? `其他（${row.otherCount}）` : me ? '我' : labelOf(groupBy, row.key, row.label);
-    return { ...row, name, color, author: me ? null : row.author, points: curvePoints(q, row) };
+    return { ...row, name, color, silent: silentIn(q, row), author: me ? null : row.author, points: curvePoints(q, row) };
   });
   const plot = empty ? null : h('section', {}, h('h2', {}, rangeLabel() + modes[mode]), h('div', { class: 'card' }, dimensions,
     h('div', { class: 'tools' }, controls(modes, mode, key => mode = key), controls(metrics, metric, key => metric = key)),
     summary.dayOnly && h('div', { class: 'secondary' }, '超过 48 小时仅保留按 UTC 日汇总'),
     q.metricUnsupported ? h('p', { class: 'empty' }, `回合不支持按 Token 构成拆分，共 ${count(total.turns)} 个回合`) : trendPlot(q, lines),
     !q.metricUnsupported && h('div', { class: 'chips' }, lines.map(line => choice([dot(line.color), line.name], highlight === line.key, () => light(line.key)))),
-    unpriced(total)));
+    unpriced(total), unheard(q)));
 
   const detail = usageDetail(cube, mine, personData, person, model);
   const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
     ? h('section', {}, mineTitle(mine.machines.map(shown)), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
+  const shared = friendUse.length && (filters.length ? filters.length === 1 && member?.self : groupBy === 'person') ? friendSection(friendUse) : null;
   const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
   const list = (!empty || !filters.length || q.rows.some(row => row.running)) && (q.rows.length || ranking.unshared) ? usageList(q, lines, ranking, noPeers) : null;
-  return [header, plot, list, detail, local, noPeers ? noFriends() : null];
+  return [header, plot, list, detail, local, shared, noPeers ? noFriends() : null];
 }
 
 // 一栏左下角那一格：接着实时的写几个会话在跑，没有的写这个人（或这一项所属的人）的数据有多新。
@@ -302,14 +308,18 @@ function statusOf({ running, val, updatedAt }, color) {
   return h('span', { class: 'fresh' }, minutes < 1 ? '刚刚更新' : minutes < 60 ? `${minutes} 分钟前更新` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前更新` : `${Math.floor(minutes / 1440)} 天前更新`);
 }
 // 右上角的主指标：窗口包含此刻时 Token 写完整数字、逐位滚动，别的用缩写。
-const amountOf = row => (metric === 'tokens' && to > now ? rolling(count(row.val)) : format(row.val));
+const amountOf = (row, mute) => (mute && metric !== 'turns' ? SILENT : metric === 'tokens' && to > now ? rolling(count(row.val)) : format(row.val));
 // 右下角的次要信息。有一部分查不到价的，窄屏不写那一部分（卡片底部写着总数），免得挤掉别的字。
-function noteOf(row, canDrill) {
+function noteOf(row, canDrill, mute) {
   const worth = row.unpricedTokens && row.unpricedTokens < row.totalTokens ? [approx(row.cost), h('span', { class: 'extra' }, ` · ${tokens(row.unpricedTokens)} 未计价`)] : worthOf(row);
   const turns = `${count(row.turns)} 回合`;
+  if (mute) return !canDrill ? null : metric === 'turns' ? SILENT : turns;
   if (!canDrill) return metric === 'tokens' ? worth : `${tokens(row.totalTokens)} Token`;
   return metric === 'tokens' ? [worth, ` · ${turns}`] : [`${tokens(row.totalTokens)} Token · `, metric === 'cost' ? turns : worth];
 }
+
+// 构成那一层分不出回合，看整个范围报没报。
+const silentIn = (q, row) => silent(q.canDrill ? row : q.summary);
 
 // 榜单：一项一栏，上下两行；人、型号、应用、设备、构成都是同一种栏。
 function usageList(q, lines, ranking, noPeers) {
@@ -324,15 +334,15 @@ function usageList(q, lines, ranking, noPeers) {
       pinned = pinned.includes(row.key) ? pinned.filter(k => k !== row.key) : [...pinned, row.key];
       render();
     } }, pinned.includes(row.key) ? '移回其他' : '拉进曲线') : null;
-    const label = people ? nameOf(row.author, row.label) : labelOf(groupBy, row.key, row.label);
+    const label = people ? nameOf(row.author, row.label) : labelOf(groupBy, row.key, row.label), mute = silentIn(q, row);
     const ledger = people ? ranking.entries.find(e => e.author === row.author)?.ledger : null;
     return h('div', { key: row.key, class: `row${row.self ? ' me' : ''}${row.running ? ' on' : ''}` },
       h('button', { class: 'drill', disabled: q.metricUnsupported, onclick: row.nextDim ? drill : () => light(row.key) },
         h('span', { class: 'rank num', style: { background: q.metricUnsupported ? '' : `color-mix(in srgb, ${color} 24%, transparent)` } }, String(i + 1), row.running ? h('i', { class: 'ring', style: { borderColor: color } }) : null),
         h('span', { class: 'cells' },
           h('span', { class: 'upper' }, h('span', { class: 'name' }, h('span', { class: 'truncate' }, label), row.self && row.author ? h('span', { class: 'tag' }, '我') : null, ledgerTag(ledger)),
-            h('span', { class: 'amt num' }, q.metricUnsupported ? '—' : amountOf(row))),
-          h('span', { class: 'lower' }, h('span', { class: 'live num' }, statusOf(row, color)), h('span', { class: 'sub num' }, q.metricUnsupported ? null : noteOf(row, q.canDrill)))),
+            h('span', { class: 'amt num' }, q.metricUnsupported ? '—' : amountOf(row, mute))),
+          h('span', { class: 'lower' }, h('span', { class: 'live num' }, statusOf(row, color)), h('span', { class: 'sub num' }, q.metricUnsupported ? null : noteOf(row, q.canDrill, mute)))),
         h('span', { class: row.nextDim ? 'chev' : 'chev none', 'aria-hidden': 'true' })), pin);
   };
   return h('section', { key: JSON.stringify([filters, groupBy]) }, h('h2', {}, people && !noPeers ? '好友榜' : DIMENSIONS[groupBy].label, people && !noPeers ? addButton() : null),
@@ -449,7 +459,7 @@ function trendPlot({ starts, ends }, lines) {
   const tip = at !== null && h('div', { class: 'tip', style: { left: `${(x(spots[at]) / W) * 100}%`, transform: probe > 0.5 ? 'translateX(calc(-100% - 8px))' : 'translateX(8px)' } },
     h('div', { class: 'tip-time secondary num' }, cum ? asOf(ends[at]) : span(at)),
     lines.map(line => [line, valueAt(line, at)]).sort((a, b) => b[1] - a[1]).map(([line, v]) => h('div', { key: line.key, class: 'tip-row' }, dot(line.color), h('span', { class: 'truncate' }, nameOf(line.author, line.name)),
-      cum && line.until !== null && ends[at] - line.until >= 60_000 ? h('span', { class: 'tip-until secondary num' }, `到 ${midnight(line.until) === midnight(ends[at] - 1) ? clock(line.until) : monthDay(line.until)}`) : null, h('b', { class: 'num' }, format(v)))),
+      cum && line.until !== null && ends[at] - line.until >= 60_000 ? h('span', { class: 'tip-until secondary num' }, `到 ${midnight(line.until) === midnight(ends[at] - 1) ? clock(line.until) : monthDay(line.until)}`) : null, h('b', { class: 'num' }, line.silent && metric !== 'turns' ? SILENT : format(v)))),
     h('div', { class: 'tip-sum num' }, `小计 ${format(lines.reduce((sum, line) => sum + valueAt(line, at), 0))}`));
 
   return h('div', { class: 'plot' },
@@ -468,6 +478,12 @@ function unpriced(total) {
   return h('div', { class: 'unpriced' }, `另有 ${tokens(total.unpricedTokens)} 的型号查不到公开价格，没算进金额（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）`);
 }
 
+// 没报用量的回合不当成用了 0：写出个数和最多两个应用名（折叠占位的 `_` 不是应用）。
+function unheard({ summary: total, unreported: apps }) {
+  const names = apps.filter(([name]) => name !== '_').map(([name, n]) => `${shown(name)} ${count(n)}`);
+  return unreported(total) > 0 ? h('div', { class: 'unpriced' }, `有 ${count(unreported(total))} 个回合没报用量，实际用得更多${names.length ? `（${names.slice(0, 2).join('、')}${names.length > 2 ? '…' : ''}）` : ''}`) : null;
+}
+
 function stack(c) {
   if (!c.totalTokens) return null;
   return h('div', { class: 'stack' }, PARTS.map(([key]) => h('span', { class: `c-${key}`, style: { width: `${(c[key] / c.totalTokens) * 100}%` } })));
@@ -481,14 +497,14 @@ const legend = c => h('div', { class: 'legend' }, PARTS.map(([key, label]) => h(
 const hasItems = m => m.items.length > 1 || m.items.some(item => (item.asked ?? m.model) !== m.model || (item.api && item.api !== m.model));
 // 型号名、asked、Agent、机器名是身份或外来文字，原样存取；清洗只在显示时做。
 const shown = text => cleanText(text, 200) ?? '?';
-// 占位型号 `unknown`（没报出型号）：0 Token 的占位行（失败、取消、运行中的借用没报用量产生）不显示；有 Token 时显示「未知型号」，不露原始英文，也不在明细顶部重复写完整型号名。
+// 占位型号 `unknown`（没报出型号）：报了 0 Token 的、运行中的借用留下的占位行不显示；有 Token 或有没报用量的回合时显示「未知型号」，不露原始英文，也不在明细顶部重复写完整型号名。
 const UNKNOWN_MODEL = 'unknown', UNKNOWN_LABEL = '未知型号';
 const modelLabel = name => (name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(shortModel(name)));
 const fullModel = name => (name !== UNKNOWN_MODEL && shortModel(name) !== name ? h('div', { class: 'mid secondary selectable' }, shown(name)) : null);
-const visibleModels = models => (models ?? []).filter(m => !(m.model === UNKNOWN_MODEL && !(m.totalTokens > 0)));
+const visibleModels = models => (models ?? []).filter(m => !(m.model === UNKNOWN_MODEL && !(m.totalTokens > 0) && !silent(m)));
 const percent = value => (value === 0 ? '0%' : value < 0.1 ? '<0.1%' : `${value.toFixed(1)}%`);
 const worth = (c, priced) => (priced ? approx(c.cost) : '未计价');
-const usedBy = (c, priced) => `${tokens(c.totalTokens)} · ${worth(c, priced)} · ${count(c.turns)} 回合`;
+const usedBy = (c, priced) => `${silent(c) ? SILENT : `${tokens(c.totalTokens)} · ${worth(c, priced)}`} · ${count(c.turns)} 回合`;
 const section = (title, rows, priced) => h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, title), h('ul', { class: 'items' }, rows.map(([name, note, c]) => h('li', { class: 'bar-line' },
   h('span', { class: 'truncate' }, name), note ? h('span', { class: 'secondary truncate' }, note) : null, h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, usedBy(c, priced))))));
 // 型号明细的 Agent 一节：借用的部分从它所在的 Agent 行里拆出来单独成行，两行合计等于原来的小计。
@@ -505,6 +521,8 @@ function splitAgents(agents, cells) {
     if (!from) { rest.push(cell); continue; }
     for (const field of SPLIT) from.row[field] = (from.row[field] ?? 0) - (cell[field] ?? 0);
     from.row.cost = (from.row.cost ?? 0) - cell.cost;
+    // 有 Token 的借用格子，它的回合都报过；分不清的不扣，宁可少说也不编出「没报」。
+    from.row.reportedTurns = Math.min(from.row.turns, Math.max(0, (from.row.reportedTurns ?? from.row.turns) - (cell.totalTokens ? cell.turns : 0)));
     from.taken.push(cell);
   }
   return { groups, rest };
@@ -514,12 +532,12 @@ const isLocal = scope => scope === 'local' || (selves.size === 1 && selves.has(s
 const cellsOf = (model, test) => (lending?.byModel.get(model) ?? []).filter(test);
 function modelDetail(m, total, scope) {
   const cacheBase = m.input + m.cacheRead + m.cacheWrite;
-  const priced = hasPrice(m.model), facts = [worth(m, priced), `${count(m.turns)} 回合`, total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
+  const priced = hasPrice(m.model), mute = silent(m), facts = [mute ? null : worth(m, priced), turnsOf(m), !mute && total > 0 ? `占 ${percent((m.totalTokens / total) * 100)}` : null, m.cacheRead > 0 && cacheBase > 0 ? `缓存命中 ${percent((m.cacheRead / cacheBase) * 100)}` : null].filter(Boolean);
   const agents = (m.agents ?? []).filter(a => a.agent != null && a.agent !== '_');
   const direct = m.items.some(item => item.api);
   return h('div', { class: 'mdetail' },
     fullModel(m.model),
-    h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), legend(m),
+    h('div', { class: 'facts secondary num' }, facts.join(' · ')), stack(m), mute ? null : legend(m),
     ...(scope ? borrowParts(m, agents, scope, priced) : []),
     m.machines?.length > 1 ? section('设备', m.machines.map(x => [shown(x.machine), null, x]), priced) : null,
     hasItems(m) ? section('请求来源', m.items.map(item => { const name = item.asked ?? m.model; return [name === UNKNOWN_MODEL ? UNKNOWN_LABEL : shown(name), item.api ? (item.api !== name ? shown(item.api) : null) : direct ? '直连' : null, item]; }), priced) : null);
@@ -546,10 +564,10 @@ function modelList(all, total, scope, limit) {
   if (!models.length && !extra.length) return null;
   const rows = models.slice(0, limit).map(m => {
     const key = JSON.stringify([scope, 'model', m.model]), open = expanded.has(key);
-    const width = `${total ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
+    const width = `${total && !silent(m) ? Math.max(1, Math.round((m.totalTokens / total) * 100)) : 0}%`;
     return h('li', { key: m.model },
       h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价'), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, h('span', { style: { width } }))),
+        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, silent(m) ? SILENT : [`${tokens(m.totalTokens)} · `, hasPrice(m.model) ? h('b', {}, money(m.cost)) : '未计价']), h('span', { class: 'chev', 'aria-hidden': 'true' })), h('div', { class: 'bar' }, h('span', { style: { width } }))),
       open ? modelDetail(m, total, scope) : null);
   });
   return h('ul', { class: 'models' }, rows, extra.map(name => borrowedOnlyRow(name, scope)), models.length > limit ? h('button', { class: 'more', onclick: () => { showAll = true; render(); } }, `展开全部 ${models.length} 个型号`) : null);
@@ -652,18 +670,25 @@ const ledgerNote = ledger => (ledger ? h('p', { class: 'hint' }, `本机已记�
 
 // 消耗榜展开人物后，型号列表下面按应用列出带应用标签的消耗（回执里的 `app`，名字取本机插件的显示名、没有就是原应用 ID），点开是分型号的 Token 与金额；
 // 没有应用标签的普通消耗（空 `app`）不列，别的展示不变。名字与型号名都经文本节点渲染。
+const UNSIGNED_NOTE = '走模型服务时没带 Coda 给的 Key';
+// 一个名字一行：Token 与金额，点开先写 `note`，再分型号。
+function usedRow(key, name, c, note) {
+  const open = expanded.has(key);
+  return h('li', { key },
+    h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
+      h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, name), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(c.totalTokens)} · ${worthOf(c)}`), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
+    open ? h('ul', { class: 'items app-models' }, note ? h('li', { class: 'secondary' }, note) : null, visibleModels(c.models).map(m => h('li', { class: 'bar-line' },
+      h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · ${worth(m, hasPrice(m.model))}`)))) : null);
+}
 function appSection(apps, author) {
   const named = (apps ?? []).filter(app => app.app !== '');
   if (!named.length) return null;
-  return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, '应用'), h('ul', { class: 'items apps' }, named.map(app => {
-    const key = JSON.stringify([author, 'app', app.app]), open = expanded.has(key);
-    return h('li', { key: app.app },
-      h('button', { class: 'bar-head', 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(key); else expanded.add(key); render(); } },
-        h('div', { class: 'bar-line' }, h('span', { class: 'truncate' }, shown(app.name)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(app.totalTokens)} · ${worthOf(app)}`), h('span', { class: 'chev', 'aria-hidden': 'true' }))),
-      open ? h('ul', { class: 'items app-models' }, visibleModels(app.models).map(m => h('li', { class: 'bar-line' },
-        h('span', { class: 'truncate' }, modelLabel(m.model)), h('span', { class: 'spacer' }), h('span', { class: 'num secondary' }, `${tokens(m.totalTokens)} · ${worth(m, hasPrice(m.model))}`)))) : null);
-  })));
+  return h('div', { class: 'sect' }, h('div', { class: 'sect-title' }, '应用'), h('ul', { class: 'items apps' },
+    named.map(app => usedRow(JSON.stringify([author, 'app', app.app]), shown(app.name), app, app.name === UNSIGNED ? UNSIGNED_NOTE : null))));
 }
+// 好友用了我分享的模型服务：只在首页和「我」那一页单列（榜上只有我时页面直接开在后者），不进排名与任何合计。
+const friendSection = list => h('section', {}, h('h2', {}, '好友用了我的模型', h('span', {}, '不算进排名')),
+  h('ul', { class: 'models' }, list.map(one => usedRow(JSON.stringify([one.author, 'friend-use']), friendName(one.author), one))));
 
 // 页面最下面只写要人处理的提示（读不到记录、打不开好友页、证书过期、同步出错），没有就什么都不画；
 // 空间里还没升级的旧机可能关着分享、留着没撤完的记录，它们写出的状态也照旧提示。

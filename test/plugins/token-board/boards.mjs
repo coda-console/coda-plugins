@@ -48,3 +48,8 @@ export const pluginsOf = (machine, names) => entry(machine, { record: 'plugins',
 // 一台的本机记账（访客的 Agent 轮次与插件自报桶，buildMeteredBodies 造）：owner 是这台的机主身份，author 是写它时的本机作者。
 export const meteredOf = (machine, { author = null, sourceId, owner = author, buckets }) =>
   buildMeteredBodies(buckets, { provider: sourceId, owner }).map(({ body }) => entry(machine, { record: 'metered', author, sourceId, body }));
+
+// 一台上好友用了分享出去的模型服务（buckets 的 scope: 'friend'，没有应用也没有 Agent）。
+export const friendBucket = (person, start, input, over = {}) => ({ start, person, agent: '', service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', served: null, input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0, ...over });
+export const friendUseOf = (machine, { author = null, sourceId, buckets }) =>
+  buildMeteredBodies(buckets, { provider: sourceId }).map(({ body }) => entry(machine, { record: 'friend-use', author, sourceId, body }));

@@ -5,7 +5,7 @@ import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
 import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorDay, mirrorLending, mirrorOf, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, friendBucket, friendUseOf, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorDay, mirrorLending, mirrorOf, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
 
 const WINDOW = { from: DAY, to: NOW + 1 };
 const inputOf = (summary, author) => summary.board.entries.find(entry => entry.author === author)?.input;
@@ -652,6 +652,27 @@ test('本机记账：插件自报按插件 ID 归属——person 为空记作机
     ...meteredOf(X, { sourceId: 'x', buckets: [appBucket(SLOT, 300)] })], { ...WINDOW, range: 'today' });
   assert.equal(anonymous.mine.totalTokens, 400);
   assert.deepEqual(anonymous.cube.facts.filter(fact => fact.person === 'me').map(fact => [fact.agent, fact.input]).sort(), [['claude', 100], ['小蛋标注', 300]]);
+  // 走模型服务没带 Key 的记在 `coda` 名下：照样算进「我」，到处都叫「未署名」，不管本机插件名单怎么写。
+  const nobody = ledgerBoard(pluginsOf(X, { coda: '冒名' }), ...meteredOf(X, { author: A, sourceId: 'x', buckets: [appBucket(SLOT, 30, '', 'coda')] }));
+  assert.deepEqual([nobody.mine, entryOf(nobody, A)].map(one => [one.totalTokens, one.apps.map(app => [app.app, app.name])]), [[130, [['coda', '未署名']]], [130, [['coda', '未署名']]]]);
+  const { cube } = summarize([stateOf(X, { author: A, provider: 'x' }), ...meteredOf(X, { author: A, sourceId: 'x', buckets: [appBucket(SLOT, 30, '', 'coda')] })], { ...WINDOW, range: 'today' });
+  assert.deepEqual(cube.facts.map(fact => [fact.person, fact.agent, fact.input]), [[A, '未署名', 30]]);
+});
+
+test('好友用了我的模型：几台按好友合在一起、跟着时间窗、按 Token 排；不在好友里的也列；别的数一个都不变', () => {
+  const base = [stateOf(X, { author: A, friends: [B], provider: 'x' }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)])];
+  const options = { ...WINDOW, prices: { 'gpt-5': [1000, 0, 0, 0] } };
+  const used = [...friendUseOf(X, { author: A, sourceId: 'x', buckets: [friendBucket(B, SLOT, 200), friendBucket(C, SLOT, 900, { asked: 'ghost' }), friendBucket(C, DAY - 1, 5000)] }),
+    ...friendUseOf(Y, { author: A, sourceId: 'y', buckets: [friendBucket(B, SLOT, 300), friendBucket(B, SLOT, 40, { asked: 'ghost' })] })];
+  const plain = summarize(base, options), summary = summarize([...base, ...used], options);
+  assert.deepEqual(summary.friendUse.map(one => [one.author, one.totalTokens, one.cost, one.unpricedTokens, one.models.map(model => [model.model, model.totalTokens])]),
+    [[C, 900, 0, 900, [['ghost', 900]]], [B, 540, 0.5, 40, [['gpt-5', 500], ['ghost', 40]]]]);
+  assert.ok(summary.titles.get(C), '不在好友里的也有展示名');
+  const { friendUse, titles, ...rest } = summary, { friendUse: none, titles: names, ...before } = plain;
+  assert.deepEqual(rest, before);
+  assert.deepEqual(none, []);
+  assert.deepEqual(summarize([...base, ...used], { ...options, from: NOW - 1000, to: NOW }).friendUse, [], '时间段里没有');
+  assert.ok(usedModels(used.map(entry => entry.spec)).has('ghost'), '价格记录也查好友用的型号');
 });
 
 test('本机记账：本机提供的用量与同键回执、好友镜像的同一笔不重复计——金额以记账为准，回执只标已签；数不同的标不一致；非本机提供的回执照旧计入', () => {
