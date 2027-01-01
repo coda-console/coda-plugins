@@ -287,16 +287,26 @@ describe('canon', { concurrency: 6 }, () => {
     assert.deepEqual([result.end, result.times('approve'), f.merges(), JSON.parse(result.result).prs.map(pr => pr.by)], ['done', 0, ['api'], ['policy']]);
   });
 
-  for (const [rollup, why] of [['FAILURE', '没有通过'], ['PENDING', '还在跑']]) test(`自动合并之前 GitHub 检查变成 ${rollup}：不合，退回写明`, async t => {
-    const f = setup(t, { until: later() }), result = await f.go({ submit: [hand('api'), drop] }, { before: once(() => f.edit('api', { rollup })) });
-    assert.match(backs(result)[0], new RegExp(`GitHub 检查变了，现在${why}（${rollup}），没有自动合并。`));
+  const check = (name, bucket, state, more = {}) => ({ name, bucket, state, ...more }), red = check('e2e', 'fail', 'FAILURE'), checks = (f, list) => f.w.change(now => { now.checks[url('api')] = list; });
+  for (const [what, list, why] of [['有一项变红', [check('test', 'pass', 'SUCCESS'), red], 'GitHub 检查变了：e2e 没通过'], ['有的又在跑', [check('test', 'pending', 'IN_PROGRESS'), check('lint', 'skipping', 'SKIPPED'), red], 'GitHub 检查变了：test 还在跑、e2e 没通过'],
+    ['读不到', {}, 'GitHub 检查读不到']]) test(`自动合并之前 GitHub 检查${what}：不合，退回写明是哪几项`, async t => {
+    const f = setup(t, { until: later() }), result = await f.go({ submit: [hand('api'), drop] }, { before: once(() => checks(f, list)) });
+    assert.match(backs(result)[0], new RegExp(`acme/api 的 \\S+ ${why}，没有自动合并。`));
     assert.deepEqual([f.merges(), result.times('approve')], [[], 0]);
   });
 
+  test('同一提交上有一项旧的被取消、最新一次通过：等检查与合并前两处都照最新一次算，照样自动合并', async t => {
+    const run = { workflow: 'CI', event: 'pull_request' }, f = setup(t, { until: later() });
+    checks(f, [check('test', 'cancel', 'CANCELLED', { ...run, startedAt: '2027-01-01T01:00:00Z' }), check('test', 'pass', 'SUCCESS', { ...run, startedAt: '2027-01-01T01:05:00Z' })]);
+    const result = await f.go({ submit: [hand('api')] });
+    assert.deepEqual([result.end, f.merges(), result.times('submit'), result.times('approve')], ['done', ['api'], 1, 0]);
+    assert.equal(f.w.calls().filter(({ args }) => args[1] === 'checks').length, 2);
+  });
+
   test('没有 GitHub 检查的仓照样自动合并；机主批准的，目标分支前进、检查变红都不再看', async t => {
-    const none = setup(t, { until: later() }), auto = await none.go({ submit: [hand('api')] }, { before: once(() => none.edit('api', { rollup: null })) });
+    const none = setup(t, { until: later() }), auto = await none.go({ submit: [hand('api')] }, { before: once(() => checks(none, [])) });
     assert.deepEqual([auto.end, none.merges(), auto.times('approve')], ['done', ['api'], 0]);
-    const f = setup(t), result = await f.go({ submit: [hand('api')], approve: [yes] }, { before: once(() => f.edit('api', { baseTip: sha('9'), rollup: 'FAILURE' })) });
+    const f = setup(t), result = await f.go({ submit: [hand('api')], approve: [yes] }, { before: once(() => { f.edit('api', { baseTip: sha('9') }); checks(f, [red]); }) });
     assert.deepEqual([result.end, f.merges(), result.times('submit')], ['done', ['api'], 1]);
   });
 

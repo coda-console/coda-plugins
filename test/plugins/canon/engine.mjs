@@ -52,8 +52,10 @@ save();
 if (answer === undefined) no('没有准备核验答复');
 say({ session: 'verify-session', answer });`,
   gh: `
-// 与 GitHub 一样：baseRef 是目标分支此刻的提交，用例写在 baseTip；最新提交上全部检查合起来的状态写在 rollup，没有检查是 null。
-const live = ({ baseTip, rollup = 'SUCCESS', ...pr }) => ({ ...pr, baseRef: { target: { oid: baseTip } }, commits: { nodes: [{ commit: { statusCheckRollup: rollup && { state: rollup } } }] } });
+// 与 GitHub 一样：baseRef 是目标分支此刻的提交，用例写在 baseTip。
+const live = ({ baseTip, ...pr }) => ({ ...pr, baseRef: { target: { oid: baseTip } } });
+// 与 gh pr checks 一样（gh 2.106.0 的 eliminateDuplicates）：同一提交上名字、工作流、事件都相同的，只留开始得最晚的一次。用例写的是 GitHub 上的全部检查。
+const latest = checks => [...checks].sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? '')).filter((check, i, all) => all.findIndex(other => ['name', 'workflow', 'event'].every(key => other[key] === check[key])) === i);
 const value = name => args[args.indexOf(name) + 1];
 if (args[0] === 'pr' && args[1] === 'view') { const pr = world.prs[args[2]] ?? no('没有这个 PR'); say({ number: pr.number }); }
 else if (args[0] === 'api' && args[1] === 'graphql') {
@@ -62,7 +64,7 @@ else if (args[0] === 'api' && args[1] === 'graphql') {
   if (!pr) no('没有这个 PR');
   say(live(pr));
 }
-else if (args[1] === 'checks') { const checks = world.checks[args[2]] ?? [{ name: 'test', bucket: 'pass', state: 'SUCCESS' }]; say(checks); process.exit(Array.isArray(checks) && checks.some(c => c.bucket === 'fail') ? 1 : 0); }
+else if (args[1] === 'checks') { const checks = world.checks[args[2]] ?? [{ name: 'test', bucket: 'pass', state: 'SUCCESS' }]; if (Array.isArray(checks) && !checks.length) no("no checks reported on the 'feature' branch"); const shown = Array.isArray(checks) ? latest(checks) : checks; say(shown); process.exit(Array.isArray(shown) && shown.some(c => c.bucket === 'fail') ? 1 : 0); }
 else if (args[1] === 'merge') {
   const url = 'https://' + value('--repo') + '/pull/' + args[2], pr = world.prs[url];
   if (world.merge === 'fail') no('merge failed');

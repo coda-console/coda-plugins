@@ -86,7 +86,7 @@ test('outside people: friend code, friend-facing manifest declarations and audie
 
 test('auto-sign policy, merge gates and owner approval cards', t => {
   only(t, { 'plugins/canon/scripts/policy.mjs': 'export const policy = 2;\n' }, '合并自动签署与门禁裁决有改动', 'policy.mjs');
-  for (const name of ['scripts/canon.mjs', 'scripts/canon-verify.mjs', 'scripts/reviewer.mjs', 'scripts/owner-decisions.mjs', 'scripts/github-checks.mjs', 'main.mjs', '.coda/workflows/canon.bpmn'])
+  for (const name of ['scripts/canon.mjs', 'scripts/canon-verify.mjs', 'scripts/reviewer.mjs', 'scripts/owner-decisions.mjs', 'scripts/github-checks.mjs', 'scripts/shared.mjs', 'main.mjs', '.coda/workflows/canon.bpmn'])
     only(t, { [`plugins/canon/${name}`]: 'export const next = 2;\n' }, '合并自动签署与门禁裁决有改动', name);
   only(t, { 'plugins/demo/main.mjs': "export const hello = settings => settings['demo.mergePolicy'];\n" }, '合并自动签署与门禁裁决有改动');
   only(t, { 'plugins/demo/.coda/capabilities/send.bpmn': '<userTask />\n' }, '须本人批准的卡片流程有改动', 'send.bpmn');

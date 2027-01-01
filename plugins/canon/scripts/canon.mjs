@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeFences, detailsBlock } from './details.mjs';
+import { checksProblem } from './github-checks.mjs';
 import { defaults, missingText, PAGE, ticked } from './hooks.mjs';
 import { ownerDecisions } from './owner-decisions.mjs';
 import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
@@ -82,7 +83,7 @@ function changed(pr, live) {
   const policy = currentPolicy(), own = ledger.merged.findLast(other => same(other.repo, pr.repo) && other.base === pr.base)?.commit;
   if (!policy?.until) return `合并策略已经失效（${policy?.problem ?? '设置已清空'}）`;
   if (!live.baseTip || ![pr.needs.base, own].includes(live.baseTip)) return `保护检查之后，目标分支 ${pr.base} 又变了（查的是 ${short(pr.needs.base)}，现在是 ${short(live.baseTip) || '读不到'}）`;
-  return ['', 'SUCCESS'].includes(live.checks) ? '' : `GitHub 检查变了，现在${['PENDING', 'EXPECTED'].includes(live.checks) ? '还在跑' : '没有通过'}（${live.checks}）`;
+  return checksProblem(pr.url);
 }
 // 合一个，返回没合成的原因，合成了（含中断前已经合成的）是空串。先看 GitHub 现状；先落盘「发起过」再发起，重跑凭它认出自己合的，不会合第二次。
 function mergeOne(pr) {
