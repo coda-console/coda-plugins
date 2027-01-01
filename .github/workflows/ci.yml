@@ -16,10 +16,15 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # PR 分片同样检出测试合并提交；运行记录的 head_sha 只指向 PR 分支。
+      - id: tree
+        run: echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -111,7 +116,8 @@ jobs:
     steps:
       - if: cancelled()
         run: exit 1
-      - env:
+      - name: ${{ github.ref }} · ${{ needs.prepare.outputs.tree }} · tests=${{ needs.tests.result }}
+        env:
           SMALL_PR: *small_pr
           ONLY: ${{ needs.rules.outputs.only }}
         run: |

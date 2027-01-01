@@ -16,6 +16,18 @@ import fileDurations from '../test/file-durations.mjs';
 const testArgs = ['--import', './test/coda-view-loader.mjs'];
 export const pattern = 'test/**/*.test.mjs';
 
+// 不用合并方式或 PR head 的 tree 推断测过什么。ci.yml 的 check 汇总步骤同时列出
+// 实际检出的合并树和整个矩阵的结果；纯规则 PR 也能过 check，但 tests=skipped。
+export function testedByPR(sha, tree, api) {
+  const [pr] = api(`commits/${sha}/pulls`);
+  if (!pr?.merged_at || pr.merge_commit_sha !== sha || pr.base.ref !== 'main' || pr.head.repo?.id !== pr.base.repo.id) return false;
+  const [run] = api(`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=1`).workflow_runs;
+  if (run?.conclusion !== 'success' || run.head_sha !== pr.head.sha || run.run_attempt !== 1) return false;
+  const name = `refs/pull/${pr.number}/merge · ${tree} · tests=success`;
+  return api(`actions/runs/${run.id}/jobs`).jobs.some(job => job.name === 'check' && job.conclusion === 'success'
+    && job.steps.some(step => step.name === name && step.conclusion === 'success'));
+}
+
 // 只认事件中这版 PR 从分叉点到 head 的完整差异。改名拆成删、增，普通文件两端都读原始内容。
 export function rulesOnly(pr, cwd = process.cwd()) {
   const count = pr?.changed_files, base = pr?.base?.sha, head = pr?.head?.sha;
@@ -141,6 +153,17 @@ async function runFiles(files, { shard = false } = {}) {
 }
 
 async function main([group, base]) {
+  if (group === '--pr-tested') {
+    const { GITHUB_REPOSITORY, GITHUB_SHA } = process.env;
+    const api = path => JSON.parse(execFileSync('gh', ['api', `repos/${GITHUB_REPOSITORY}/${path}`], { timeout: 10000 }));
+    try {
+      const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+      console.log(`tested=${testedByPR(GITHUB_SHA, tree, api)}`);
+    } catch (error) {
+      console.error(`无法确认 PR 检查，照跑全量：${error.message}`);
+    }
+    return;
+  }
   if (group === '--rules-only') {
     const { pull_request } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
     console.log(`only=${rulesOnly(pull_request)}`);

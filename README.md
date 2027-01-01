@@ -546,7 +546,8 @@ npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编�
 `repository.directory` 指向插件所在目录。Coda 必须先支持清单的 `id`，才能从改名后的仓库或 npm 读取这些插件。
 插件在仓库里的锁文件仍供 Git 来源安装与本仓库测试使用；npm 包不带 `package-lock.json`，从 npm 安装时按依赖声明解析；observe 另带 `npm-shrinkwrap.json`（锁住三个平台子包的完整性摘要）：发到 npm 的包里只带它，从 npm 安装时按它解析。observe 同时有两份锁：`scripts/install-plugins.mjs` 以 `package-lock.json` 的存在来发现要安装的插件，而两份锁同时存在时 `npm ci` 优先读 `npm-shrinkwrap.json`；两份锁可能分别在不同路径上生效，所以 `scripts/check-plugins.mjs` 要求它们逐项一致。
 
-合入 main 或手动发起时，`.github/workflows/publish.yml` 调用与 PR 相同的 CI，并行检查 npm 包内容。main 上每次提交只跑一次全量检查，全部通过后才逐包发布 npm 上尚不存在的版本。发布流程串行排队。
+合入 main 或手动发起时，`.github/workflows/publish.yml` 串行排队，先查 npm 上还缺哪些版本。有包要发时，全量 CI 与包内容检查并行，两者都通过才在 main 上逐包发布。
+空清单不打包、不发布。仅当 main 推送对应的本仓 PR 首次运行 CI 就成功、全部分片通过，且测试合并提交的文件树与 main 一致时，才省去这轮全量 CI。手动触发、计划失败、直接推送或无法确认检查结果时照跑全量。
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
 `package.json` 带 `"private": true` 的包不发布：不进 `--emit-plan`、`--dry-run`、`--bootstrap` 与真正的发布，也不要求公开包名（清单校验与版本校验照常）。查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
 
