@@ -439,8 +439,10 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 - `contributes` 只能有 Coda 认识的贡献：`agents`、`records`、`protocolImplementations`、`configuration`、`capabilities`、`instructions`、`extensionPoints`、`extensions`、`commands`、`services`、`setup`；读不懂的键一律报错，不会被悄悄忽略。
 - `setup` 是插件的设置动作：`{ "command": "…" }`，一行、不超过 4000 字（与资源命令同样的规则），没有别的键。
 
+安装或更新插件时，插件自身的文件合计不超过 100 MiB。Git 按提交中的插件目录算，npm 按包解开后的文件算。另装的依赖不计入。
+
 **从仓库安装的限制**：带 npm 依赖（`dependencies`、`optionalDependencies`）就要把 `package-lock.json` 一起提交，Coda 在插件的版本目录里
-`npm ci`（较早的 Coda 不收带 npm 依赖的插件）；不能有符号链接或子模块；整个目录不超过 10 MiB（`node_modules` 不算，也不该提交）；
+`npm ci`（较早的 Coda 不收带 npm 依赖的插件）；不能有符号链接或子模块；不要提交 `node_modules`；
 目录名只用字母、数字和 `._-`，在仓库根下两层以内。
 
 **Agent**（`contributes.agents`，例子见 `plugins/cursor/package.json`）
