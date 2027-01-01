@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -29,6 +29,7 @@ function opened(t, { params = TAKES, state = {} } = {}) {
       total.inputTokens += input; total.outputTokens += output;
       usages.notice('s', { method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { last, total: { ...total } } } });
     },
+    ended(turnId, input, output, threadId = 's') { usages.notice('s', { method: 'rawResponse/completed', params: { threadId, turnId, usage: { inputTokens: input, outputTokens: output } } }); },
     answer(id) { const usage = usages.take(session); say({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', ...(usage && { usage }) } }); } };
 }
 const count = (inputTokens, outputTokens, more = {}) => ({ ...more, inputTokens, outputTokens, cachedReadTokens: 0, cachedWriteTokens: 0 });
@@ -40,6 +41,13 @@ test('each request adds to what is told, a second apart at most; right after the
   c.prompt(2); c.used(2, 7, 1); c.answer(2);
   assert.deepEqual(c.told(), [['live', whole(100, 10)], ['live', whole(150, 15)], ['batch', whole(151, 16)], ['live', null],
     ['live', whole(7, 1)], ['batch', whole(7, 1)], ['live', null]]);
+});
+test('a response is told as it ends, before the tools it called have run; its count, when it comes, adds nothing, and answers tell the counts alone', t => {
+  const c = opened(t);
+  c.ended('before', 7000, 700);   // a turn this process saw no start of
+  c.prompt(1); c.ended(1, 100, 10); c.tick(600_000); c.used(1, 100, 10); c.tick(1000); c.ended(1, 200, 20); c.used(1, 200, 20); c.tick(1000);
+  c.ended(1, 5, 0, 'child'); c.tick(1000); c.answer(1); c.used(1, 5, 0, 'child'); c.prompt(2); c.answer(2);
+  assert.deepEqual(c.told().map(([kind, usage]) => [kind, usage && tokens(usage)]), [['live', 110], ['live', 330], ['live', 335], ['batch', 330], ['live', 5], ['batch', 5], ['live', null]]);
 });
 test('a client that does not take it is told none, and its answers are the same', t => {
   const c = opened(t, { params: { protocolVersion: 1 } });
@@ -105,7 +113,10 @@ async function entry(t, { sealed, params = TAKES, env }) {
   const request = (method, params, id) => peer.request(method, params, { timeout: 10_000, id });
   await request('initialize', params);
   const { result: { sessionId } } = await request('session/new', { cwd: root, mcpServers: [] });
-  return { peer, sessionId, prompt: (text, id) => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, id), messages: () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+  // What Codex was asked of each response: whether to tell of it, and what of it not to.
+  const asked = async () => [JSON.parse((await readFile(join(root, 'threads.ndjson'), 'utf8')).split('\n').find(line => line.includes('thread/start'))).params.experimentalRawEvents,
+    JSON.parse(await readFile(join(root, 'initialize.json'), 'utf8')).capabilities.optOutNotificationMethods];
+  return { peer, sessionId, asked, prompt: (text, id) => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, id), messages: () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
 }
 for (const sealed of [false, true]) {
   const name = sealed ? 'the sealed entry' : 'the ordinary entry';
@@ -115,6 +126,7 @@ for (const sealed of [false, true]) {
     await c.peer.exited;
     await new Promise(resolve => setTimeout(resolve, 250));
     assert.deepEqual(audit(c.messages(), ['p1'], c.sessionId).map(([kind, usage]) => [kind, usage && usage.totalTokens]), [['live', 30], ['batch', 60], ['live', null], ['batch', 30], ['live', null]]);
+    assert.deepEqual(await c.asked(), [true, ['rawResponseItem/completed']]);
   });
   test(`${name} tells it of a prompt that failed`, async t => {
     const c = await entry(t, { sealed, env: { FAKE_CODEX_MODEL_ERROR: 'usageLimitExceeded' } });
@@ -127,6 +139,7 @@ for (const sealed of [false, true]) {
     assert.equal((await c.prompt('task', 'p1')).result.usage.totalTokens, 60);
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.deepEqual(c.messages().map(liveOf).filter(value => value !== undefined), []);
+    assert.deepEqual(await c.asked(), [undefined, undefined]);
   });
 }
 

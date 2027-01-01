@@ -25,6 +25,9 @@
 //     never a negative increase.
 // What is counted and not told yet is told as the turn goes too (`unsaid`, toldAsItGoes, live-usage.mjs), as an answer would tell it now; what
 // an answer has taken and is not written yet is still in it. It is a reading alone: the answers are told all the same.
+// Codex tells a response's count once the tools it called have run, however long they take. What the response used is in its
+// `rawResponse/completed`, which comes as it ends: that is told as the turn goes until the count comes (`early`), and is in no answer. Codex
+// gives it only for a thread this process started, where asked (`experimentalRawEvents`); a thread resumed is told by its counts alone.
 // A prompt that sent no model request (`/status`) has no increase and no usage. Cache writes are part of `input` in Codex's count as
 // cache reads are: the uncached input leaves out both.
 import { services, tellable } from './providers.mjs';
@@ -45,12 +48,14 @@ const slotOf = time => Math.floor(time / SLOT_MS);
 export class SessionUsage {
   // `spent`: what is not told yet, by thread and by the ten minutes it was used in: `{ at, value }`, `at` the last of it.
   // `handing`: what of it was taken and is not written to Coda yet, each as `spent` is, kept for what is told as the turn goes (`keeping`).
-  seen = new Map(); started = new Set(); spent = new Map(); models = new Map(); handing = [];
+  // `early`: as `spent`, of the responses ended whose count has not come.
+  seen = new Map(); started = new Set(); spent = new Map(); early = new Map(); models = new Map(); handing = [];
   constructor({ now = Date.now } = {}) { this.now = now; }
   // What Codex tells of the session's threads, as codex-acp's event handler is given it; `at`: when it came.
   notice({ method, params }, at = this.now()) {
     if (method === 'turn/started') this.started.add(params.turn.id);
     else if (method === 'thread/tokenUsage/updated') this.count(params, at);
+    else if (method === 'rawResponse/completed') { if (this.started.has(params.turnId)) this.add(this.early, params.threadId, counts(params.usage), at); }
     else if (method === 'item/started' || method === 'item/completed') {
       // The model a subagent was spawned on, when the spawn says one; else it runs on its parent's.
       const { item } = params, spawned = item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds : item.type === 'subAgentActivity' ? [item.agentThreadId] : [];
@@ -60,12 +65,16 @@ export class SessionUsage {
   count({ threadId, turnId, tokenUsage }, at) {
     const total = counts(tokenUsage.total), last = counts(tokenUsage.last), before = this.seen.get(threadId);
     this.seen.set(threadId, total);
+    this.early.delete(threadId);
     if (!this.started.has(turnId)) return;
     const grown = before && FIELDS.every(field => total[field] >= before[field]);
     const increase = !before ? last : grown ? Object.fromEntries(FIELDS.map(field => [field, total[field] - before[field]])) : last;
-    if (none(increase)) return;
-    const slots = this.spent.get(threadId) ?? this.spent.set(threadId, new Map()).get(threadId), slot = slotOf(at);
-    slots.set(slot, { at, value: sum(slots.get(slot)?.value ?? counts(), increase) });
+    this.add(this.spent, threadId, increase, at);
+  }
+  add(to, threadId, value, at) {
+    if (none(value)) return;
+    const slots = to.get(threadId) ?? to.set(threadId, new Map()).get(threadId), slot = slotOf(at);
+    slots.set(slot, { at, value: sum(slots.get(slot)?.value ?? counts(), value) });
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
   // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
@@ -79,7 +88,7 @@ export class SessionUsage {
   // What is not written to Coda yet, as `take` would tell it now; nothing is taken.
   unsaid(rootThreadId, own, chosen) {
     const all = new Map();
-    for (const [threadId, slots] of [...this.handing, this.spent].flatMap(spent => [...spent])) {
+    for (const [threadId, slots] of [...this.handing, this.spent, this.early].flatMap(spent => [...spent])) {
       const sums = all.get(threadId) ?? all.set(threadId, new Map()).get(threadId);
       for (const [slot, { at, value }] of slots) { const before = sums.get(slot); sums.set(slot, before ? { at: Math.max(at, before.at), value: sum(before.value, value) } : { at, value }); }
     }
@@ -127,7 +136,7 @@ export function codexUsage({ now = Date.now } = {}) {
   const usages = {
     // Given by what tells of it as the turn goes (toldAsItGoes): called with the session whose count has changed.
     changed: null,
-    notice: (rootThreadId, notification) => safely(() => { of(rootThreadId).notice(notification); if (notification.method === 'thread/tokenUsage/updated') usages.changed?.(rootThreadId); }),
+    notice: (rootThreadId, notification) => safely(() => { of(rootThreadId).notice(notification); if (['thread/tokenUsage/updated', 'rawResponse/completed'].includes(notification.method)) usages.changed?.(rootThreadId); }),
     // What a thread with no handler says that counts: the start of a turn, and its count, the first and the latest of each ten minutes,
     // with when each came.
     held({ method, params }) {
@@ -199,7 +208,9 @@ const patches = [
   // ChatGPT groups usage by thread source and turn trigger. ACP has no trigger information here, so default its
   // sessions and prompts to manual chat. Codex creates and tags its native subagents internally (subagent).
   // Leave resumed threads intact and keep the adapter's own title request separate from composer input.
-  ['const response = await this.codexClient.threadStart({', '$&\n      threadSource: "user",', 1],
+  // Where Coda is told as the turn goes, each response's own usage is asked for too, without the response itself.
+  ['const response = await this.codexClient.threadStart({', '$&\n      threadSource: "user",\n      ...(codaUsage.changed && { experimentalRawEvents: true }),', 1],
+  ['        requestAttestation: false', '$&,\n        ...(codaUsage.changed && { optOutNotificationMethods: ["rawResponseItem/completed"] })', 1],
   ['const response = await dependencies.codexClient.threadFork({', '$&\n    threadSource: "user",', 1],
   ['return await this.codexClient.runTurn({', '$&\n      turnTrigger: "composer",', 1],
   ['const { thread: epThread } = await this.client.threadStart({', '$&\n      threadSource: "thread_title",', 1],

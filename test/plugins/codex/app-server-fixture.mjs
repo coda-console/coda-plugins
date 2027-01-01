@@ -66,6 +66,7 @@ process.stdin.on('data', chunk => {
       send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...approving, status: 'completed' } } }); approving = null;
     }
     if (message.id === undefined || !message.method) continue;
+    if (message.method === 'initialize') writeFileSync(join(process.env.FAKE_CODEX_STATE, 'initialize.json'), JSON.stringify(message.params));
     if (message.method === 'turn/steer') appendFileSync(join(process.env.FAKE_CODEX_STATE, 'steers.ndjson'), JSON.stringify(message.params) + '\n');
     if (sleeping && ['turn/steer', 'turn/interrupt'].includes(message.method)) {
       const { turn, item } = sleeping; sleeping = null;
