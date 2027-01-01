@@ -22,8 +22,8 @@ const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 
 test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明三条流程怎么开', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '4.1.5', 114, '6.110.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['4.1.5', '4.1.5', '6.110.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '4.1.6', 114, '6.110.0']);
+  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['4.1.6', '4.1.6', '6.110.0']);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
   for (const part of ['合入目标分支', 'report', 'confirm: true', 'message', '为什么', '做成什么样（编号，写在哪、看到什么）', '不做不动', '怎么做不写', 'deliver', 'develop', 'title', 'expected', 'intent']) assert.ok(instructions.includes(part), part);
@@ -65,15 +65,19 @@ test('只读桥：run 只取一次运行记录；owner-context 按所属交付�
   const listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
   t.after(deactivate);
   const context = input => handlers.get('owner-context')({ run: 'run', ...input });
-  const make = (id, spec = {}, status = {}) => { runs[id] = { id, local: true, spec: { project: 'p', plugin: 'canon', workflow: 'develop', origin: { by: 'user', session: 'b' }, ...spec }, status: { state: 'running', ...status } }; };
+  const make = (id, spec = {}, status = {}) => { runs[id] = { id, local: true, spec: { project: 'p', plugin: 'canon', workflow: 'develop', origin: { by: 'agent', session: 'b' }, ...spec }, status: { state: 'running', ...status } }; };
   Object.assign(threads, { a: { spec: { parentThreadId: 'top' } }, b: { spec: { parent: { id: 'middle' } } }, middle: { spec: { handoffSource: 'top' } }, top: { spec: {} }, elsewhere: { spec: {} } });
 
-  // 单独开工：自己的需求原文，是不是机主确认的看是不是他本人开工。
+  // 单独开工：自己的需求原文，是不是机主确认的只看步骤带来的开工来历。
   make('run', { message: '记录里的' });
-  assert.deepEqual(await context({}), { intent: { text: '记录里的', confirmed: true, shared: false, items: null }, division: '', partial: false, modeRoles: [] });
+  assert.deepEqual(await context({ start: 'user' }), { intent: { text: '记录里的', confirmed: true, shared: false, items: null }, division: '', partial: false, modeRoles: [] });
+  // origin.by 说的是谁提议的：记成哪个都不改结果。
+  for (const by of ['agent', 'user']) {
+    make('run', { message: '记录里的', origin: { by, session: 'b' } });
+    for (const [start, confirmed] of [['user', true], ['other', false], ['', false], [undefined, false]]) assert.equal((await context({ start })).intent.confirmed, confirmed, `${by}/${start}`);
+  }
   requirements.run = { message: ' 五种都要 ', truncated: { message: true } };
-  make('run', { origin: { by: 'agent', session: 'b' } });
-  assert.deepEqual((await context({})).intent, { text: '五种都要\n…（需求原文过长，已截断）', confirmed: false, shared: false, items: null });
+  assert.deepEqual((await context({ start: 'other' })).intent, { text: '五种都要\n…（需求原文过长，已截断）', confirmed: false, shared: false, items: null });
   requirements.run = { message: '本仓只做 app' };
 
   // 所属交付：用它此刻公开的意图，最后完成的一份作数；没有完成时间的按步骤先后，读不出来的那份不算。

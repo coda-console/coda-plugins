@@ -37,7 +37,7 @@ const register = note => ({ choice: 'register', note });
 function setup(t, { members = [ready('api'), ready('app')], mounts = members.map(m => mount(m.repo.split('/').at(-1), { head: m.head })), policy = false, joiners = {}, ...over } = {}) {
   const w = world(t, over), board = { value: snapshot(...mounts) }, ran = [], told = [];
   const put = (value, over) => w.change(now => { now.runs[value.runId] = record(value, over); now.prs[value.pr.url] = prOf(value); });
-  w.change(now => { now.runs[RUN] = { found: true, id: RUN, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { origin: { by: 'user', session: 'thread-1' } }, status: {}, ...now.runs[RUN] }; });
+  w.change(now => { now.runs[RUN] = { found: true, id: RUN, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { origin: { by: 'agent', session: 'thread-1' } }, status: {}, ...now.runs[RUN] }; });
   members.forEach(value => put(value));
   if (policy) w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
   const actions = {
@@ -74,6 +74,22 @@ test('两个仓：给出交接命令，一张卡批准，串行合并并逐项�
   assert.deepEqual(done, { v: 3, title: '跨仓需求', members: ['api', 'app'].map((name, i) => ({ projectId: `p-${name}`, instanceId: `i-${name}`, mount: name, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', head: sha('a'), commit: oid, runId: `run-${name}`, localSync: 'updated', afterMerge: ['deploy：已运行', 'preview：已运行'][i] })) });
   assert.match(summary, /api.*pull\/1 → 1e1e[\s\S]*deploy：已运行[\s\S]*app/);
   assert.deepEqual(f.told, [{ key: `${RUN}:merged`, text: `需求「跨仓需求」已全部合并。\n各仓的合并提交见 coda://workflow-runs/${RUN}` }]);
+});
+
+test('意图算不算机主确认过只看开工来历：Agent 提议、机主点开工的不写没确认过、自动签署；不是本人开工的，记成用户发起也写明、改由机主批准', async t => {
+  const run = async (start, by, policy) => {
+    const f = setup(t, { members: [ready('api')], policy });
+    f.w.env.CODA_RUN_START = start;
+    f.w.change(now => { now.runs[RUN].spec.origin.by = by; });
+    const result = await f.go({ collect: [register('run-api'), { choice: 'stop' }], approve: [{ choice: 'stop' }] }, { inputs: { title: '跨仓需求', expected: 'api' } });
+    return { f, result, collect: result.cards('collect')[0].text, approve: result.cards('approve')[0]?.text };
+  };
+  const [auto, carded, other] = await Promise.all([run('user', 'agent', true), run('user', 'agent', false), run('other', 'user', true)]);
+  assert.deepEqual([auto.result.times('approve'), auto.f.merges(), carded.result.times('approve'), other.result.times('approve'), other.f.merges()], [0, ['api'], 1, 1, []]);
+  for (const one of [auto, carded]) assert.match(one.collect, /### 意图\n两个仓一起改/);
+  assert.doesNotMatch(carded.approve, /还没确认过|还没经你确认/);
+  assert.match(other.collect, /### 意图（Agent 写的，机主还没确认过）\n两个仓一起改/);
+  assert.match(other.approve, /^需求：跨仓需求\n\n这份意图是 Agent 写的，你还没确认过。[\s\S]*不是你本人开工的/);
 });
 
 test('意图没写全先由主 Agent 补写：批准卡写明还没经机主确认，策略有效也不自动签署；发起时写了意图、只缺需求名的不用重写', async t => {
@@ -314,11 +330,11 @@ test('合并策略：本人开工、各仓都干净且保护检查没有理由�
     assert.deepEqual([result.times('approve'), f.merges()], [1, []], name);
     assert.match(result.cards('approve')[0].text, why, name);
   }));
-  // 选过暂不合并，之后都由用户批准。
-  const deferred = setup(t, { policy: true });
-  deferred.w.env.CODA_RUN_START = 'agent';
-  const result = await deferred.go({ collect: [register('run-api\nrun-app'), () => { deferred.w.env.CODA_RUN_START = 'user'; return register('run-api\nrun-app'); }], approve: [{ choice: 'stop' }, { choice: 'approve' }] });
+  // 选过暂不合并，之后都由用户批准。开工时意图已确认，只在出第一张卡时让策略不认，第二张卡上才只剩这一个原因。
+  const deferred = setup(t, { policy: true }), as = start => () => { deferred.w.env.CODA_RUN_START = start; return register('run-api\nrun-app'); };
+  const result = await deferred.go({ collect: [as('agent'), as('user')], approve: [{ choice: 'stop' }, { choice: 'approve' }] });
   assert.match(result.cards('approve')[1].text, /你选过「暂不合并」/);
+  assert.doesNotMatch(result.cards('approve')[1].text, /还没经你确认|不是你本人开工/);
   await assert.rejects(setup(t).go({ collect: [register('run-api\nrun-app')], approve: [{ choice: 'approve', ...agent }] }), /只认机主本人/);
 });
 

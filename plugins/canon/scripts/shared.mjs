@@ -45,7 +45,7 @@ export const trySelf = (name, input, failed) => {
   return null;
 };
 // 这次运行的意图、分工与 /canon 角色名单（main.mjs 的 owner-context）。带的多棒意图不能用、读不到所属交付的意图时这一步失败，原因由只读桥写明。
-export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent });
+export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent, start: process.env.CODA_RUN_START ?? '' });
 // 所属交付（self run 读到的）能不能收这条 develop：本机进行中的 canon/deliver，且与现在这一代相符（看它「准备交付」输出的 v）。说得过去是空串，否则是原因。
 export function parentProblem(found, delivery) {
   if (!found?.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) return `交付 ${delivery} 不是本机进行中的 canon/deliver 运行`;
