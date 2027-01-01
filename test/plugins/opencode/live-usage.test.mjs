@@ -10,11 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { RequestedModels, foldThoughtIntoOutput } from '../../../plugins/opencode/agent/usage.mjs';
+import { LongRetries } from '../../../plugins/opencode/agent/retries.mjs';
 import { TurnSteps } from '../../../plugins/opencode/agent/steps.mjs';
 import plugin from '../../../plugins/opencode/runtime/server.mjs';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { pluginDir } from '../plugin.mjs';
-import { TAKES, audit, liveOf, settled, tokens } from '../live-usage.mjs';
+import { TAKES, audit, liveOf, settled, tokens, usageIn, validWait } from '../live-usage.mjs';
 
 const MODEL = 'fixture/gemini-4-carbon', S = 's', SERVICE = 'coda://openai-responses/6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
 const services = [{ ref: 'magpie/responses', url: 'http://127.0.0.1:3425/resources/openai-responses/6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13/v1' }];
@@ -68,12 +69,71 @@ test('only the prompt\'s own steps count: none before OpenCode takes it, of a co
   c.answer(1, 3, 1); c.use(9, 9); c.tick(5000);
   assert.deepEqual(c.told(), [['live', told(3, 1)], ['batch', told(3, 1)], ['live', null]]);
 });
-test('a turn that failed hands nothing over, as before; what was told of it is withdrawn', t => {
-  const c = relay(t);
-  c.prompt(1); c.use(100, 10); c.say({ id: 1, error: { code: -32603, message: 'x' } });
-  assert.deepEqual(c.messages.map(message => liveOf(message) ?? (message.error ? 'error' : null)), [told(100, 10), 'error', null]);
-});
 const part = (time, identity, ...args) => { const { totalTokens: _, ...counts } = told(...args); return { ...identity, ...(time && { at: time }), ...counts }; };
+const SENT = { failure: { kind: 'service_unavailable', input: 'accepted' } };
+test('a turn that failed tells what it had used before in its error, all else of the error as it was; then none is left', t => {
+  for (const params of [TAKES, { protocolVersion: 1 }]) {
+    const c = relay(t, { params }), data = { service: 'session', errorName: 'x', _meta: { other: 1, coda: SENT } };
+    c.prompt(1); c.use(100, 10, 5); c.use(50, 1, 0, 30); c.say({ id: 1, error: { code: -32603, message: 'x', data } });
+    assert.deepEqual(c.messages.find(message => message.id === 1), { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'x', data: { ...data, _meta: { other: 1, coda: { ...SENT, usage: told(150, 11, 5, 30) } } } } });
+    if (params === TAKES) assert.deepEqual(c.told().slice(-2), [['batch', told(150, 11, 5, 30)], ['live', null]]);
+    c.prompt(2); c.use(7, 1); c.say({ id: 2, error: { code: -1, message: 'y' } });
+    assert.deepEqual(c.messages.find(message => message.id === 2).error, { code: -1, message: 'y', data: { _meta: { coda: { usage: told(7, 1) } } } });
+    t.mock.timers.reset();
+  }
+});
+test('each of Coda\'s tries tells its own alone, and the one that ends well too', t => {
+  const c = relay(t);
+  for (const [id, n] of [[1, 100], [2, 40]]) { c.prompt(id); c.use(n, 1); c.use(5, 1); c.say({ id, error: { code: -32603, message: 'x', data: {} } }); }
+  c.prompt(3); c.use(9, 1); c.answer(3, 9, 1);
+  assert.deepEqual(c.told().filter(([kind]) => kind === 'batch').map(([, usage]) => usage), [told(105, 2), told(45, 2), told(9, 1)]);
+  assert.equal(liveOf(c.messages.at(-1)), null);
+});
+test('a turn that failed before it used anything ends with its error as it was', t => {
+  const c = relay(t), error = { code: -32603, message: 'x', data: { _meta: { coda: SENT } } };
+  c.prompt(1); c.say({ id: 1, error }); c.ask(2); c.use(9, 9); c.say({ id: 2, error });
+  for (const id of [1, 2]) assert.equal(JSON.stringify(c.messages.find(message => message.id === id)), JSON.stringify({ jsonrpc: '2.0', id, error }));
+});
+test('a turn that failed over ten minutes\' end says when each was used and of what, as was told of it', async t => {
+  const { providerId } = await import('../../../plugins/opencode/agent/providers.mjs');
+  for (const [model, identity, top] of [[MODEL, { asked: MODEL }, {}], [`${providerId(services[0].ref)}/glm`, { service: SERVICE, asked: 'glm' }, { service: SERVICE, asked: 'glm' }]]) {
+    const c = relay(t, { model });
+    c.prompt(1); c.use(100, 10); c.tick(7 * 60_000); c.use(20, 2); c.tick(1000); c.say({ id: 1, error: { code: -32603, message: 'x' } });
+    const parts = [['2026-12-31T10:05:00.000Z', 100, 10], ['2026-12-31T10:12:00.000Z', 20, 2]].map(each => part(each[0], identity, each[1], each[2]));
+    const [[, live], [, batch], last] = c.told().slice(-3);
+    assert.deepEqual(batch, live); assert.deepEqual(last, ['live', null]);
+    const { breakdown, ...all } = batch;
+    assert.deepEqual(all, { ...told(120, 12), ...top });
+    assert.deepEqual(breakdown.map(({ thoughtTokens, cachedReadTokens, cachedWriteTokens, ...rest }) => { assert.ok(!thoughtTokens && !cachedReadTokens && !cachedWriteTokens); return rest; }), parts);
+    t.mock.timers.reset();
+  }
+});
+test('an error whose data is a text goes on as it is, what was used told in a report of its own before it', t => {
+  const c = relay(t), error = { code: -32603, message: 'x', data: 'details' };
+  c.prompt(1); c.use(100, 10); c.say({ id: 1, error });
+  const [, report, left, answer, still] = c.messages.slice(-5);
+  assert.equal(validWait(report), true); assert.deepEqual([report.params.state, report.params.usage], ['done', told(100, 10)]);
+  assert.deepEqual([liveOf(left), answer, liveOf(still)], [null, { jsonrpc: '2.0', id: 1, error }, null]);
+});
+test('a turn that was stopped tells what OpenCode says it used, as before', t => {
+  const c = relay(t);
+  c.prompt(1); c.use(100, 10); c.say({ id: 1, result: { stopReason: 'cancelled', usage: native(step(100, 10)) } });
+  c.prompt(2); c.say({ id: 2, result: { stopReason: 'cancelled' } });
+  assert.deepEqual(c.messages.filter(message => message.id).map(message => message.result), [{ stopReason: 'cancelled', usage: told(100, 10) }, { stopReason: 'cancelled' }]);
+});
+test('a turn ended here for its service\'s long wait tells what OpenCode says it used as it was stopped, once', t => {
+  const c = relay(t), stopped = [], retries = new LongRetries(id => stopped.push(id)), ended = [];
+  for (const [id, usage] of [[1, native(step(100, 10, 5, 7))], [2, undefined], [3, native(step(0, 0))]]) {
+    retries.toAgent({ method: 'session/prompt', id, params: { sessionId: S } }); c.prompt(id);
+    if (id < 3) c.use(90, 10, 5, 7);
+    retries.fromAgent({ method: 'session/update', params: { sessionId: S, update: { sessionUpdate: 'session_info_update', _meta: { 'opencode/retry': { nextRetryAt: new Date(Date.now() + 600_000).toISOString(), error: { type: 'provider.rate-limit', message: 'slow down' } } } } } });
+    c.say(retries.fromAgent({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled', ...(usage && { usage }) } }));
+    ended.push(c.messages.find(message => message.id === id).error.data._meta.coda);
+  }
+  assert.equal(stopped.length, 3);
+  assert.deepEqual(ended.map(({ usage }) => usage), [told(100, 10, 5, 7), told(90, 10, 5, 7), undefined]);
+  assert.ok(ended.every(({ failure }) => failure.kind === 'service_unavailable' && failure.retryAfterMs > 0));
+});
 for (let [name, model, identity, top] of [['the model asked, as Coda has it', MODEL, { asked: MODEL }, {}], ['the service and the model asked of it', 'space-proxy', null, null]]) {
   test(`over ten minutes' end both tell each its tokens at one time, on ${name}; the total stays as it was`, async t => {
     if (!identity) {
@@ -132,7 +192,7 @@ const entry = (t, root, env, onMessage) => {
   let said = '';
   agent.child.stdout.on('data', data => { said += data; });
   t.after(async () => { await agent.terminate(1000); agent.kill(); rmSync(root, { recursive: true, force: true }); });
-  return { request: (method, params, id) => agent.request(method, params, { timeout: 25_000, id }), messages: () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+  return { notify: (method, params) => agent.notify(method, params), request: (method, params, id) => agent.request(method, params, { timeout: 25_000, id }), messages: () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
 };
 const settle = () => new Promise(resolve => setTimeout(resolve, 100));
 
@@ -148,6 +208,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   event('session.inbox.delivered', { inboxID: id });
   for (let i = 0; i < 2; i++) event('session.step.ended', { tokens: { input: 10, output: 1, reasoning: 1, cache: { read: 0, write: 0 } } });
   const failed = params.prompt[0].text === 'fail';
+  if (params.prompt[0].text === 'exit') return events.end('', () => process.exit(3));
   setTimeout(() => say({ id, ...(failed ? { error: { code: -32603, message: 'x' } } : { result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 2, thoughtTokens: 2, totalTokens: 24 } } }) }), 100);
 });
 `;
@@ -157,13 +218,13 @@ test('the entry tells it over its own output to a client that takes it, and is t
     writeFileSync(join(root, 'cli.mjs'), CLI); writeFileSync(cli, `#!/bin/sh\nexec '${process.execPath}' '${join(root, 'cli.mjs')}'\n`, { mode: 0o755 });
     const { request, messages } = entry(t, root, { CODA_TOOLS: JSON.stringify({ opencode: cli }) });
     await request('initialize', params, 'init'); await request('session/new', { cwd: root, mcpServers: [] }, 'new');
-    for (const text of ['go', 'fail']) await request('session/prompt', { sessionId: S, prompt: [{ type: 'text', text }] }, text);
+    for (const text of ['go', 'fail', 'exit']) await request('session/prompt', { sessionId: S, prompt: [{ type: 'text', text }] }, text);
     await settle();
     return messages();
   };
   const [without, withIt] = await Promise.all([run({ protocolVersion: 1, clientCapabilities: {} }), run(TAKES)]);
-  assert.deepEqual(audit(withIt.filter(message => message.id !== 'fail'), ['go'], S).map(([kind, usage]) => [kind, tokens(usage)]), [['live', 12], ['batch', 24], ['live', 0], ['live', 0]]);
-  assert.equal(liveOf(withIt.at(-1)), null);
+  assert.deepEqual(audit(withIt, ['go', 'fail', 'exit'], S).filter(([kind, usage]) => kind === 'batch' || !usage).map(([kind, usage]) => [kind, tokens(usage)]), [['batch', 24], ['live', 0], ['batch', 24], ['live', 0], ['batch', 24], ['live', 0]]);
+  assert.deepEqual(['fail', 'exit'].map(id => withIt.find(message => message.id === id).error).map(({ message, data }) => [message.split('，')[0], data._meta.coda.failure?.kind]), [['x', undefined], ['OpenCode 进程意外退出（退出码 3）', 'session_ended']]);
   assert.deepEqual(without, withIt.filter(message => liveOf(message) === undefined));
 });
 
@@ -203,4 +264,39 @@ test('real OpenCode: what its steps tell as the turn goes comes to what it answe
   // No more than it came to is told as it goes, in the same counts.
   for (const [kind, live] of seen.slice(0, -2)) { assert.equal(kind, 'live'); assert.deepEqual(kinds(live), kinds(usage)); assert.ok(tokens(live) <= tokens(usage)); }
   assert.deepEqual(seen.at(-1), ['live', null]);
+});
+
+test('real OpenCode: a turn stopped, or failed by its service, after some of its requests tells what they used', { skip: !binary, timeout: 60_000 }, async t => {
+  await Promise.all(['stop', 'fail'].map(async end => {
+    const root = mkdtempSync(join(tmpdir(), 'coda-oc-live-end-')), second = Promise.withResolvers();
+    let asked = 0;
+    const server = createHttpServer(async (request, response) => {
+      let raw = ''; for await (const chunk of request) raw += chunk;
+      const body = raw ? JSON.parse(raw) : {};
+      if (!body.stream) { response.setHeader('content-type', 'application/json'); response.end('{"data":[]}'); return; }
+      const turn = body.tools?.length ? asked++ : -1;
+      if (turn === 1 && end === 'fail') { response.writeHead(400, { 'content-type': 'application/json' }); response.end(JSON.stringify({ error: { message: 'bad request here', type: 'invalid_request_error' } })); return; }
+      response.setHeader('content-type', 'text/event-stream');
+      const chunk = more => response.write(`data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 1, model: body.model, ...more })}\n\n`);
+      if (turn === 1) { chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'Going' }, finish_reason: null }] }); second.resolve(); return; }
+      chunk({ choices: [{ index: 0, delta: turn ? { role: 'assistant', content: 'Title' } : { role: 'assistant', tool_calls: [{ index: 0, id: 'call', type: 'function', function: { name: 'shell', arguments: '{"command":"echo one"}' } }] }, finish_reason: null }] });
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason: turn ? 'stop' : 'tool_calls' }] });
+      chunk({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } });
+      response.end('data: [DONE]\n\n');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    writeFileSync(join(root, 'opencode.json'), JSON.stringify({ model: 'fixture/native', small_model: 'fixture/native', autoupdate: false, permission: { '*': 'allow' }, provider: { fixture: { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'none' }, models: { native: { name: 'Fixture', limit: { context: 32768, output: 4096 }, tool_call: true } } } } }));
+    const { request, notify, messages } = entry(t, root, { XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'), OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true',
+      OPENCODE_DISABLE_MODELS_FETCH: 'true', CODA_TOOLS: JSON.stringify({ opencode: binary }) }, (agent, message) => { if (message.method === 'session/request_permission') agent.respond(message.id, { outcome: { outcome: 'selected', optionId: 'once' } }); });
+    await request('initialize', TAKES); const { result: { sessionId } } = await request('session/new', { cwd: root, mcpServers: [] });
+    if (end === 'stop') void second.promise.then(() => setTimeout(() => notify('session/cancel', { sessionId }), 200));
+    const reply = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Go.' }] }, 'p1');
+    await settle();
+    assert.equal(reply.result?.stopReason, end === 'stop' ? 'cancelled' : undefined);
+    const { breakdown: _, ...usage } = usageIn(reply);
+    assert.deepEqual(usage, told(100, 10), end);
+    assert.deepEqual(audit(messages(), ['p1'], sessionId).map(([kind, usage]) => [kind, tokens(usage)]), [['live', 110], ['batch', 110], ['live', 0]]);
+  }));
 });

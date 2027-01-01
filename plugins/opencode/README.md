@@ -32,11 +32,14 @@ OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停
 
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）以 OpenCode 确认过的当前模型为准，不看 Coda 发过什么设置请求：入口从 OpenCode 的答复里读各会话 `model` 选项的当前值——`session/new`、`session/load`、`session/set_config_option` 答复里的 `configOptions`，以及它自己发的 `config_option_update`；所以会话一打开就选在服务的模型上（Coda 不再发设置请求）也认得，设置被拒绝时保持原来的。`session/prompt` 发出时就定下这一轮的身份，结算用定下的，不用结算时刻的。选的是所选模型服务里的模型（值是 `<provider ID>/<模型 ID>`）时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（去掉 provider 前缀的裸模型 ID）；地址不是这个形状，或选的是 OpenCode 自己的模型，两者都不带。OpenCode 的回执没有上游实际型号，不报 `served`。Coda 对真实会话不发 `session/close`、`session/delete`（只对只读的探测会话发，先 delete 再 close），会话随进程结束；入口收到这两个请求时也清掉该会话的记录。
 
-回执 `usage` 是这个 prompt 里根会话各步（每次模型请求）的合计，不含子会话。OpenCode 每步结束发原生事件 `session.step.ended`（中断的是带 `tokens` 的 `session.step.failed`），`runtime/server.mjs` 只转会话 ID 和 `tokens` 里的五个数，不转别的内容，同一事件只转一次；`agent/steps.mjs`（2.12.0 起）拿它做两件事，思考量同样并入输出：
+回执 `usage` 是这个 prompt 里根会话各步（每次模型请求）的合计，不含子会话。OpenCode 每步结束发原生事件 `session.step.ended`（中断的是带 `tokens` 的 `session.step.failed`），`runtime/server.mjs` 只转会话 ID 和 `tokens` 里的五个数，不转别的内容，同一事件只转一次；`agent/steps.mjs`（2.12.0 起）拿它做三件事，思考量同样并入输出：
 - **按发生时间上报**：每步记在收到它的 UTC 10 分钟时段。有一步落在回执以外的时段时，回执加 `breakdown`，每个时段一项，带 `at`（该时段最后一步的时刻）和身份：服务里的模型写与顶层相同的 `service`、`asked`，OpenCode 自己的模型写 `asked`（会话当前的型号 ID，与 Coda 记不带分项的合计是同一行）；各步没说到的部分单列一项，不带 `at`。各项之和等于顶层，顶层不变，所以出借结算的计数、型号和金额不变。没跨时段时和以前一样。
 - **轮中的实时用量**（`agent/live-usage.mjs`，协议见 Coda 的 docs/agent-protocol.md「实时用量」）：`session/update` 的 `session_info_update` 带 `_meta.coda.liveUsage`，值是这个会话已经用掉、还没随回执报出去的总数，没有就是 `null`。客户端在 `initialize` 里声明 `clientCapabilities._meta.coda.liveUsage`（对象）时才发，没声明时输出与以前逐字节相同。同一会话每秒至多一条，只发最新的总数，最后一次变化一定发出；每个 prompt 有了答复（成败、带不带 `usage` 都算），紧接着再发一条准确的总数或 `null`，不受每秒一条限制，节流里没发的旧数作废。
+- **失败的轮也报**：prompt 以错误结束时，这一轮已经用掉的写进错误的 `data._meta.coda.usage`，与 `failure` 并列，身份和时段的写法同回执，错误的其他字段不变，不看客户端声明了什么。OpenCode 的错误不带用量，用各步的合计；长等待（`agent/retries.mjs`）结束的轮，OpenCode 停下时的答复带了 `usage`，以它为准。没用掉的不带。Coda 自动重试时，每次失败只报那一次的。OpenCode 中途退出、由入口代答的错误同样带上，代答前先等私有 socket 读完（最多半秒）。错误的 `data` 是纯文本、放不进去时，改用一条没用过的 `waitId` 报 `state: 'done'` 的 `_coda/wait` 带上。
 
-OpenCode 从收件箱取走 prompt（`session.inbox.delivered`）之后的步才算这个 prompt 的，后台命令结果的送达不算。压缩走单独的事件，不计。没有这些事件的旧版不报轮中用量，回执也不分时段。以错误结束的轮，回执照旧不带用量，轮中报过的随之变回 `null`。
+OpenCode 从收件箱取走 prompt（`session.inbox.delivered`）之后的步才算这个 prompt 的，后台命令结果的送达不算。压缩走单独的事件，不计。没有这些事件的旧版不报轮中用量，回执也不分时段。
+
+用户停止的轮，OpenCode 的答复自带 `usage`（2.4.3 实测，等于各步合计，含被打断的那一步），照常转给 Coda，还没用掉就停的不带。
 
 模型服务的上下文与输出上限由 `agent/providers.mjs` 的 `serviceProvider` 从 `/models` 读：上下文依次取 `context_length`、`context_window`、`max_model_len`、`max_input_tokens`（不读 `meta.n_ctx_train`：训练窗口不是实际服务窗口），输出依次取 `max_output_tokens`、`max_completion_tokens`、`max_tokens`、`max_output_length`，只认正的安全整数，前一个缺失或无效就看下一个。都没有时上下文取 128000、输出取 16384（不超过上下文的一半）；不用 32768 之类的小兜底，因为 OpenCode 在上下文不小于 32000 时固定保留 16000 token，会让自动整理几乎每轮触发。上限在 OpenCode 进程启动时写入，已运行的进程需重启后才生效。
 

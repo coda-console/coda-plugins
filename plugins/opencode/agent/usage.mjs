@@ -1,16 +1,27 @@
 import { providerId, serviceReference } from './providers.mjs';
 
+// What an answer says was used: a result's `usage`, an error's in its data (`_meta.coda.usage`).
+export const usageOf = message => message?.result ? message.result.usage : message?.error?.data?._meta?.coda?.usage;
+// Whether `usage` says something was used.
+export const some = usage => ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens'].some(field => usage?.[field] > 0);
+// The answer with `usage` there instead, all else of it as it was.
+export const withUsage = (message, usage) => {
+  if (message.result) return { ...message, result: { ...message.result, usage } };
+  const { data } = message.error;
+  return { ...message, error: { ...message.error, data: { ...data, _meta: { ...data?._meta, coda: { ...data?._meta?.coda, usage } } } } };
+};
+
 // OpenCode's answer to a prompt carries `result.usage` from its ACP usage conversion, where `outputTokens` is `tokens.output`
 // alone and the reasoning is only in `thoughtTokens` (and in its `totalTokens`). Coda's four counts treat thinking as
 // part of the output (docs/agent-protocol.md「每轮的用量」), so the reasoning is folded into `outputTokens`; `thoughtTokens` stays
 // as the breakdown. Only a non-negative safe-integer `outputTokens`, a positive safe-integer `thoughtTokens` and a sum that is still
 // a safe integer are folded; any other receipt is forwarded as it is.
 export function foldThoughtIntoOutput(message) {
-  const usage = message?.result?.usage;
+  const usage = usageOf(message);
   const { outputTokens, thoughtTokens } = usage ?? {};
   if (!Number.isSafeInteger(outputTokens) || outputTokens < 0 || !Number.isSafeInteger(thoughtTokens) || thoughtTokens <= 0 ||
     !Number.isSafeInteger(outputTokens + thoughtTokens)) return message;
-  return { ...message, result: { ...message.result, usage: { ...usage, outputTokens: outputTokens + thoughtTokens } } };
+  return withUsage(message, { ...usage, outputTokens: outputTokens + thoughtTokens });
 }
 
 // The model service each session runs its turns on, from the model OpenCode itself says the session has (the `model` option of the
@@ -42,9 +53,9 @@ export class RequestedModels {
       this.learn(sessionId, message.result?.configOptions);
     }
     if (!this.prompts.has(message.id)) return message;
-    const requested = this.prompts.get(message.id), usage = message.result?.usage;
+    const requested = this.prompts.get(message.id), usage = usageOf(message);
     this.prompts.delete(message.id);
-    return requested && usage && typeof usage === 'object' ? { ...message, result: { ...message.result, usage: { ...usage, ...requested } } } : message;
+    return requested && usage && typeof usage === 'object' ? withUsage(message, { ...usage, ...requested }) : message;
   }
   // The session's model as the options say it (none given: as it was).
   learn(sessionId, configOptions) {

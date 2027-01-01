@@ -5,9 +5,14 @@
 // of it (usage.mjs), else the session's model as Coda has it, as the one asked for. The parts are of one model, with every count the total
 // has, and come to it count by count; the total itself stays as it was, and what no step told has no time, which Coda counts as the turn
 // ends. Else, and with an OpenCode that tells no steps, the answer is as it was.
+// A prompt that fails tells what it used before in its error's data (`_meta.coda.usage`), in the same way: as OpenCode says it where it does
+// (one stopped for its service's long wait, retries.mjs), else as its steps told. Each prompt tells its own alone, one Coda sends again
+// after a failure too.
 // The same is told as the turn goes, of a turn whose steps are told (live-usage.mjs).
 // OpenCode counts the steps of a prompt from when it takes the prompt from the session's inbox: one still going from before is none of its.
+import { randomUUID } from 'node:crypto';
 import { LiveUsage, takesLiveUsage } from './live-usage.mjs';
+import { usageOf, withUsage } from './usage.mjs';
 
 const COUNTS = ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens'];
 const SLOT_MS = 600_000;
@@ -15,6 +20,7 @@ const slotOf = time => Math.floor(time / SLOT_MS);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const zero = Object.fromEntries(COUNTS.map(field => [field, 0]));
 const plus = (a, b) => Object.fromEntries(COUNTS.map(field => [field, a[field] + b[field]]));
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const none = counts => COUNTS.every(field => !counts[field]);
 const nameable = name => typeof name === 'string' && name.length <= 200 && name.trim() !== '' && !name.includes('\0');
 // A step's tokens as the answer's usage has them: thinking is in the output (usage.mjs); null for what is none.
@@ -24,7 +30,7 @@ function stepCounts(tokens) {
     ? { inputTokens: input, outputTokens: output + reasoning, thoughtTokens: reasoning, cachedReadTokens: read, cachedWriteTokens: write } : null;
 }
 // As OpenCode says a turn's: the input and the output always, the others where there are some.
-const usageOf = ({ inputTokens, outputTokens, ...rest }) => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens + rest.cachedReadTokens + rest.cachedWriteTokens,
+const toldOf = ({ inputTokens, outputTokens, ...rest }) => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens + rest.cachedReadTokens + rest.cachedWriteTokens,
   ...Object.fromEntries(Object.entries(rest).filter(([, value]) => value > 0)) });
 
 // `usage` told at `now`, parted by the ten minutes of `cells` (ten minutes -> { at, counts }) where some of it is of others than now's; else as it
@@ -46,7 +52,7 @@ function timed(usage, cells, model, now) {
 export class TurnSteps {
   // `requested` (RequestedModels): the model of each session; `say` writes a message to Coda.
   constructor({ requested, say, now = Date.now }) {
-    this.requested = requested; this.now = now;
+    Object.assign(this, { requested, say, now });
     // The prompts not answered yet, by their ID: `{ sessionId, requested, taken, cells }`, `taken` once OpenCode took it from the inbox.
     this.prompts = new Map();
     // The inbox's latest messages that are a background command's result: one being taken begins no prompt. Each observer tells of them.
@@ -74,11 +80,17 @@ export class TurnSteps {
     turn.cells.set(slot, { at, counts: plus(turn.cells.get(slot)?.counts ?? zero, counts) });
     this.live.changed(turn.sessionId);
   }
-  // What OpenCode says, its usage as Coda is told it (usage.mjs): its answer to a prompt with when it was used.
+  // What OpenCode says, its usage as Coda is told it (usage.mjs): its answer to a prompt with when it was used, its error with what was.
   fromAgent(message) {
     if (!('id' in message) || 'method' in message || !this.prompts.has(message.id)) return message;
-    const { sessionId, cells } = this.prompts.get(message.id), usage = message.result?.usage;
-    return usage && typeof usage === 'object' && !Array.isArray(usage) ? { ...message, result: { ...message.result, usage: timed(usage, cells, this.requested.models.get(sessionId), this.now()) } } : message;
+    const turn = this.prompts.get(message.id), said = usageOf(message), { error } = message;
+    const usage = record(said) && !(error && none(said)) ? timed(said, turn.cells, this.requested.models.get(turn.sessionId), this.now()) : error ? this.used(turn) : null;
+    if (!usage) return message;
+    if (!error || error.data == null || record(error.data)) return withUsage(message, usage);
+    // Data that is a text has no place for it: it is told in a report of its own, of no wait (docs/agent-protocol.md「`_coda/wait`」).
+    this.say({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId: turn.sessionId, waitId: `coda-opencode-usage-${randomUUID()}`, state: 'done', usage } });
+    turn.cells.clear(); this.live.handed(turn.sessionId);
+    return message;
   }
   // A message is written to Coda: right after a prompt's answer what is left is told.
   written({ method, id }) {
@@ -88,7 +100,11 @@ export class TurnSteps {
   }
   unsaid(sessionId) {
     const turn = [...this.prompts.values()].find(turn => turn.sessionId === sessionId && turn.cells.size);
-    if (!turn) return null;
-    return timed({ ...usageOf([...turn.cells.values()].map(({ counts }) => counts).reduce(plus)), ...turn.requested }, turn.cells, this.requested.models.get(sessionId), this.now());
+    return turn ? this.used(turn) : null;
+  }
+  // What the steps of a prompt told was used, as its answer would tell it now; null for nothing.
+  used({ sessionId, requested, cells }) {
+    if (!cells.size) return null;
+    return timed({ ...toldOf([...cells.values()].map(({ counts }) => counts).reduce(plus)), ...requested }, cells, this.requested.models.get(sessionId), this.now());
   }
 }

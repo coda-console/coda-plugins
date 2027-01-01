@@ -2,7 +2,7 @@
 // its ACP passed on a message at a time both ways, but for its models, which it groups by provider (groups.mjs), and a
 // model service's long wait, which ends the turn instead (retries.mjs), the category of its failures (errors.mjs), native
 // child sessions (children.mjs), Coda's four permission modes as agents with their compact names (modes.mjs, mode-config.mjs,
-// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), when it was used and what is used as the turn goes (steps.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs), the output of a running command among them (shell-output.mjs), with their stop (runtime-stop/server.mjs).
+// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), when it was used, what one that failed had used and what is used as the turn goes (steps.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs), the output of a running command among them (shell-output.mjs), with their stop (runtime-stop/server.mjs).
 // It ends as OpenCode ends, once what it said has reached Coda; when OpenCode ends on its own (not as Coda's input closing or a
 // signal to this process stops it) with a non-zero exit code, a signal or a prompt unanswered, the log and the prompts still
 // waiting say how (exit.mjs).
@@ -98,11 +98,12 @@ readLines(cli.stdout).on('line', line => {
 });
 let ended = false;
 const end = code => { if (ended) return; ended = true; void channel.close().then(() => process.stdout.write('', () => process.exit(code))); };
-cli.on('close', (code, signal) => {
+cli.on('close', async (code, signal) => {
   if (!stopping && (code !== 0 || prompts.size)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
-    for (const id of [...prompts]) say({ jsonrpc: '2.0', id, error: endedError(message) });
+    await channel.drained(); // what its last steps used may still be on the socket
+    for (const id of [...prompts]) say(steps.fromAgent({ jsonrpc: '2.0', id, error: endedError(message) }));
   }
   end(code ?? 1);
 });
