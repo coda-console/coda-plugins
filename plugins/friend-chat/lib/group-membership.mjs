@@ -11,13 +11,13 @@ export function createMembership(coda, { accord, now, ledger, identity, transpor
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
 
   /**
-   * 群概况：`{ group, title（群名，没有为 null）, active, history（本地有过文本消息）, members: [{ author }], neighbors: { [author]: 他各台机器直连的群友[] }, size }`，邻居只列没被拉黑的；
+   * 群概况：`{ group, title（群名，没有为 null）, active, history（本地有过文本消息）, members: [{ author }], speakers: 发过言的人（含已退群的）[], neighbors: { [author]: 他各台机器直连的群友[] }, size }`，邻居只列没被拉黑的；
    * size 是已入账的事件条数，同一个群在本人各台上条数多的较新。
    */
   async function getGroup(group) {
     const info = await ledger.requireStore().info(group), neighbors = {};
     for (const record of identity.visibleNeighbors(info)) neighbors[record.author] = [...new Set([...neighbors[record.author] ?? [], ...record.body.peers.map(peer => peer.author)])].sort();
-    return { group, title: info.title, active: isMember(info, identity.root), history: info.texts > 0, members: info.members, neighbors, size: info.size };
+    return { group, title: info.title, active: isMember(info, identity.root), history: info.texts > 0, members: info.members, speakers: info.speakers, neighbors, size: info.size };
   }
 
   return {

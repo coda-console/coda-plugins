@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字、图片、视频、文件与语音，好友发来的附件自动取回。所有对话都是群，消息是 `coda/accord@1` 签名的群事件，插件把群投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.13.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.13.1`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -122,10 +122,10 @@
 - **换路**：建链前失败且宿主明确标了 `effects: 'none'`、错误码是 `next_unavailable`、`opening_timeout`、`hop_error` 或 `busy` 的，带了合法 `edge`（从 0 起算）就排除那条断边，没带就只排除试过的整条路径（不误伤路上的健康边），再按同样规则选下一条不同的路；换不出别的路时，有一条回过 `busy` 就原样抛那个 `busy`，否则抛 `no_route`；拨满次数时，有一条回过 `busy` 同样抛它，否则原样抛最后一次的失败；`maxAttempts` 须为 1 到 3 的整数（默认 3，否则 `invalid_input`）；其余失败（`denied`、`no_cert`、`endpoint_unavailable` 等）或 `effects` 不是 `none` 的立即停止，不重放、不盲目绕路，免得重复触发终点。
 - **发起端随任期中止**：拨号前取本机在该群的当前任期信号，与调用方的 `signal` 合并，管住整个换路循环、`coda.openTunnel` 与交出的流：退群、任期变化、换身份、停机或调用方取消，立即停止换路、取消开通，已交出的流以 `interrupted` 销毁，不交出半截附件。
 - **中继放行**：票据的 `policy` 是本插件、`context` 是群 ID，本机在籍，路由上的源、目标、前后跳都是在籍、未拉黑的人公布过的机器，前后两条边都在双向图里，才放行，并交出本人当前任期的信号 `{ allow: true, signal }`。退群、任期变化、换身份或引擎停止即撤销这个信号，宿主立即强拆借道本机的该群隧道，本机作为终点在服务的端点流也一并销毁。中继只经手开通票据和密文流，不碰附件内容。
-- **附件端点 `attachment`**：取的一方一分钟没再收到一个字节就断开，算 `interrupted`。终点只认宿主端到端认证的源 `peer`（不看中继身份），源须是在籍、未拉黑的人公布过的机器。请求是一行 `{ "v": 1, "sha256": "…", "offset"?: n }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size, offset? }` 再流式写从 `offset` 起的正文（没带、为 0 或超过总长就从 0 给，头里没有 `offset`），或 `{ ok: false, code, message }`（如 `not_found`）。请求至多留 1 KiB：超过的或带多余内容的，等源端正常结束写半边后回 `{ ok: false, code: 'invalid_request', message }` 并结束；超过 8 KiB 视为滥用直接强拆。
-- **存储**：各群共用一份，在私有数据目录的 `group-attachments/`（目录 0700、文件 0600）。`blobs/<sha256>` 是正文，按摘要只存一份，只由校验过的临时文件改名放入；`partial/<sha256>` 是没取完的下载，重启后留着续；`incoming/` 是没写完的上传与接管，启动与停止时清空；`index.json` 是 `{ v: 2, files: { [sha256]: { size, name?, mime?, uses: [{ context, role, term? }] } } }`，记每份正文被哪些群（`context`：群 ID）用到，`role` 是 `sent`（我发的）或 `received`（我收的）。0.8.0 及更早的索引（`v: 1`，正文另有 `cache/`）第一次读时并成这一份，原来能取、能读回的照旧。单个附件 1 字节到 100 MiB，读写都是流式的；不自动清理，只有撤回会删（见「撤回带附件的消息」）。
+- **附件端点 `attachment`**：取的一方一分钟没再收到一个字节就断开，算 `interrupted`。终点只认宿主端到端认证的源 `peer`（不看中继身份），源须是在籍、未拉黑的人公布过的机器。请求是一行 `{ "v": 1, "sha256": "…", "offset"?: n }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size, offset? }`（`offset` 与请求的一致；请求与响应头里为 0 时都不写，没写就是 0）再流式写从 `offset` 起的正文（等于总长时正文为空），或 `{ ok: false, code, message }`（如 `not_found`；`offset` 超过总长或写法不对是 `invalid_request`）。请求至多留 1 KiB：超过的或带多余内容的，等源端正常结束写半边后回 `{ ok: false, code: 'invalid_request', message }` 并结束；超过 8 KiB 视为滥用直接强拆。
+- **存储**：各群共用一份，在私有数据目录的 `group-attachments/`（目录 0700、文件 0600）。`blobs/<sha256>` 是正文，按摘要只存一份，只由校验过的临时文件改名放入；`partial/<sha256>` 是没取完的下载，重启后留着续；`incoming/` 是没写完的上传与接管，启动与停止时清空；`index.json` 是 `{ v: 2, files: { [sha256]: { size, name?, mime?, uses: [{ context, role, term? }] } } }`，记每份正文被哪些群（`context`：群 ID）用到，`role` 是 `sent`（我发的）或 `received`（我收的）。`v` 不是 2 时，附件的存取都报 `invalid_state`，写明文件与版本，文件原样不动；插件照常激活，消息照常收发。单个附件 1 字节到 100 MiB，读写都是流式的；不自动清理，只有撤回会删（见「撤回带附件的消息」）。
 - **供应与隔离**：只有「我发的」对外供应，且只给发过的那个群：持有摘要本身不授权，发在别的群的、只是收到的都是 `not_found`。另须是本人当前任期（`term`）发的：退群只收回刚结束的那一个（群, 任期）的供应（与撤回的收回、失败重试同归 `lib/group-attachment-maintenance.mjs`），同机另一个人身份在同群的不动，重入（新任期）后旧任期发的也不再供应。本机自己看只认这个群用没用过它：退了群，历史里的附件照样能看，撤回了的除外。
-- **完整性**：合法的失败响应头 `{ ok: false, code, message }`（如 `not_found`）按其错误码原样透传（`code` 不是 1 到 64 位小写字母或下划线的记为 `not_found`）。成功响应头 `{ ok: true, sha256, size, offset? }` 须 `sha256` 与请求的一致、`size` 是 1 字节到 100 MiB 的整数、`offset` 没有（从 0 给，旧版不认续传时就是这样）或等于请求的，否则 `integrity_error`（响应头不是这两种形状的也是）；其后正文边收边核对：累计字节数一超过 `size` 即中止，收完后实际字节数须恰为 `size`、整份的 SHA-256 须与请求的一致，才收下；消息的描述里写了大小的，对方报的 `size` 还须与它一致。中途断流（`interrupted`）时已收的留在 `partial/`，下次从那里接着取；内容对不上就删掉，若是续传的再从头取一遍，仍不对给 `integrity_error`。
+- **完整性**：合法的失败响应头 `{ ok: false, code, message }`（如 `not_found`）按其错误码原样透传（`code` 不是 1 到 64 位小写字母或下划线的记为 `not_found`）。成功响应头 `{ ok: true, sha256, size, offset? }` 须 `sha256` 与请求的一致、`size` 是 1 字节到 100 MiB 的整数、`offset` 等于请求的（没写就是 0），否则 `integrity_error`（响应头不是这两种形状的也是）；其后正文边收边核对：累计字节数一超过 `size` 即中止，收完后实际字节数须恰为 `size`、整份的 SHA-256 须与请求的一致，才收下；消息的描述里写了大小的，对方报的 `size` 还须与它一致。中途断流（`interrupted`）时已收的留在 `partial/`，下次从那里接着取；内容对不上就删掉，若是续传的再从头取一遍，仍不对给 `integrity_error`；续传时对方答 `invalid_request`（已收的比整份还长）同样删掉从头取。
 
 ## 发附件（`lib/service.mjs` 的 `sendAttached`、`lib/envelope.mjs` 的 `outgoingMedia`）
 
@@ -161,7 +161,8 @@
 群引擎与会话服务（`lib/service.mjs`）同启同停（`main.mjs`）。会话记录首次整份 `replace`（清掉上次运行留下的），之后只写变了的、撤下没了的。群里有新入账、群名变了、好友或拉黑名单变了、换了个人身份、本人别的机器起停，都会重算投影。本人几台机器都有同一个群时只有一台发布它的会话（见「本人的几台机器」）。切换个人身份后，原身份的群会话暂时撤下（只投影当前个人身份的群，历史文件不动），切回原身份后恢复。
 
 - **会话身份**：key 是 `<本机个人身份>:<群 ID>`，`spec.container` 是 `{ id: "<本机个人身份>:groups", title: "群聊" }`，`status.participants` 是当前成员（本机标 `self`），`status.notify` 恒为 `true`。
-- **标题**（`spec.title`，`lib/group-title.mjs`，群管理页共用）：有群名用群名；没有就把自己以外在籍成员的展示名按个人公钥排序、用「、」连起来，超过协议上限（200 字）少列几位，写明还有几人；没有其他成员就是「群聊」。展示名按本人、Accord 里的好友与各群成员一起算，群管理页的群标题与成员名也用这一套，撞号时两边一致；那页的其他列表按页面上的所有人一起算。成员进出、名字撞号加位变化后随投影更新。
+- **标题**（`spec.title`，`lib/group-title.mjs`，群管理页共用）：有群名用群名；没有就把自己以外在籍成员的展示名按个人公钥排序、用「、」连起来，超过协议上限（200 字）少列几位，写明还有几人；没有其他成员就是「群聊」。成员进出、名字撞号加位变化后随投影更新。
+- **展示名**（`lib/names.mjs`）：`昵称 #尾号`，同昵称且尾号相撞时向左加位。会话标题、参与者、消息里的 `senderName`、引用与回应里的名字、群管理页各处都从这一处取，用同一批人算：本人、Accord 里的好友、拉黑名单、待处理邀请的邀请人，以及各群（在籍的，或已退出但有历史的）的成员、历史发言者与邻居里出现的人（加好友的申请人必是群成员，已在内），所以同一个人处处是同一个名字。
 - **`status.state`**：在籍且本机个人证书有效为 `active`；已退群（原因「你已不在这个群里」）或证书过期暂不能签名为 `unreachable`，历史照读；已退群且本地没有过文本消息的不投影（有过就保留只读会话，不因历史发言此刻都被拉黑隐藏而撤下）。
 - **`status.head`** 取当前最后一条可见消息的游标，无可见消息时为 `null`。拉黑或退群封存使末条隐藏时，末尾随之改变。
 - **`read`**：消息游标是 `version/hash`。无游标取最新一页，`before` 取严格早于该位置的最新一页，`after` 取严格晚于该位置的最早一页。锚点被隐藏后仍能翻页。消息带 `sender`、`senderName`（退群者的历史发言也有名字）与 `parts`（带附件的见「收到的附件」），按当前拉黑名单过滤并跨空洞翻页；一页的字节预算（768 KiB）按最终返回的消息对象算，放不下时少给，至少一条，`more` 为 `true`。

@@ -7,20 +7,20 @@
 // 只有「我发的」对外供应，且须是本人当前任期（term 是登记时的 termHash）发的，所以持有摘要不授予别的群，退群再重入后旧任期的也不再供应。
 // 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着；只有两种情形收回登记：
 // 没发成的消息（release）撤回自己新加的，撤回了的消息（withdraw）收回它在那个对话里的那种用途；没有任何用途了才删正文。索引的读改写一个接一个。
-// 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
+// 索引的版本不是 2 就报错、不改它：附件都用不了，消息不受影响。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { appendFile, chmod, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { MAX_ATTACHMENT_BYTES, invalidInput, isSha256 } from './envelope.mjs';
+import { MAX_ATTACHMENT_BYTES, isSha256 } from './envelope.mjs';
+import { failure, invalidInput } from './errors.mjs';
 import { isGroupId } from './group-events.mjs';
 
 // 页面桥接每块正文的上限（base64 后 64 KiB），远低于 128 KiB 的页面消息与 1 MiB 的 coda.self 返回上限。
 export const CHUNK_BYTES = 48 * 1024;
 // 同时在传的分块上传至多这么多；满了先清掉闲置超时的。
 const MAX_UPLOADS = 4, UPLOAD_IDLE_MS = 10 * 60 * 1000, MAX_LABEL = 256;
-const failure = (code, message) => Object.assign(new Error(message), { code, effects: 'none' });
 
 const label = (value, what) => {
   if (value === undefined) return undefined;
@@ -99,25 +99,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     if (files) return files;
     let saved;
     try { saved = JSON.parse(await readFile(indexPath, 'utf8')); } catch (e) { if (e?.code !== 'ENOENT') throw e; saved = { v: 2, files: {} }; }
-    if (saved.v === 2) files = saved.files;
-    else await upgrade(saved);
-    return files;
-  }
-  // v1 → v2：分享授权记成「我发的」、读回授权记成「我收的」，cache/ 里的正文并进 blobs/。先搬正文再换索引，中途崩溃下次照旧索引重来。
-  async function upgrade({ blobs: shared = {}, cache = {} }) {
-    const next = {}, old = join(dir, 'cache');
-    for (const [role, table] of [['sent', shared], ['received', cache]]) {
-      for (const [sha256, { grants, ...meta }] of Object.entries(table)) {
-        const uses = grants.map(({ group, termHash }) => ({ context: group, role, ...(role === 'sent' ? { term: termHash } : {}) }));
-        next[sha256] = { ...meta, ...next[sha256], uses: uses.reduce(withUse, next[sha256]?.uses ?? []) };
-      }
-    }
-    await prepare(blobs);
-    for (const [sha256, { size }] of Object.entries(cache)) {
-      if (await sizeOf(blobOf(sha256)) !== size) await rename(join(old, sha256), blobOf(sha256)).catch(e => { if (e?.code !== 'ENOENT') throw e; });
-    }
-    await rm(old, { recursive: true, force: true });
-    await save(next);
+    if (saved.v !== 2) throw failure('invalid_state', `附件索引 ${indexPath} 的版本是 ${saved.v}，只认版本 2，附件暂不可用`);
+    return files = saved.files;
   }
 
   // 校验过的临时文件 `temp` 收进 blobs/（已有同一份就不再放），并记下这个对话用它；`batch` 见 takeIn；给 `{ sha256, size, name?, mime? }`。
@@ -333,8 +316,9 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     /**
      * 取一份附件给群 `group`（本人当前任期 `termHash`），记成「我收的」，给 `{ sha256, size }`；本机已有同一份就不再取。
      * `size` 是描述里写的大小（可不给）：本机那份与它不符给 integrity_error；对方给的由 `pull` 核对。
-     * `pull(offset, { start(from), write(chunk) })` 从 `offset`（上次留下的字节数）起取正文：先 `start(from)` 说对方实际从哪给起
-     * （等于 `offset`，或 0 表示从头来），再逐段写。整份的 sha256 对上才收下；对不上就删掉，这次是续传的就从头再取一遍，否则给 integrity_error。
+     * `pull(offset, { start(), write(chunk) })` 从 `offset`（上次留下的字节数）起取正文：对方开始给了先 `start()`，再逐段写。
+     * 整份的 sha256 对上才收下；对不上就删掉，这次是续传的就从头再取一遍，否则给 integrity_error；
+     * 续传时对方答 invalid_request（留下的比整份还长）同样处理，从头取时原样抛出。
      * `pull` 因别的原因失败（断线、对方不在）时，已收的留着下次续。
      */
     async receive({ sha256, size: expected, ...where }, pull) {
@@ -360,11 +344,11 @@ export function createAttachments(dir, { now = Date.now } = {}) {
           let file = null;
           try {
             await pull(offset, {
-              start: async from => { file = await open(path, from ? 'a' : 'w', 0o600); },
+              start: async () => { file = await open(path, 'a', 0o600); },
               write: chunk => file.writeFile(chunk),
             });
           } catch (e) {
-            if (e?.code !== 'integrity_error') throw e;
+            if (e?.code !== 'integrity_error' && e?.code !== 'invalid_request') throw e;
             await rm(path, { force: true });
             if (!offset) throw e;
             continue;

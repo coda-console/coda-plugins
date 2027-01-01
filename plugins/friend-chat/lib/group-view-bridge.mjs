@@ -1,11 +1,11 @@
 // 群管理页（view/）的后端：把群引擎的读写收成一张动作表，既登记为 `coda.self.handle`，也经页面消息桥（main.mjs）供页面调用。
 // 全局拉黑名单直接读本机 Accord 的原始 status.blocked（含不是好友的公钥），只在这里读写，不进 friends/machine@1。
-import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
+import { isAuthor } from '@coda-console/protocol/accord';
 import { ACCORD, accordView } from './group-accord.mjs';
 import { CHUNK_BYTES } from './attachments.mjs';
 import { isGroupId } from './group-events.mjs';
-import { groupNames, groupTitle } from './group-title.mjs';
-import { resolveAccordPeers } from './identity.mjs';
+import { groupTitle } from './group-title.mjs';
+import { displayNames } from './names.mjs';
 
 /** 快照的形状：页面只合并同一版的，别的当作那台的插件要升级。 */
 export const SNAPSHOT_VERSION = 3;
@@ -66,22 +66,17 @@ export function createGroupViewBridge(coda, groups) {
     const entry = await coda.get(ACCORD), view = accordView(entry), certificate = entry?.status?.certificate ?? null;
     const root = view.selfRoot;
     checkRoot(root);
-    // 与会话投影同一口径：个人根签名、证书 active（宿主按时间窗口算好的）。
-    const peers = resolveAccordPeers(entry), certActive = peers.canSign;
     const listed = (await groups.membership.listGroups()).filter(info => info.active || info.history);
     const invites = await groups.membership.listPendingInvites();
     // 在籍群的加好友摘要（只读，引擎已不含私钥与邀请凭据）；下面逐字段取，不整体转交页面。
     const adds = new Map(await Promise.all(listed.filter(info => info.active).map(async info => [info.group, await groups.friendAdd.getFriendAddSummary(info.group)])));
     const friends = groups.membership.listInvitees(), blocked = entry?.status?.blocked ?? [];
-    // 群标题与成员名同会话投影用一套展示名，别的列表按页面上的所有人一起算。
-    const names = groupNames(root, peers.friends, listed);
-    const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
-      ...invites.map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
-      ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.values(info.neighbors).flat()])])]);
+    const names = displayNames({ view, groups: listed, invites });
     const provideSessions = (await coda.settings?.get())?.[PROVIDE] !== false;
     checkRoot(root);
     return {
-      v: SNAPSHOT_VERSION, root, certActive,
+      // 证书 active 是宿主按时间窗口算好的。
+      v: SNAPSHOT_VERSION, root, certActive: view.certified,
       ...(Number.isFinite(certificate?.until) ? { certUntil: certificate.until } : {}),
       provideSessions,
       groups: listed.map(info => {
@@ -92,14 +87,14 @@ export function createGroupViewBridge(coda, groups) {
           members: info.members.map(member => ({ author: member.author, name: names.get(member.author),
             self: member.author === root, link: member.author === root ? null : groups.membership.reachability(info.group, member.author), blocked: view.blocked.has(member.author),
             friend: friendState(statusOf(member.author)) })),
-          neighbors: Object.fromEntries(Object.entries(info.neighbors).map(([author, peers]) => [author, peers.map(peer => ({ author: peer, name: titles.get(peer) }))])),
-          incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
+          neighbors: Object.fromEntries(Object.entries(info.neighbors).map(([author, peers]) => [author, peers.map(peer => ({ author: peer, name: names.get(peer) }))])),
+          incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: names.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
         };
       }),
-      pendingInvites: invites.map(one => ({ group: one.group, title: one.title ?? titles.get(one.from.author), admitHash: one.admitHash,
-        inviter: { author: one.from.author, name: titles.get(one.from.author) } })),
-      friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
-      blocked: blocked.map(one => ({ author: one.author, since: one.since, name: titles.get(one.author) })),
+      pendingInvites: invites.map(one => ({ group: one.group, title: one.title ?? names.get(one.from.author), admitHash: one.admitHash,
+        inviter: { author: one.from.author, name: names.get(one.from.author) } })),
+      friends: friends.map(one => ({ ...one, name: names.get(one.author) })),
+      blocked: blocked.map(one => ({ author: one.author, since: one.since, name: names.get(one.author) })),
     };
   }
 

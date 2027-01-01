@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
-import { invalidInput } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, compareOrder, eventHash, isGroupId, qualification, signerOf } from './group-events.mjs';
 import { generateX25519KeyPair } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
@@ -249,9 +249,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       });
     }),
 
-    /** 群的当前概况：`{ title, members: [{ author }], neighbors（各台机器的快照原件）, pending, size, texts }`。 */
+    /** 群的当前概况：`{ title, members: [{ author }], neighbors（各台机器的快照原件）, pending, size, texts, speakers（签过 text 的人） }`。 */
     info: group => serial(group, ({ state }) => ({
-      title: state.title(), members: state.members(), neighbors: state.neighbors(), pending: state.pendingCount(), size: state.size(), texts: state.textCount(),
+      title: state.title(), members: state.members(), neighbors: state.neighbors(), pending: state.pendingCount(), size: state.size(), texts: state.textCount(), speakers: state.speakers(),
     })),
 
     /** 加好友事件的只读索引，见 createGroupState 的 friendEvents。 */

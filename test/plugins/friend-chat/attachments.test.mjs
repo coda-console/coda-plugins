@@ -1,8 +1,8 @@
-// 本机附件存储（attachments.mjs）：接管、去重、多个群共用、续传与摘要核对、崩溃残留、旧索引升级；大附件流式处理不随大小涨内存。
+// 本机附件存储（attachments.mjs）：接管、去重、多个群共用、续传与摘要核对、崩溃残留；大附件流式处理不随大小涨内存。
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -76,7 +76,7 @@ test('取件：断线留下已收的、重启后接着取；收到的不对外�
   // 给到 `until` 为止，没给完就断。
   const pull = until => async (offset, { start, write }) => {
     offsets.push(offset);
-    await start(offset);
+    await start();
     await write(bytes.subarray(offset, until));
     if (until < bytes.length) throw error('interrupted');
   };
@@ -98,28 +98,21 @@ test('取件：断线留下已收的、重启后接着取；收到的不对外�
   assert.equal(await store.openShared({ ...THERE, sha256 }), null);
 });
 
-test('取件：旧端不认 offset 从 0 给起时从头来；续出来摘要不符删掉重取一次；从头取还不符给 integrity_error、不留坏文件', async () => {
-  const base = join(dir, 'mismatch'), store = createAttachments(base), bytes = randomBytes(1000), sha256 = sha(bytes);
-  const partial = (of, name = sha256) => mkdir(join(base, 'partial'), { recursive: true }).then(() => writeFile(join(base, 'partial', name), of));
-  const offsets = [];
-  await partial(bytes.subarray(0, 300));
-  await store.receive({ ...HERE, sha256 }, async (offset, { start, write }) => { offsets.push(offset); await start(0); await write(bytes); });
-  assert.deepEqual(offsets, [300]);
-  assert.deepEqual(await read(await store.openLocal({ context: GROUP, sha256 })), bytes);
-
-  const other = randomBytes(1000), otherSha = sha(other);
-  offsets.length = 0;
-  await partial(Buffer.alloc(300), otherSha);
-  await store.receive({ ...HERE, sha256: otherSha }, async (offset, { start, write }) => { offsets.push(offset); await start(offset); await write(other.subarray(offset)); });
+test('取件：续出来摘要不符删掉重取一次；从头取还不符给 integrity_error、不留坏文件', async () => {
+  const base = join(dir, 'mismatch'), store = createAttachments(base), bytes = randomBytes(1000), sha256 = sha(bytes), offsets = [];
+  await mkdir(join(base, 'partial'), { recursive: true });
+  await writeFile(join(base, 'partial', sha256), Buffer.alloc(300));
+  const pull = async (offset, { start, write }) => { offsets.push(offset); await start(); await write(bytes.subarray(offset)); };
+  await store.receive({ ...HERE, sha256 }, pull);
   assert.deepEqual(offsets, [300, 0]);
-  assert.deepEqual(await read(await store.openLocal({ context: GROUP, sha256: otherSha })), other);
+  assert.deepEqual(await read(await store.openLocal({ context: GROUP, sha256 })), bytes);
 
   const never = sha('不是这份');
   offsets.length = 0;
-  await assert.rejects(store.receive({ ...HERE, sha256: never }, async (offset, { start, write }) => { offsets.push(offset); await start(0); await write(other); }), { code: 'integrity_error' });
+  await assert.rejects(store.receive({ ...HERE, sha256: never }, pull), { code: 'integrity_error' });
   assert.deepEqual(offsets, [0]);
   assert.equal(await store.openLocal({ context: GROUP, sha256: never }), null);
-  assert.deepEqual([await readdir(join(base, 'partial')), (await readdir(join(base, 'blobs'))).sort()], [[], [sha256, otherSha].sort()]);
+  assert.deepEqual([await readdir(join(base, 'partial')), await readdir(join(base, 'blobs'))], [[], [sha256]]);
 });
 
 test('崩溃残留：没写完的接管启动后清掉、没登记进索引的正文不供应也读不到、写到一半的索引不影响旧索引', async () => {
@@ -138,37 +131,6 @@ test('崩溃残留：没写完的接管启动后清掉、没登记进索引的�
   assert.ok(await store.openShared({ ...HERE, sha256 }));
 });
 
-test('旧索引（v1）：分享的照旧按任期供应，取回的照旧读回，cache/ 并进 blobs/；搬到一半崩溃重来也一样', async () => {
-  const [mine, got, both] = ['分享的', '取回的', '两边都有'].map(text => Buffer.from(text));
-  for (const crashed of [false, true]) {
-    const base = join(dir, `v1-${crashed}`), put = (sub, bytes) => writeFile(join(base, sub, sha(bytes)), bytes);
-    await mkdir(join(base, 'blobs'), { recursive: true });
-    await mkdir(join(base, 'cache'), { recursive: true });
-    for (const bytes of [mine, both]) await put('blobs', bytes);
-    await put(crashed ? 'blobs' : 'cache', got);
-    await put('cache', both);
-    // 0.7.0 写出来的样子。
-    await writeFile(join(base, 'index.json'), JSON.stringify({ v: 1,
-      blobs: { [sha(mine)]: { size: mine.length, name: 'a.txt', mime: 'text/plain', grants: [{ group: GROUP, termHash: TERM }, { group: GROUP2, termHash: TERM2 }] },
-        [sha(both)]: { size: both.length, grants: [{ group: GROUP, termHash: TERM }] } },
-      cache: { [sha(got)]: { size: got.length, grants: [{ group: GROUP, termHash: TERM }] }, [sha(both)]: { size: both.length, grants: [{ group: GROUP2, termHash: TERM2 }] } } }));
-    const store = createAttachments(base), shared = (group, termHash, bytes) => store.openShared({ group, termHash, sha256: sha(bytes) });
-    assert.deepEqual(await read(await shared(GROUP, TERM, mine)), mine);
-    assert.ok(await shared(GROUP2, TERM2, mine));
-    assert.equal(await shared(GROUP, TERM2, mine), null);
-    assert.equal(await shared(GROUP, TERM, got), null);
-    assert.ok(await shared(GROUP, TERM, both));
-    assert.equal(await shared(GROUP2, TERM2, both), null);
-    for (const [context, bytes] of [[GROUP, mine], [GROUP, got], [GROUP, both], [GROUP2, both]]) {
-      assert.deepEqual((await store.readChunk({ context, sha256: sha(bytes), offset: 0, length: 100 })).bytes, bytes);
-    }
-    await assert.rejects(store.readChunk({ context: GROUP2, sha256: sha(got), offset: 0, length: 1 }), { code: 'not_found' });
-    const { v, files } = await indexOf(base);
-    assert.deepEqual([v, files[sha(mine)].name, files[sha(got)].uses], [2, 'a.txt', [{ context: GROUP, role: 'received' }]]);
-    await assert.rejects(stat(join(base, 'cache')), { code: 'ENOENT' });
-  }
-});
-
 test('100 MiB：接管、供应、取件都是流式的，常驻内存不随附件大小涨', async () => {
   setFlagsFromString('--expose-gc');
   const gc = runInNewContext('gc'), path = join(dir, 'huge'), block = randomBytes(1024 * 1024);
@@ -183,7 +145,7 @@ test('100 MiB：接管、供应、取件都是流式的，常驻内存不随附�
     assert.equal(size, MAX_ATTACHMENT_BYTES);
     const file = await sender.openShared({ ...HERE, sha256 });
     assert.deepEqual(await receiver.receive({ ...HERE, sha256 }, async (offset, { start, write }) => {
-      await start(0);
+      await start();
       for await (const chunk of file.createReadStream()) await write(chunk);
     }), { sha256, size });
     assert.equal((await receiver.openLocal({ context: GROUP, sha256 })).size, size);

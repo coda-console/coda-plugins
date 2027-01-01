@@ -8,7 +8,8 @@
 // 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts）。
 // 引用、提及、撤回、回应写在 text 事件的可选键里（`replyTo`、`mentions`、`about`），状态机照普通 text 入账、转发，怎么合成现在的样子在 interactions.mjs。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
-import { changeOf, cleanAttachments, digestsOf, invalidInput, linksOf } from './envelope.mjs';
+import { changeOf, cleanAttachments, digestsOf, linksOf } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { createInteractions } from './interactions.mjs';
 import { fitting } from './page-size.mjs';
 import { GROUP_NEIGHBORS_KIND, compareOrder, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, nodeKey, originalOf, signerOf } from './group-events.mjs';
@@ -49,8 +50,8 @@ export function createGroupState(group) {
   // people：作者 → 各期群籍 Map<期的键, { hash（本机最早入账的那条入群）, closedAt, contents }>；期的键是所引用的 admit，建群的是 'create'。
   // entries：入群事件哈希 → { author, term }；consumed：已被 join 用过的 admit。
   const people = new Map(), entries = new Map(), consumed = new Set(), byHash = new Map(), log = [], texts = [], profiles = [], friendEntries = [], pending = new Map();
-  // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条。
-  const neighbors = new Map(), interactions = createInteractions(), calls = new Map();
+  // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条；speakers：签过 text 的人。
+  const neighbors = new Map(), interactions = createInteractions(), calls = new Map(), speakers = new Set();
   let created = null;
 
   const termsOf = author => [...people.get(author)?.values() ?? []], openTerm = author => termsOf(author).find(term => term.closedAt === null);
@@ -129,6 +130,7 @@ export function createGroupState(group) {
           entry.attachments = Object.hasOwn(body, 'about') ? [] : cleanAttachments(body.attachments);
           entry.event = eventOf(record, hash, entry.attachments);
           interactions.add(entry);
+          speakers.add(author);
           if (typeof body.call === 'string') calls.set(`${author}\n${body.call}`, entry);
         }
         return false;
@@ -290,5 +292,7 @@ export function createGroupState(group) {
 
     /** 已入账的 text 条数（含被拉黑隐藏的）。 */
     textCount: () => texts.length,
+    /** 签过 text 的人（含已退群、被拉黑的）：个人公钥。 */
+    speakers: () => [...speakers],
   };
 }

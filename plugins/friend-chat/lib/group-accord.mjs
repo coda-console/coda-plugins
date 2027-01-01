@@ -10,16 +10,23 @@ import { REQUEST_KIND } from './group-seal.mjs';
 export const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const KINDS = new Set([GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND]);
 
+const NO_IDENTITY = '请先在「设置 › 身份」绑定个人身份';
+const NOT_ACTIVE = '本机签名证书已过期或未生效，打开客户端后自动续期';
+const NOT_PERSONAL = '本机当前不是以个人身份签名，请先在「设置 › 身份」绑定个人身份';
+
 /**
- * 本机 Accord 记录里群引擎要用的：`{ selfRoot, selfMachine, certified, certFrom, certUntil, friends, blocked }`；没绑个人根时 selfRoot 为 null，
- * certified 表示此刻能以个人身份签发（24h 个人证书有效、本机记录的作者就是个人根），certFrom、certUntil 是这张证书的起止时刻（不知道为 null）。
+ * 本机 Accord 记录里插件要用的：`{ selfRoot, selfMachine, certified, reason, certFrom, certUntil, friends, blocked }`；没绑个人根时 selfRoot 为 null，
+ * certified 表示此刻能以个人身份签发（24h 个人证书有效、本机记录的作者就是个人根），不能时 reason 是给用户看的原因（能则为 null），
+ * certFrom、certUntil 是这张证书的起止时刻（不知道为 null）。
  */
 export function accordView(entry) {
   const certificate = entry?.status?.certificate ?? null;
+  const reason = !certificate?.root ? NO_IDENTITY : certificate.active !== true ? NOT_ACTIVE : entry?.spec?.author !== certificate.root ? NOT_PERSONAL : null;
   return {
     selfRoot: certificate?.root ?? null,
     selfMachine: certificate?.key ?? entry?.spec?.author ?? null,
-    certified: Boolean(certificate?.root) && certificate.active === true && entry?.spec?.author === certificate.root,
+    certified: reason === null,
+    reason,
     certFrom: Number.isSafeInteger(certificate?.from) ? certificate.from : null,
     certUntil: Number.isSafeInteger(certificate?.until) ? certificate.until : null,
     friends: entry?.status?.friends ?? [],

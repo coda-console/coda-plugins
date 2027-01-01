@@ -7,14 +7,14 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { attachmentParts, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia, outgoingParts } from './envelope.mjs';
-import { identityTitles } from '@coda-console/protocol/accord';
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
 import { accordView } from './group-accord.mjs';
-import { groupNames, groupTitle } from './group-title.mjs';
-import { renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
-import { accepted, checkInput, peopleIn, present } from './interactions.mjs';
+import { groupTitle } from './group-title.mjs';
+import { renderIdenticonPng } from './identity.mjs';
+import { accepted, checkInput, present } from './interactions.mjs';
+import { displayNames } from './names.mjs';
 import { fitting } from './page-size.mjs';
 import { runAll } from './teardown.mjs';
 
@@ -71,12 +71,13 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   // 证书在 current 时刻是否落在有效窗口 from <= current <= until 内（与宿主一致；缺的一端不限）。
   const within = (certificate, current) => !(Number.isFinite(certificate?.from) && current < certificate.from)
     && !(Number.isFinite(certificate?.until) && current > certificate.until);
-  // 此刻的准入：`{ peers, certificate, inWindow, canSign }`；inWindow 是采样此刻证书是否在有效窗口内，canSign 另要它。
+  // 此刻的准入：`{ view, certificate, inWindow, canSign }`；inWindow 是采样此刻证书是否在有效窗口内，canSign 另要它。
   function standing(entry) {
-    const peers = resolveAccordPeers(entry), certificate = entry?.status?.certificate ?? null;
+    const view = accordView(entry), certificate = entry?.status?.certificate ?? null;
     const inWindow = certificate !== null && within(certificate, now());
-    return { peers, certificate, inWindow, canSign: peers.canSign && inWindow };
+    return { view, certificate, inWindow, canSign: view.certified && inWindow };
   }
+  const namesOf = async (view, listed) => displayNames({ view, groups: listed, invites: await groups.membership.listPendingInvites() });
 
   // 这一刻应有的 coda/session@1 记录：key → { spec, status }。
   async function projection(state) {
@@ -87,10 +88,10 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     }
     // 本人几台机器都有这些群，只由其中一台发布会话。
     const claimed = await groups.membership.claimSessions(listed.map(one => one.group), provide);
-    const names = groupNames(root, state.peers.friends, listed), container = { id: `${root}:groups`, title: '群聊' };
+    const names = await namesOf(state.view, listed), container = { id: `${root}:groups`, title: '群聊' };
     for (const one of listed) {
       if (!claimed.has(one.group)) continue;
-      const reason = !one.active ? LEFT : state.canSign ? null : state.peers.reason ?? EXPIRED;
+      const reason = !one.active ? LEFT : state.canSign ? null : state.view.reason ?? EXPIRED;
       entries.set(`${root}:${one.group}`, {
         spec: { title: groupTitle(one, root, names), container },
         status: {
@@ -285,12 +286,11 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   }
 
   async function readGroup({ root, group }, input) {
-    const page = await groups.messages.readMessages(group, input), { members } = await groups.membership.getGroup(group);
-    const titles = identityTitles([root, ...members.map(member => member.author), ...peopleIn(page.messages)]);
+    const page = await groups.messages.readMessages(group, input), names = await namesOf(accordView(accord), await groups.membership.listGroups());
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
       : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
-    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
+    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, names), senderName: names.get(message.sender), ...partsOf(message, attachments) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -317,7 +317,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     const parts = media ? [] : outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
     const { active } = await groups.membership.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
-    if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
+    if (!state.canSign) throw coda.error('invalid_state', state.view.reason ?? EXPIRED, { effects: 'none' });
     // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回所签消息自己的 cursor。
     return inOrder(group, async () => {
       const { sent: already, author } = await groups.messages.checkInteraction(group, input);
