@@ -215,7 +215,10 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
         _meta: params?._meta?.['coda/sessionInstructions'] ? { 'coda/sessionInstructions': params._meta['coda/sessionInstructions'] } : undefined } };
     } else if (method === 'initialize') {
       providers = params?._meta?.coda?.providerMcpNames;
-      value = { jsonrpc: '2.0', id, method, params: { protocolVersion: params?.protocolVersion, clientInfo: params?.clientInfo } };
+      // Of what Coda can do only this reaches the entry: that it takes usage as a turn goes.
+      const liveUsage = params?.clientCapabilities?._meta?.coda?.liveUsage;
+      value = { jsonrpc: '2.0', id, method, params: { protocolVersion: params?.protocolVersion, clientInfo: params?.clientInfo,
+        ...(liveUsage && { clientCapabilities: { _meta: { coda: { liveUsage } } } }) } };
     } else if (method === 'session/list') {
       value = { jsonrpc: '2.0', id, method, params: { cwd, cursor: params?.cursor } };
     } else if (method === '_session/steering') {

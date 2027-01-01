@@ -23,9 +23,12 @@
 //     of the turn before, one this process saw no `turn/started` of, so it sets what was seen and counts nothing.
 //   - `total` falls when Codex resets the count as the context fills: what can be confirmed then is that response's own `last`,
 //     never a negative increase.
+// What is counted and not told yet is told as the turn goes too (`unsaid`, toldAsItGoes, live-usage.mjs), as an answer would tell it now; what
+// an answer has taken and is not written yet is still in it. It is a reading alone: the answers are told all the same.
 // A prompt that sent no model request (`/status`) has no increase and no usage. Cache writes are part of `input` in Codex's count as
 // cache reads are: the uncached input leaves out both.
 import { services, tellable } from './providers.mjs';
+import { LiveUsage, takesLiveUsage } from './live-usage.mjs';
 
 const FIELDS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const counts = value => Object.fromEntries(FIELDS.map(field => [field, Number.isSafeInteger(value?.[field]) && value[field] > 0 ? value[field] : 0]));
@@ -41,7 +44,8 @@ const slotOf = time => Math.floor(time / SLOT_MS);
 
 export class SessionUsage {
   // `spent`: what is not told yet, by thread and by the ten minutes it was used in: `{ at, value }`, `at` the last of it.
-  seen = new Map(); started = new Set(); spent = new Map(); models = new Map();
+  // `handing`: what of it was taken and is not written to Coda yet, each as `spent` is, kept for what is told as the turn goes (`keeping`).
+  seen = new Map(); started = new Set(); spent = new Map(); models = new Map(); handing = [];
   constructor({ now = Date.now } = {}) { this.now = now; }
   // What Codex tells of the session's threads, as codex-acp's event handler is given it; `at`: when it came.
   notice({ method, params }, at = this.now()) {
@@ -66,8 +70,23 @@ export class SessionUsage {
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
   // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
   // model as Coda has it, with times alone; so is a part with no name to be told by.
-  take(rootThreadId, own, chosen) {
-    const spent = [...this.spent].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
+  take(rootThreadId, own, chosen, keeping = false) {
+    const usage = this.tell(this.spent, rootThreadId, own, chosen);
+    if (usage && keeping) this.handing.push(this.spent);
+    if (usage) this.spent = new Map();
+    return usage;
+  }
+  // What is not written to Coda yet, as `take` would tell it now; nothing is taken.
+  unsaid(rootThreadId, own, chosen) {
+    const all = new Map();
+    for (const [threadId, slots] of [...this.handing, this.spent].flatMap(spent => [...spent])) {
+      const sums = all.get(threadId) ?? all.set(threadId, new Map()).get(threadId);
+      for (const [slot, { at, value }] of slots) { const before = sums.get(slot); sums.set(slot, before ? { at: Math.max(at, before.at), value: sum(before.value, value) } : { at, value }); }
+    }
+    return this.tell(all, rootThreadId, own, chosen);
+  }
+  tell(counted, rootThreadId, own, chosen) {
+    const spent = [...counted].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
     if (!spent.length) return null;
     const now = slotOf(this.now()), timed = spent.some(({ slot }) => slot !== now);
     const all = spent.map(({ value }) => value).reduce(sum), four = told(all);
@@ -89,7 +108,6 @@ export class SessionUsage {
     for (const part of parts) { const less = Math.min(lack, part.inputTokens); part.inputTokens -= less; lack -= less; }
     const breakdown = (timed || named.length > 1) && named.every(({ label }) => label)
       ? named.map(({ label, at }, i) => ({ ...label, ...(timed ? { at: new Date(at).toISOString() } : {}), ...parts[i] })).filter(part => !timed || Object.keys(four).some(field => part[field] > 0)) : [];
-    this.spent = new Map();
     return { totalTokens: four.inputTokens + four.outputTokens + four.cachedReadTokens + four.cachedWriteTokens, ...four, thoughtTokens: all.reasoningOutputTokens,
       ...(breakdown.length ? { breakdown } : {}) };
   }
@@ -101,12 +119,15 @@ export function codexUsage({ now = Date.now } = {}) {
   const sessions = new Map(), held = new Map(), states = new Map();
   const of = rootThreadId => sessions.get(rootThreadId) ?? sessions.set(rootThreadId, new SessionUsage({ now })).get(rootThreadId);
   const safely = (work, fallback = null) => { try { return work(); } catch (error) { process.stderr.write(`Codex 用量统计出错：${error.message}\n`); return fallback; } };
-  const take = sessionState => {
+  const named = sessionState => {
     const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
-    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model);
+    return [sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model];
   };
-  return {
-    notice: (rootThreadId, notification) => safely(() => of(rootThreadId).notice(notification)),
+  const take = sessionState => of(sessionState.sessionId).take(...named(sessionState), !!usages.changed);
+  const usages = {
+    // Given by what tells of it as the turn goes (toldAsItGoes): called with the session whose count has changed.
+    changed: null,
+    notice: (rootThreadId, notification) => safely(() => { of(rootThreadId).notice(notification); if (notification.method === 'thread/tokenUsage/updated') usages.changed?.(rootThreadId); }),
     // What a thread with no handler says that counts: the start of a turn, and its count, the first and the latest of each ten minutes,
     // with when each came.
     held({ method, params }) {
@@ -123,6 +144,7 @@ export function codexUsage({ now = Date.now } = {}) {
       const each = held.get(threadId);
       held.delete(threadId);
       if (each) for (const kept of new Set([...each.starts, each.first, ...each.last.values()])) if (kept) safely(() => of(rootThreadId).notice(kept.notification, kept.at));
+      if (each) usages.changed?.(rootThreadId);
     },
     // A prompt of the session begins: its state is what the usage told as the process ends (`ended`) is named by.
     began(sessionState) { states.set(sessionState.sessionId, sessionState); },
@@ -145,9 +167,33 @@ export function codexUsage({ now = Date.now } = {}) {
     }, error),
     // What the session used that no answer told, as its Codex process ended.
     ended: sessionId => safely(() => { const state = states.get(sessionId); return state ? services.usage(state, take(state)) : null; }),
+    // What the session used that is not written to Coda yet, as an answer would tell it now; and that what was taken of it is written.
+    unsaid(sessionId) { const state = states.get(sessionId); return state ? services.usage(state, of(sessionId).unsaid(...named(state))) : null; },
+    written: sessionId => { of(sessionId).handing = []; },
   };
+  return usages;
 }
 export const usage = codexUsage();
+
+// What is used is told Coda as the turn goes, where its `initialize` takes that (`fromCoda`, each message as Coda sent it). `write` writes
+// a message to Coda; `written` is told each as it is written, and right after an answer to a prompt, or a report with usage, writes what is left.
+export function toldAsItGoes(write, usages = usage) {
+  const prompts = new Map(), live = new LiveUsage({ read: usages.unsaid, say: write });
+  return {
+    fromCoda({ method, id, params }) {
+      if (method === 'initialize' && takesLiveUsage(params)) { live.enabled = true; usages.changed = sessionId => live.changed(sessionId); }
+      else if (live.enabled && method === 'session/prompt' && id != null) prompts.set(id, params?.sessionId);
+    },
+    written(message) {
+      if (!live.enabled) return;
+      const answered = message.method === undefined && prompts.has(message.id);
+      if (!answered && !(message.method === '_coda/wait' && message.params.usage)) return;
+      const sessionId = answered ? prompts.get(message.id) : message.params.sessionId;
+      if (answered) prompts.delete(message.id);
+      usages.written(sessionId); live.handed(sessionId);
+    },
+  };
+}
 
 const patches = [
   // ChatGPT groups usage by thread source and turn trigger. ACP has no trigger information here, so default its

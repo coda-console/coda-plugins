@@ -23,7 +23,7 @@ import { codexOptionsAsShown } from './options.mjs';
 import { instructedCodexThreads } from './instructions.mjs';
 import { promptRequiredCodexSteering } from './steering.mjs';
 import { servedCodexModels } from './providers.mjs';
-import { countedCodexUsage, usage } from './usage.mjs';
+import { countedCodexUsage, toldAsItGoes, usage } from './usage.mjs';
 import { input, listen, relayedCodexStreams } from './relay.mjs';
 import { CodexWaits } from './waits.mjs';
 import { CodexReviews } from './reviews.mjs';
@@ -68,7 +68,8 @@ if (!env.CODEX_PATH && usesAccountBridge(env) && env.CODA_PLUGIN_STATE) {
 const version = codexVersion();
 const waits = new CodexWaits({ agentInfo: version ? { name: 'codex', version } : null, say: message => say(message) }), parse = line => { try { return JSON.parse(line); } catch { return null; } };
 const reviews = new CodexReviews(), questions = new CodexQuestions(), unrecognized = new CodexUnrecognized();
-const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
+const write = message => process.stdout.write(`${JSON.stringify(message)}\n`), live = toldAsItGoes(write);
+const say = message => { for (const each of waits.toCoda(message)) { write(each); live.written(each); } };
 const toCodex = message => {
   const { agent, coda } = waits.fromCoda(message);
   for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
@@ -95,6 +96,7 @@ listenUnrecognized(report => { for (const each of unrecognized.report({ ...repor
 readLines(process.stdin).on('line', line => {
   const message = parse(line);
   if (!message || typeof message !== 'object') return;
+  live.fromCoda(message);
   waits.codaRequest(message);
   unrecognized.fromCoda(message);
   pass(questions.fromCoda(message));
