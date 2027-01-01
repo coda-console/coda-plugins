@@ -14,13 +14,16 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    uses: ./.github/workflows/ci.yml
   # 本次要发的包与版本（npm 上还没有的那些）：archives 与 publish 共用这一份清单，只在清单里有相应平台子包时才下载它的归档。
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
       pending: ${{ steps.plan.outputs.pending }}
+      tested: ${{ steps.ci.outputs.tested }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,8 +33,19 @@ jobs:
         run: |
           pending=$(node scripts/publish-npm.mjs --emit-plan)
           echo "pending=$pending" >> "$GITHUB_OUTPUT"
+      - id: ci
+        if: github.event_name == 'push' && !github.event.forced && steps.plan.outputs.pending == '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-tests.mjs --pr-tested >> "$GITHUB_OUTPUT"
+  check:
+    needs: plan
+    # 只省去空计划且 PR 已跑完全量的重复检查。计划失败也保留 main 的检查。
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.pending != '[]' || needs.plan.outputs.tested != 'true') }}
+    uses: ./.github/workflows/ci.yml
   archives:
     needs: plan
+    if: needs.plan.outputs.pending != '[]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
