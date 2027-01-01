@@ -69,27 +69,21 @@ const NONE_OF_THE_ABOVE = 'None of the above', ITS_DESCRIPTION = 'Provide a diff
 
 // That form as Coda is asked it, and what the answer needs of it: each question's id in codex-acp's form (`id`), the field
 // it has in Coda's (`key`) and codex-acp's field for its note (`note`, none where it takes no answer of the user's own).
-// Null for any other form, which is left as it is.
+// The fields are named as the other questions' are, `q{i}` in the order asked: Coda keeps a card's fields sorted by name,
+// and shows them so. Null for any other form, which is left as it is.
 export function userInputForm(params) {
   if (params?.mode !== 'form' || params.message !== USER_INPUT || !record(params._meta?.codex) || !('autoResolutionMs' in params._meta.codex)) return null;
-  const fields = Object.entries(params.requestedSchema?.properties ?? {});
+  const fields = params.requestedSchema?.properties ?? {};
   const isNote = field => field?._meta?.codex?.role === 'user_note';
-  const asked = fields.filter(([, field]) => !isNote(field));
+  // `required` keeps the order Codex asked in whatever the ids are; an object lists those that are numbers by their value.
+  const asked = (params.requestedSchema?.required ?? []).map(id => [id, fields[id]]);
   if (!asked.length || !asked.every(([, field]) => typeof field?._meta?.codex?.isOther === 'boolean')) return null;
   // Codex asks to approve an MCP tool call this way where it does not as an MCP elicitation: an approval, not a question.
   if (asked.some(([id]) => id.startsWith('mcp_tool_call_approval'))) return null;
-  const notes = new Map(fields.filter(([, field]) => isNote(field)).map(([id, field]) => [field._meta.codex.questionId, id]));
-  // An id that reads as the own answer of another question (`a_other` beside `a`) would be taken for that field.
-  const ids = new Set(asked.map(([id]) => id));
-  const keyOf = id => {
-    if (!['_other', '_custom'].some(end => id.endsWith(end) && ids.has(id.slice(0, -end.length)))) return id;
-    let key = `${id}_question`;
-    while (ids.has(key)) key += '_';
-    return key;
-  };
+  const notes = new Map(Object.entries(fields).filter(([, field]) => isNote(field)).map(([id, field]) => [field._meta.codex.questionId, id]));
   const properties = {};
-  const questions = asked.map(([id, field]) => {
-    const key = keyOf(id), note = notes.get(id);
+  const questions = asked.map(([id, field], i) => {
+    const key = `q${i}`, note = notes.get(id);
     if (!note) { properties[key] = field; return { id, key, note }; }
     // codex-acp adds its option unless the model gave one of that name, which stays the model's.
     const last = field.oneOf.at(-1), added = last?.const === NONE_OF_THE_ABOVE && last.description === ITS_DESCRIPTION;
@@ -97,9 +91,8 @@ export function userInputForm(params) {
     properties[`${key}_other`] = { type: 'string', title: '其他' };
     return { id, key, note };
   });
-  const keys = new Map(questions.map(({ id, key }) => [id, key]));
   return { questions, params: { ...params, message: 'Codex 需要你的回答',
-    requestedSchema: { ...params.requestedSchema, properties, required: (params.requestedSchema.required ?? []).map(id => keys.get(id) ?? id) },
+    requestedSchema: { ...params.requestedSchema, properties, required: questions.map(({ key }) => key) },
     _meta: { ...params._meta, coda: { supplement: { images: true } } } } };
 }
 
@@ -206,7 +199,7 @@ export class CodexQuestions {
     // Unanswered cards are withdrawn; the turn ends once codex-acp's prompt does, or now when none runs, as cancelled when
     // it waited for any.
     if (message.method === 'session/cancel') {
-      const withdrawn = [...turn.cards.keys()].map(id => ({ jsonrpc: '2.0', method: '$/cancel_request', params: { id } }));
+      const withdrawn = [...turn.cards.keys()].map(id => ({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }));
       turn.cancelled ||= turn.cards.size + turn.steers.size + turn.queued.length > 0;
       turn.cards.clear(); turn.steers.clear(); turn.queued = []; turn.sent = null;
       if (turn.running) return { agent: [message], coda: withdrawn };

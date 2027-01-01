@@ -280,7 +280,7 @@ Codex 把每次调用报成一条 `delivery: "async"` 的完整 Agent 消息、�
 - **等卡片时**：停止会话撤回没答的卡片（`$/cancel_request`），把取消转给 codex-acp，这一轮按取消结束；
   Codex 已停下时收到的插话作为下一次 `session/prompt` 跑、回 `injected`，仍算这一轮，卡片保留。
 - **同步提问**（`request_user_input`，计划模式里用；`item/tool/requestUserInput`）：表单由 codex-acp 自己发，插件在它和 Coda 之间改写成与上面同样的样子
-  （标题、补充说明声明、`<题目 id>_other` 与「其他（写在下面）」），去掉 codex-acp 加的 `None of the above` 选项和 `Additional answer or note` 字段；
+  （标题、补充说明声明、按 Codex 问的先后编号的字段 `q{i}` 与 `q{i}_other`、「其他（写在下面）」），去掉 codex-acp 加的 `None of the above` 选项和 `Additional answer or note` 字段；
   答案再改回 codex-acp 的字段，Codex 收到的和在它自己的终端里答的一样（选自填是 `None of the above` 加 `user_note: <文字>`）。
   补充说明和不答的原因都作为 `user_note: …` 放在最后一题的答案里。图片先经插话进到这一轮，插话有了结果才放行答案，所以两者在同一次模型请求里；
   模型不收图片时只少了图片。等卡片时停止，扣着的答案按取消处理。Codex 给 MCP 工具审批用的同名请求不改。

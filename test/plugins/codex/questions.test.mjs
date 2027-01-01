@@ -123,13 +123,13 @@ test('a cancel withdraws the open cards and ends Coda\'s turn as cancelled, now 
   held.questions.fromAgent(ended(1));
   const cancel = { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 's' } };
   assert.deepEqual(held.questions.fromCoda(cancel), { agent: [cancel], coda: [
-    { jsonrpc: '2.0', method: '$/cancel_request', params: { id: held.card } }, ended(1, 'cancelled')] });
+    { jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: held.card } }, ended(1, 'cancelled')] });
   // The withdrawn card's answer is not Codex's to hear.
   assert.deepEqual(held.questions.fromCoda({ jsonrpc: '2.0', id: held.card, result: { action: 'cancel' } }), { agent: [], coda: [] });
 
   // codex-acp's prompt may still end as done when Codex's turn already had: Coda's still ends as cancelled.
   const running = asked();
-  assert.deepEqual(running.questions.fromCoda(cancel), { agent: [cancel], coda: [{ jsonrpc: '2.0', method: '$/cancel_request', params: { id: running.card } }] });
+  assert.deepEqual(running.questions.fromCoda(cancel), { agent: [cancel], coda: [{ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: running.card } }] });
   assert.deepEqual(running.questions.fromAgent(ended(1)), { agent: [], coda: [ended(1, 'cancelled')] });
 });
 
@@ -272,7 +272,7 @@ for (const path of ['message', 'after', 'during', 'cancel']) test(`through the r
   if (path === 'cancel') {
     proc.notify('session/cancel', { sessionId });
     assert.equal((await turn).stopReason, 'cancelled');
-    assert.deepEqual(messages.filter(m => m.method === '$/cancel_request').map(m => m.params.id), [asked.id]);
+    assert.deepEqual(messages.filter(m => m.method === '$/cancel_request').map(m => m.params.requestId), [asked.id]);
     return;
   }
   proc.respond(asked.id, ANSWER);
@@ -338,27 +338,42 @@ test('codex-acp\'s form of a synchronous question is asked as Codex\'s other que
   const { card } = input_asked();
   assert.deepEqual(card, { jsonrpc: '2.0', id: 7, method: 'elicitation/create', params: {
     sessionId: 's', toolCallId: 'plan-call', mode: 'form', message: 'Codex 需要你的回答',
-    requestedSchema: { type: 'object', required: ['store', 'first'], properties: {
-      store: { ...FIRST, oneOf: [...STORE, OTHERWISE] }, store_other: { type: 'string', title: '其他' }, first: SECOND } },
+    requestedSchema: { type: 'object', required: ['q0', 'q1'], properties: {
+      q0: { ...FIRST, oneOf: [...STORE, OTHERWISE] }, q0_other: { type: 'string', title: '其他' }, q1: SECOND } },
     _meta: { codex: { autoResolutionMs: null }, coda: { supplement: { images: true } } } } });
-  assert.deepEqual(Object.keys(card.params.requestedSchema.properties), ['store', 'store_other', 'first']);
+  assert.deepEqual(Object.keys(card.params.requestedSchema.properties), ['q0', 'q0_other', 'q1']);
   // A question that takes words alone stays as it is.
-  assert.deepEqual(input_asked(input({ name: FREE }, ['name'])).card.params.requestedSchema.properties, { name: FREE });
+  assert.deepEqual(input_asked(input({ name: FREE }, ['name'])).card.params.requestedSchema.properties, { q0: FREE });
 });
 
-test('a model\'s own None of the above is its option, and an id read as another\'s own answer is asked under another name', () => {
+test('a model\'s own None of the above is its option, and ids that read as one another\'s fields are kept apart', () => {
   const mine = { const: 'None of the above', title: 'None of the above', description: '都不要' };
   const own = input({ store: { ...FIRST, oneOf: [STORE[0], mine] }, store_note: noted('store') }, ['store']);
-  assert.deepEqual(input_asked(own).card.params.requestedSchema.properties.store.oneOf, [STORE[0], mine, OTHERWISE]);
-  assert.deepEqual(told(added({ store: 'None of the above' }), own), { action: 'accept', content: { store: 'None of the above' } });
+  assert.deepEqual(input_asked(own).card.params.requestedSchema.properties.q0.oneOf, [STORE[0], mine, OTHERWISE]);
+  assert.deepEqual(told(added({ q0: 'None of the above' }), own), { action: 'accept', content: { store: 'None of the above' } });
 
   // codex-acp names the note of `store_note`'s neighbour around it.
   const clash = input({ store: FIRST, store_note1: noted('store'), store_note: FREE, store_other: SECOND }, ['store', 'store_note', 'store_other']);
   const { card } = input_asked(clash);
-  assert.deepEqual(Object.keys(card.params.requestedSchema.properties), ['store', 'store_other', 'store_note', 'store_other_question']);
-  assert.deepEqual(card.params.requestedSchema.required, ['store', 'store_note', 'store_other_question']);
-  assert.deepEqual(told(added({ store: 'coda:other', store_other: ' DuckDB ', store_note: 'coda', store_other_question: '手机' }), clash),
+  assert.deepEqual(Object.keys(card.params.requestedSchema.properties), ['q0', 'q0_other', 'q1', 'q2']);
+  assert.deepEqual(card.params.requestedSchema.required, ['q0', 'q1', 'q2']);
+  assert.deepEqual(told(added({ q0: 'coda:other', q0_other: ' DuckDB ', q1: 'coda', q2: '手机' }), clash),
     { action: 'accept', content: { store: 'None of the above', store_note1: ['DuckDB'], store_note: 'coda', store_other: '手机' } });
+});
+
+test('the card keeps the order Codex asked in though the ids sort the other way, and each answer goes back to its question', () => {
+  // Coda stores a card with its fields sorted by name, and shows them so; `store` is asked before `first`.
+  const titles = form => {
+    const { properties } = input_asked(form).card.params.requestedSchema;
+    return Object.keys(properties).sort().filter(key => !key.endsWith('_other')).map(key => properties[key].title);
+  };
+  assert.deepEqual(titles(TWO()), [FIRST.title, SECOND.title]);
+  assert.deepEqual(told(added({ q0: 'Postgres', q1: '网页' })), { action: 'accept', content: { store: 'Postgres', first: '网页' } });
+  // Ids that are numbers, which an object lists by their value: the order asked is still the card's.
+  const numbered = () => input({ 2: FIRST, '2_note': noted('2'), 1: SECOND }, ['2', '1']);
+  assert.deepEqual(titles(numbered()), [FIRST.title, SECOND.title]);
+  assert.deepEqual(told(added({ q0: 'coda:other', q0_other: 'DuckDB', q1: '网页' }), numbered()),
+    { action: 'accept', content: { 2: 'None of the above', '2_note': ['DuckDB'], 1: '网页' } });
 });
 
 test('no other form is touched: an MCP server\'s, a tool approval\'s, and Codex\'s approval of an MCP tool asked as a question', () => {
@@ -377,22 +392,22 @@ test('no other form is touched: an MCP server\'s, a tool approval\'s, and Codex\
 });
 
 test('the answer goes back in codex-acp\'s own fields: an option as it is, an answer written as None of the above with its note', () => {
-  assert.deepEqual(told(added({ store: 'Postgres', first: '网页' })), { action: 'accept', content: { store: 'Postgres', first: '网页' } });
-  assert.deepEqual(told(added({ store: 'coda:other', store_other: '用 DuckDB', first: '手机' })),
+  assert.deepEqual(told(added({ q0: 'Postgres', q1: '网页' })), { action: 'accept', content: { store: 'Postgres', first: '网页' } });
+  assert.deepEqual(told(added({ q0: 'coda:other', q0_other: '用 DuckDB', q1: '手机' })),
     { action: 'accept', content: { store: 'None of the above', store_note: ['用 DuckDB'], first: '手机' } });
-  assert.deepEqual(told(added({ name: 'coda' }), input({ name: FREE }, ['name'])), { action: 'accept', content: { name: 'coda' } });
+  assert.deepEqual(told(added({ q0: 'coda' }), input({ name: FREE }, ['name'])), { action: 'accept', content: { name: 'coda' } });
 });
 
 test('what the user added is a user_note of the last question, beside what it already has', () => {
   const note = words('保留网格\n- /tmp/a.png');
   // The last question takes no note of its own: the note joins its values, said to be of the whole card.
-  assert.deepEqual(told(added({ store: 'Postgres', first: '网页' }, note)).content,
+  assert.deepEqual(told(added({ q0: 'Postgres', q1: '网页' }, note)).content,
     { store: 'Postgres', first: ['网页', 'user_note: 对整张卡的补充（不只这一题）：保留网格\n- /tmp/a.png'] });
   // The only question, written by the user: both notes kept.
-  assert.deepEqual(told(added({ store: 'coda:other', store_other: '用 DuckDB' }, note), ONE()).content,
+  assert.deepEqual(told(added({ q0: 'coda:other', q0_other: '用 DuckDB' }, note), ONE()).content,
     { store: 'None of the above', store_note: ['用 DuckDB', '保留网格\n- /tmp/a.png'] });
-  assert.deepEqual(told(added({ store: 'Postgres' }, note), ONE()).content, { store: 'Postgres', store_note: ['保留网格\n- /tmp/a.png'] });
-  assert.deepEqual(told(added({ name: 'coda' }, note), input({ name: FREE }, ['name'])).content, { name: ['coda', 'user_note: 保留网格\n- /tmp/a.png'] });
+  assert.deepEqual(told(added({ q0: 'Postgres' }, note), ONE()).content, { store: 'Postgres', store_note: ['保留网格\n- /tmp/a.png'] });
+  assert.deepEqual(told(added({ q0: 'coda' }, note), input({ name: FREE }, ['name'])).content, { name: ['coda', 'user_note: 保留网格\n- /tmp/a.png'] });
 });
 
 test('not answered with the reason why, codex-acp is given that as the note of the question; without one, as it was', () => {
@@ -409,7 +424,7 @@ test('not answered with the reason why, codex-acp is given that as the note of t
 });
 
 // A card of one synchronous question answered with a picture: the steer that takes it in, and what codex-acp is to be told.
-const PICTURED = added({ store: 'Postgres' }, words('看图'), PICTURE);
+const PICTURED = added({ q0: 'Postgres' }, words('看图'), PICTURE);
 const RELEASED = { jsonrpc: '2.0', id: 7, result: { action: 'accept', content: { store: 'Postgres', store_note: ['看图'] } } };
 function pictured() {
   const { questions } = input_asked(ONE());
@@ -468,7 +483,7 @@ const USER_INPUT = [{ id: 'store', header: '存储', question: '数据存在哪�
   options: STORE.map(({ const: label, description }) => ({ label, description })) },
 { id: 'first', header: '顺序', question: '先做哪一端？', isOther: true, isSecret: false, options: [{ label: '网页', description: '先出网页' }, { label: '手机', description: '先出手机' }] }];
 const VISION = [{ ...MODEL, inputModalities: ['text', 'image'] }];
-const REPLY = { store: 'coda:other', store_other: '用 DuckDB', first: '网页' };
+const REPLY = { q0: 'coda:other', q0_other: '用 DuckDB', q1: '网页' };
 const NOTED = 'user_note: 对整张卡的补充（不只这一题）：先别发 latest\n- /tmp/npm.log';
 async function inputThrough(t, env = {}) {
   const run = await through(t, 'plan-question', { FAKE_CODEX_USER_INPUT: JSON.stringify(USER_INPUT), FAKE_CODEX_MODELS: JSON.stringify(VISION), ...env });
@@ -481,9 +496,9 @@ test('through the real adapter: a synchronous question is one Codex card, and it
   assert.deepEqual([asked.params.sessionId, asked.params.toolCallId, asked.params.message, asked.params._meta.coda],
     [sessionId, 'plan-call', 'Codex 需要你的回答', { supplement: { images: true } }]);
   const { properties, required } = asked.params.requestedSchema;
-  assert.deepEqual([Object.keys(properties), required], [['store', 'store_other', 'first', 'first_other'], ['store', 'first']]);
-  assert.deepEqual(properties.store.oneOf, [...STORE, OTHERWISE]);
-  assert.deepEqual([properties.store.title, properties.store.description], ['数据存在哪？', '存储']);
+  assert.deepEqual([Object.keys(properties), required], [['q0', 'q0_other', 'q1', 'q1_other'], ['q0', 'q1']]);
+  assert.deepEqual(properties.q0.oneOf, [...STORE, OTHERWISE]);
+  assert.deepEqual([properties.q0.title, properties.q0.description], ['数据存在哪？', '存储']);
   proc.respond(asked.id, added(REPLY, NOTE, PICTURE));
   assert.equal((await turn).stopReason, 'end_turn');
   assert.deepEqual(lines('order.ndjson'), ['steered', 'answered']);
