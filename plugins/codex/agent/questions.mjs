@@ -8,6 +8,12 @@
 // its answer: given to Codex by steering while codex-acp's prompt runs, else as a prompt of the entry's own, whose output
 // and end are the same Coda turn's. What the user added to an answer (`_meta.coda.supplement`, text and pictures) follows
 // its text in that message; a model that takes no images is given it without them. Fails loudly once the adapter changes.
+//
+// Codex's synchronous questions (`request_user_input`, Plan mode's) codex-acp asks itself, with a form of its own, and
+// waits for. CodexQuestions asks Coda that form in the shape of the others (userInputForm) and gives codex-acp the answer in
+// its own fields (userInputAnswer): what was added, and the reason of a refusal, as a `user_note` of the last question, which
+// Codex reads in the result of the call. Pictures are steered into the turn that waits, and the answer given once codex-acp
+// has answered that, so that both are in the request that follows.
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const none = { agent: [], coda: [] };
 export const OTHER = 'coda:other';
@@ -56,6 +62,70 @@ export function questionForm(sessionId, questions) {
     _meta: { coda: { holdsTurn: false, supplement: { images: true } } } };
 }
 
+// codex-acp 1.12.0's form of Codex's synchronous questions: its message; and the option it adds to a question that takes an
+// answer of the user's own, written in a field beside it (`user_note`).
+const USER_INPUT = 'Codex needs your input to continue.';
+const NONE_OF_THE_ABOVE = 'None of the above', ITS_DESCRIPTION = 'Provide a different answer in the note field.';
+
+// That form as Coda is asked it, and what the answer needs of it: each question's id in codex-acp's form (`id`), the field
+// it has in Coda's (`key`) and codex-acp's field for its note (`note`, none where it takes no answer of the user's own).
+// Null for any other form, which is left as it is.
+export function userInputForm(params) {
+  if (params?.mode !== 'form' || params.message !== USER_INPUT || !record(params._meta?.codex) || !('autoResolutionMs' in params._meta.codex)) return null;
+  const fields = Object.entries(params.requestedSchema?.properties ?? {});
+  const isNote = field => field?._meta?.codex?.role === 'user_note';
+  const asked = fields.filter(([, field]) => !isNote(field));
+  if (!asked.length || !asked.every(([, field]) => typeof field?._meta?.codex?.isOther === 'boolean')) return null;
+  // Codex asks to approve an MCP tool call this way where it does not as an MCP elicitation: an approval, not a question.
+  if (asked.some(([id]) => id.startsWith('mcp_tool_call_approval'))) return null;
+  const notes = new Map(fields.filter(([, field]) => isNote(field)).map(([id, field]) => [field._meta.codex.questionId, id]));
+  // An id that reads as the own answer of another question (`a_other` beside `a`) would be taken for that field.
+  const ids = new Set(asked.map(([id]) => id));
+  const keyOf = id => {
+    if (!['_other', '_custom'].some(end => id.endsWith(end) && ids.has(id.slice(0, -end.length)))) return id;
+    let key = `${id}_question`;
+    while (ids.has(key)) key += '_';
+    return key;
+  };
+  const properties = {};
+  const questions = asked.map(([id, field]) => {
+    const key = keyOf(id), note = notes.get(id);
+    if (!note) { properties[key] = field; return { id, key, note }; }
+    // codex-acp adds its option unless the model gave one of that name, which stays the model's.
+    const last = field.oneOf.at(-1), added = last?.const === NONE_OF_THE_ABOVE && last.description === ITS_DESCRIPTION;
+    properties[key] = { ...field, oneOf: [...(added ? field.oneOf.slice(0, -1) : field.oneOf), { const: OTHER, title: '其他（写在下面）' }] };
+    properties[`${key}_other`] = { type: 'string', title: '其他' };
+    return { id, key, note };
+  });
+  const keys = new Map(questions.map(({ id, key }) => [id, key]));
+  return { questions, params: { ...params, message: 'Codex 需要你的回答',
+    requestedSchema: { ...params.requestedSchema, properties, required: (params.requestedSchema.required ?? []).map(id => keys.get(id) ?? id) },
+    _meta: { ...params._meta, coda: { supplement: { images: true } } } } };
+}
+
+// What codex-acp is told of Coda's `result` for those questions (convertUserInputResponse reads the fields by its own ids,
+// an array as several answers, and says `user_note: ` before what is in a note field). A refusal with its reason is told as
+// an answer that has that alone, else Codex would read nothing of it; any other refusal, and a cancel, go as they are.
+export function userInputAnswer(questions, result) {
+  const accepted = result?.action === 'accept';
+  const reason = result?.action === 'decline' ? String(result._meta?.coda?.reason ?? '').trim() : '';
+  if (!accepted && !reason) return result;
+  const content = {};
+  const given = accepted && record(result.content) ? result.content : {};
+  for (const { id, key, note } of questions) {
+    if (given[key] !== undefined) content[id] = note && given[key] === OTHER ? NONE_OF_THE_ABOVE : given[key];
+    const own = note ? String(given[`${key}_other`] ?? '').trim() : '';
+    if (own) content[note] = [own];
+  }
+  const supplement = accepted && Array.isArray(result._meta?.coda?.supplement) ? result._meta.coda.supplement : [];
+  const added = supplement.filter(block => block?.type === 'text').map(block => block.text).join('\n').trim();
+  const said = reason || (added && questions.length > 1 ? `对整张卡的补充（不只这一题）：${added}` : added);
+  const { id, note } = questions.at(-1);
+  if (said && note) content[note] = [...content[note] ?? [], said];
+  else if (said) content[id] = [...[content[id] ?? []].flat().filter(value => String(value).trim()), `user_note: ${said}`];
+  return { action: 'accept', content };
+}
+
 // What the user said to a card, as the message Codex is told, a line a question. A decline with the host's reason
 // (coda-protocol「宿主当场拒绝表单」) is told as that text, once, as it is.
 export function answerText(questions, response) {
@@ -80,9 +150,47 @@ export class CodexQuestions {
     // Coda's turn: its prompt, the codex-acp prompt running in it and the answers that one was given, whether its cards hold it going, its cards and
     // steering in flight by id, the answers waiting for codex-acp's prompt to end, codex-acp's last reply, and whether a cancel withdrew what it waited for.
     this.turn = null; this.next = 0;
+    // The synchronous questions asked of Coda, by codex-acp's id of the request: what the answer needs (userInputForm), and
+    // whether it is waited for no more. And the answers held while their pictures are steered in, by the steer's id.
+    this.inputs = new Map(); this.held = new Map();
+  }
+  // The answer to a synchronous question, as codex-acp is to be told it: at once, or behind the steer of its pictures.
+  answered(message) {
+    const input = this.inputs.get(message.id);
+    this.inputs.delete(message.id);
+    if (!('result' in message)) return { agent: [message], coda: [] };
+    const reply = { ...message, result: userInputAnswer(input.questions, message.result) };
+    const supplement = message.result?.action === 'accept' ? message.result._meta?.coda?.supplement : null;
+    const pictures = !input.withdrawn && Array.isArray(supplement) ? supplement.filter(block => block?.type === 'image') : [];
+    if (!pictures.length) return { agent: [reply], coda: [] };
+    const id = `${OWN}${this.next++}`;
+    this.held.set(id, reply);
+    return { agent: [{ jsonrpc: '2.0', id, method: '_session/steering', params: { sessionId: input.sessionId,
+      prompt: [{ type: 'text', text: '用户回答提问时附上的图片：' }, ...pictures], _meta: { steering: { idleBehavior: 'promptRequired' } } } }], coda: [] };
+  }
+  // The answers held for their pictures that `those` names are waited for no longer: as they are, or `result` instead.
+  release(those = () => true, result) {
+    const released = [];
+    for (const [steer, reply] of this.held) {
+      if (!those(reply)) continue;
+      this.held.delete(steer);
+      released.push(result ? { ...reply, result } : reply);
+    }
+    return released;
   }
   // What Coda says: `agent`, what codex-acp is told; `coda`, what Coda is told here.
   fromCoda(message) {
+    if (!('method' in message) && this.inputs.has(message.id)) return this.answered(message);
+    const said = this.routed(message);
+    if (message.method !== 'session/cancel') return said;
+    // Stopped: no pictures for a question still open. An answer held for its pictures goes as cancelled, and not at once: given
+    // behind the steer's reply or the prompt's end, Codex has the stop by then and asks its model nothing more.
+    for (const input of this.inputs.values()) input.withdrawn = true;
+    if (this.held.size && this.turn) this.turn.stopped = true;
+    for (const [steer, reply] of this.held) this.held.set(steer, { ...reply, result: { action: 'cancel' } });
+    return said;
+  }
+  routed(message) {
     const turn = this.turn;
     if (message.method === 'session/prompt') {
       this.turn = { id: message.id, sessionId: message.params?.sessionId, running: message.id, sent: null, holds: false, cards: new Map(), steers: new Map(), queued: [], reply: null, cancelled: false };
@@ -114,11 +222,33 @@ export class CodexQuestions {
   // What codex-acp says, as said to Coda.
   fromAgent(message) {
     const turn = this.turn;
+    const input = message.method === 'elicitation/create' ? userInputForm(message.params) : null;
+    if (input) {
+      this.inputs.set(message.id, { questions: input.questions, sessionId: message.params.sessionId, withdrawn: false });
+      return { agent: [], coda: [{ ...message, params: input.params }] };
+    }
+    // codex-acp waits for an answer no more: a held one is given as cancelled, and one to come brings no pictures.
+    if (message.method === '$/cancel_request') {
+      const id = message.params?.requestId;
+      if (this.inputs.has(id)) this.inputs.get(id).withdrawn = true;
+      return { agent: this.release(reply => reply.id === id, { action: 'cancel' }), coda: [message] };
+    }
     if ('id' in message && !('method' in message)) {
+      // The steer of an answer's pictures: the answer follows, with them in the turn or, refused or not taken, without.
+      if (this.held.has(message.id)) {
+        const reply = this.held.get(message.id);
+        this.held.delete(message.id);
+        if (message.result?.outcome !== 'injected') process.stderr.write(`提问附的图片没有进这一轮：${message.error?.data ?? message.error?.message ?? message.result?.reason}\n`);
+        return { agent: [reply], coda: [] };
+      }
       if (turn && message.id === turn.running) {
         turn.running = null;
         if (refusedImages(message.error, turn.sent)) turn.queued.unshift(withoutImages(turn.sent)); else turn.reply = message;
-        return this.settle();
+        // Stopped with an answer held, Coda's turn ends as cancelled though Codex's may have ended as done by then.
+        if (turn.stopped && message.result) turn.reply = { ...message, result: { ...message.result, stopReason: 'cancelled' } };
+        // Its prompt over, nothing of it is waited for.
+        const released = this.release(), { agent, coda } = this.settle();
+        return { agent: [...released, ...agent], coda };
       }
       if (turn?.steers.has(message.id)) {
         const blocks = turn.steers.get(message.id);
