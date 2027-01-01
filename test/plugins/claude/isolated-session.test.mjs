@@ -25,11 +25,12 @@ const messages = text => ({ prompt: [{ type: 'text', text }] });
 async function isolatedSession(t, { login, now, offered = ['coda'], probed } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-session-'));
   const fixture = fixtureSdk(), launches = [], notifications = [], ends = [];
-  const c = { directory, launches, notifications, ends, holdStart: null };
+  const c = { directory, launches, notifications, ends, holdStart: null, command: process.execPath };
   const sdk = { ...fixture, query(input) {
     const query = fixture.query(input);
-    const child = input.options.spawnClaudeCodeProcess({ command: process.execPath,
+    const child = input.options.spawnClaudeCodeProcess({ command: c.command,
       args: ['-e', "process.stdin.on('end', () => setTimeout(() => {}, 40)).resume()"], cwd: directory, env: process.env });
+    child.on('error', error => c.holdStart.reject(error));
     const close = query.close.bind(query);
     query.close = () => { close(); child.stdin.end(); };
     if (input.options.resume) {
@@ -207,6 +208,98 @@ test('an isolated CLI is replaced for the next input once the lender signs in ot
   assert.equal((await turn('sixth')).stopReason, 'end_turn');
   assert.equal(launches.length, 3);
   assert.deepEqual(ends, []);
+});
+
+test('why an isolated CLI is started again is logged as it is, in fixed words alone; a first start and a turn in the same one log nothing', { timeout: 5000 }, async t => {
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = text => { logged.push(String(text)); return true; };
+  t.after(() => { process.stderr.write = write; });
+  let login = 'secret-one', hours = 0;
+  const c = await isolatedSession(t, { login: async () => login, now: () => hours * 3600_000 });
+  const { session, sessionId, launches, turn, ends } = c;
+  const asleep = () => until(t, () => session.phase === 'sleeping');
+  // The next turn is in another CLI, for `reason`, and the one after in the same.
+  const restarted = async reason => {
+    const before = launches.length;
+    logged.length = 0;
+    assert.equal((await turn('next')).stopReason, 'end_turn');
+    // The fixture's turn does not wait for its process.
+    await until(t, () => logged.length);
+    assert.equal((await turn('same')).stopReason, 'end_turn');
+    assert.equal(launches.length, before + 1);
+    assert.deepEqual(logged, [`Claude CLI 重新拉起：${reason}\n`]);
+  };
+  await turn('first');
+  await turn('second');
+  assert.deepEqual(logged, []);
+
+  login = 'secret-two';
+  await restarted('登录标记变化');
+
+  launches.at(-1).query.close();
+  await asleep();
+  await restarted('进程退出');
+
+  // As a run on Linux that has a limit.
+  session.sandbox = { ...session.sdk, exists: async () => true, recorded() {}, saving: Promise.resolve() };
+  session.layer = { untimed: false };
+  hours = 2;
+  await restarted('期限');
+  session.sandbox = undefined;
+
+  // Its servers not up, in the CLI there is and then in the one started for the input sent again.
+  session.env = { ...session.env, CODA_MCP_RETRY_BUDGET_MS: '50' };
+  const down = async () => [{ name: 'coda', status: 'failed', error: 'secret-error' }];
+  launches.at(-1).query.mcpStatus = down;
+  await assert.rejects(turn('not up'), /未能就绪/);
+  await asleep();
+  c.holdStart = Promise.withResolvers();
+  logged.length = 0;
+  const again = assert.rejects(turn('still not up'), /未能就绪/), count = launches.length;
+  await until(t, () => launches.length > count);
+  launches.at(-1).query.mcpStatus = down;
+  c.holdStart.resolve({});
+  await again;
+  await asleep();
+  assert.deepEqual(logged, ['Claude CLI 重新拉起：MCP 检查失败\n']);
+  c.holdStart = null;
+  await restarted('MCP 检查失败');
+
+  // One that does not answer may be exiting or not: not said which.
+  launches.at(-1).query.mcpServerStatus = async () => { throw new Error('secret-error'); };
+  await restarted('休眠');
+
+  // Stopped as it starts, whatever it was started for.
+  login = 'secret-three';
+  c.holdStart = Promise.withResolvers();
+  const before = launches.length, stopped = turn('stopped');
+  await until(t, () => launches.length > before);
+  session.cancel({ sessionId });
+  assert.deepEqual(await stopped, { stopReason: 'cancelled' });
+  await asleep();
+  c.holdStart = null;
+  await restarted('休眠');
+  assert.deepEqual(ends, []);
+});
+
+test('an isolated CLI that could not be started is not logged as started again; one that started and did not initialize in time is, once', { timeout: 5000 }, async t => {
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = text => { logged.push(String(text)); return true; };
+  t.after(() => { process.stderr.write = write; });
+  for (const [command, failure, expected] of [['/nonexistent/claude', /ENOENT/, []],
+    [process.execPath, /初始化超时/, ['Claude CLI 重新拉起：登录标记变化\n']]]) {
+    let login = 'one';
+    const c = await isolatedSession(t, { login: async () => login });
+    await c.turn('first');
+    logged.length = 0;
+    login = 'two';
+    c.command = command;
+    c.holdStart = Promise.withResolvers();
+    c.session.initializationTimeoutMs = 300;
+    await assert.rejects(c.turn('next'), failure);
+    assert.equal(c.launches.length, 2);
+    assert.deepEqual(logged.filter(text => text.startsWith('Claude CLI')), expected);
+  }
 });
 
 test('a lent isolated session keeps its hot CLI after self-refresh during startup or a turn, while still restarting on external login changes and ignoring late callbacks from retired CLIs', { timeout: 5000 }, async t => {

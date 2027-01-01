@@ -518,8 +518,9 @@ export class ClaudeSession {
   }
   // A query of the session, reading a prompt stream of its own: on Claude's own models, or on `model` of a chosen
   // service, which it runs with that service as its API and that model for every role. One started after the session
-  // opened goes on with the model, mode and effort chosen.
-  start(at, model, signal) {
+  // opened goes on with the model, mode and effort chosen. `reason`: why an isolated session's CLI is started again, in fixed
+  // words alone, logged once that CLI runs.
+  start(at, model, signal, reason) {
     const input = this.input = new InputStream();
     const entry = this.served(model), service = entry && this.services.find(service => service.ref === entry.service);
     const settings = { ...this.launch.settings, ...(this.current.effort ? { effortLevel: this.current.effort } : {}),
@@ -541,14 +542,19 @@ export class ClaudeSession {
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
+        const started = () => {
+          if (reason) process.stderr.write(`Claude CLI 重新拉起：${reason}\n`);
+          reason = undefined;
+        };
         if (this.lent) {
           const { release: manifest, sha256, supportsExecRead: execRead, untimed, gitRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; },
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; started(); },
             { manifest, sha256, execRead, untimed, gitRead, tmp, onLogin: login => { if (input === this.input && !this.storedLogin) this.login = login; } });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
         const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+        child.once('spawn', started);
         child.stderr.on('data', this.launch.stderr);
         // SDK close drains stdin and ends the transport before the native process necessarily exits.
         this.nativeExit = new Promise(resolve => child.once('close', resolve));
@@ -574,11 +580,11 @@ export class ClaudeSession {
     if (storedLogin(this.env) !== this.storedLogin) await this.relogin();
     return this.storedLogin ?? await this.borrowed.login?.(this.launch.env, signal);
   }
-  async startIsolated(at, signal) {
+  async startIsolated(at, signal, reason) {
     this.login = await this.lentLogin(signal);
     signal.throwIfAborted();
     this.startedAt = this.now();
-    this.start(at, undefined, signal);
+    this.start(at, undefined, signal, reason);
   }
   async initialized() {
     let timer;
@@ -691,6 +697,7 @@ export class ClaudeSession {
   async runIsolatedInput() {
     const wake = this.wake = new AbortController();
     const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
+    let asleepFor;
     try {
       // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
       // does a run on Linux that has a limit, which a turn could come up to (layer.mjs).
@@ -698,7 +705,8 @@ export class ClaudeSession {
       signal.throwIfAborted();
       await this.configured();
       const expiring = this.sandbox && !this.layer.untimed && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
-      if (this.phase === 'sleeping' || this.resting && (login !== this.login || expiring)) await this.wakeIsolated(signal);
+      if (this.phase === 'sleeping') await this.wakeIsolated(signal, this.asleepFor);
+      else if (this.resting && (login !== this.login || expiring)) await this.wakeIsolated(signal, login !== this.login ? '登录标记变化' : '期限');
       else if (this.resting) await this.mcpReady(signal, { again: true });
       await this.configured();
       if (this.phase === 'running' && this.pendingInputs.length) {
@@ -718,19 +726,22 @@ export class ClaudeSession {
       // Its CLI, if one runs, is as it was: the next input asks for the login again.
       if (error instanceof LoginUnreadable) return;
       // Servers not up in time leave the session asleep, to be woken for the input sent again.
-      if (error.data?._meta?.coda?.failure?.kind === 'service_unavailable') { if (resting) await this.sleep(); }
-      else if (this.query) this.end(this.query, error);
+      if (error.data?._meta?.coda?.failure?.kind === 'service_unavailable') {
+        asleepFor = 'MCP 检查失败';
+        if (resting) await this.sleep(asleepFor);
+      } else if (this.query) this.end(this.query, error);
     } finally {
-      if (this.phase === 'waking') await this.sleep();
+      if (this.phase === 'waking') await this.sleep(asleepFor);
       this.wake = null;
     }
   }
   // Another CLI for the session, once the last is gone: it goes on from the native history, as the session is set now.
-  async wakeIsolated(signal) {
+  // `reason`: as start's.
+  async wakeIsolated(signal, reason) {
     this.phase = 'waking';
     await this.retireIsolatedQuery();
     const resume = await this.hasHistory(this.sessionId);
-    await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
+    await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal, reason);
     await this.initialized();
     await this.mcpReady(signal);
     // Configuration can arrive while the CLI initializes or applies its settings.
@@ -752,8 +763,9 @@ export class ClaudeSession {
     let setting;
     do { setting = this.setting; await setting; } while (setting !== this.setting);
   }
-  // No CLI until the next input.
-  async sleep() {
+  // No CLI until the next input, which starts one for `reason` (wakeIsolated): `休眠` where it is not known.
+  async sleep(reason = '休眠') {
+    this.asleepFor = reason;
     await this.retireIsolatedQuery();
     if (this.phase !== 'closing') this.phase = 'sleeping';
   }
@@ -1104,7 +1116,7 @@ export class ClaudeSession {
     if (!this.pendingInputs || !this.resting && !compactingOnly) return this.end(query, error);
     process.stderr.write(`Claude 进程在${compacting ? '压缩' : '空闲'}时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
     this.unsaidUsage(compacting); this.tellUsage();
-    this.phase = 'sleeping';
+    this.phase = 'sleeping'; this.asleepFor = '进程退出';
     for (const wait of this.titleWaits) wait.abort();
     if (!compacting) return;
     this.compacting = null; this.turnCompaction = {}; this.turning = false; this.opening = null; this.aside = [];
