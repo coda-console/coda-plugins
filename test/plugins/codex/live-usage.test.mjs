@@ -49,7 +49,8 @@ test('a response is told as it ends, before the tools it called have run; its co
   c.ended('before', 7000, 700);   // a turn this process saw no start of
   c.prompt(1); c.ended(1, 100, 10); c.tick(600_000); c.used(1, 100, 10); c.tick(1000); c.ended(1, 200, 20); c.used(1, 200, 20); c.tick(1000);
   c.ended(1, 5, 0, 'child'); c.tick(1000); c.answer(1); c.used(1, 5, 0, 'child'); c.prompt(2); c.answer(2);
-  assert.deepEqual(c.told().map(([kind, usage]) => [kind, usage && tokens(usage)]), [['live', 110], ['live', 330], ['live', 335], ['batch', 330], ['live', 5], ['batch', 5], ['live', null]]);
+  // The first is told again with its time, once the ten minutes it was used in are over.
+  assert.deepEqual(c.told().map(([kind, usage]) => [kind, usage && tokens(usage)]), [['live', 110], ['live', 110], ['live', 330], ['live', 335], ['batch', 330], ['live', 5], ['batch', 5], ['live', null]]);
 });
 test('a client that does not take it is told none, and its answers are the same', t => {
   const c = opened(t, { params: { protocolVersion: 1 } });
@@ -79,6 +80,28 @@ test('over ten minutes\' end both tell each its tokens at one time, on the model
   const c = opened(t), parts = [count(100, 10, { asked: MODEL, at: '2026-12-31T10:05:00.000Z' }), count(5, 1, { asked: MODEL, at: '2026-12-31T10:12:00.000Z' })];
   c.prompt(1); c.used(1, 100, 10); c.tick(7 * 60_000); c.used(1, 5, 1); c.answer(1);
   assert.deepEqual(c.told(), [['live', whole(100, 10)], ['live', whole(105, 11, { breakdown: parts })], ['batch', whole(105, 11, { breakdown: parts })], ['live', null]]);
+});
+const at = (time, input, output) => count(input, output, { asked: MODEL, at: `2026-12-31T${time}.000Z` });
+test('a request is of the time its response ended, not of when the tools it called had run: as the turn goes and in the answer, each of the turn on its own', t => {
+  const c = opened(t);
+  c.prompt(1); c.ended(1, 100, 10); c.tick(7 * 60_000); c.used(1, 100, 10); c.tick(1000);
+  c.ended(1, 50, 5); c.tick(1000); c.used(1, 50, 5); c.tick(10 * 60_000); c.ended(1, 7, 1); c.used(1, 7, 1); c.tick(1000); c.answer(1);
+  const first = whole(100, 10, { breakdown: [at('10:05:00', 100, 10)] }), two = whole(150, 15, { breakdown: [at('10:05:00', 100, 10), at('10:12:01', 50, 5)] });
+  const all = whole(157, 16, { breakdown: [at('10:05:00', 100, 10), at('10:12:01', 50, 5), at('10:22:02', 7, 1)] });
+  assert.deepEqual(c.told(), [['live', whole(100, 10)], ['live', first], ['live', two], ['live', all], ['batch', all], ['live', null]]);
+});
+test('what a count adds past the responses told of is of when it came, and they take no more of it than it adds, count by count', t => {
+  const c = opened(t);
+  c.prompt(1); c.ended(1, 100, 10); c.tick(7 * 60_000); c.used(1, 130, 4); c.answer(1);
+  c.prompt(2); c.ended(2, 20, 2); c.tick(10 * 60_000); c.ended(2, 30, 3); c.tick(10 * 60_000); c.used(2, 60, 6); c.answer(2);
+  c.prompt(3); c.used(3, 9, 1); c.answer(3);
+  assert.deepEqual(c.told().filter(([kind]) => kind === 'batch').map(([, usage]) => usage), [whole(130, 4, { breakdown: [at('10:05:00', 100, 4), at('10:12:00', 30, 0)] }),
+    whole(60, 6, { breakdown: [at('10:12:00', 20, 2), at('10:22:00', 30, 3), at('10:32:00', 10, 1)] }), whole(9, 1)]);
+});
+test('a thread whose responses are not told of has each count of when it came, as before', t => {
+  const c = opened(t);
+  c.prompt(1); c.tick(7 * 60_000); c.used(1, 100, 10); c.tick(10 * 60_000); c.used(1, 50, 5); c.answer(1);
+  assert.deepEqual(c.told().at(-2), ['batch', whole(150, 15, { breakdown: [at('10:12:00', 100, 10), at('10:22:00', 50, 5)] })]);
 });
 test('on a model service both tell the service and the model asked', t => {
   const requested = { service: 'coda://openai-responses/11111111-1111-4111-8111-111111111111', asked: 'glm' }, c = opened(t, { state: { codaModel: 'models/x/glm', codaRequested: requested } });

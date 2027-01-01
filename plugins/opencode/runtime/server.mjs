@@ -8,7 +8,7 @@ import { MANUAL, manualAllows } from '../agent/modes.mjs';
 
 const events = new Set(['shell.created', 'shell.exited', 'session.created', 'session.inbox.enqueued',
   'session.inbox.delivered', 'session.inbox.cancelled', 'session.execution.started', 'session.execution.succeeded',
-  'session.execution.failed', 'session.execution.interrupted', 'session.step.ended', 'session.step.failed']);
+  'session.execution.failed', 'session.execution.interrupted', 'session.step.streamed', 'session.step.ended', 'session.step.failed']);
 
 // Each Location's observer sees every session's events, and a step is to be counted once: the first to see one tells it. The events
 // told of late in this process, by their ID.
@@ -72,12 +72,13 @@ export default {
         } else if (event.type === 'session.created') {
           data = { sessionID: data.sessionID, parentID: data.parentID, title: data.title };
         } else if (event.type.startsWith('session.step.')) {
-          // What the step used alone: of a failed one where OpenCode says it, as its own count of the turn has it then.
-          const { sessionID, tokens } = data;
-          if (!tokens || socket.destroyed || counted.has(event.id ?? event)) continue;
+          // What the step used alone: of a failed one where OpenCode says it, as its own count of the turn has it then. That its model is
+          // done comes before, with no tokens.
+          const { sessionID, tokens } = data, streamed = event.type === 'session.step.streamed';
+          if (!(tokens || streamed) || socket.destroyed || counted.has(event.id ?? event)) continue;
           counted.add(event.id ?? event);
           if (counted.size > 512) counted.delete(counted.values().next().value);
-          data = { sessionID, tokens: { input: tokens.input, output: tokens.output, reasoning: tokens.reasoning, cache: { read: tokens.cache?.read, write: tokens.cache?.write } } };
+          data = streamed ? { sessionID } : { sessionID, tokens: { input: tokens.input, output: tokens.output, reasoning: tokens.reasoning, cache: { read: tokens.cache?.read, write: tokens.cache?.write } } };
         }
         send({ type: 'event', event: { type: event.type, data } });
         if (event.type === 'shell.created') {

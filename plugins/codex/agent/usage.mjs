@@ -11,9 +11,10 @@
 // so a subagent still running when its parent's turn is answered is told by the answer that comes after it. An answer that is an error
 // (`failed`, and `ended` as the Codex process ends) tells it too, in its data's `_meta.coda.usage`: what cannot be told so is held on.
 // As the process ends with no prompt waiting, it is told in a report of its own (waits.mjs fail).
-// Each increase is of the ten minutes (UTC) it was told in. Where all of an answer's is of the ten minutes it is answered in, it is told
-// as one count; else the breakdown tells each model's of each ten minutes, with the time (`at`) and the model as the one asked for: the
-// session's as Coda has it where its service is not known, the row Coda counts a total alone on.
+// Each increase is of the ten minutes (UTC) its responses ended in where that is known (`early`, below), else of those it was told in.
+// Where all of an answer's is of the ten minutes it is answered in, it is told as one count; else the breakdown tells each model's of each
+// ten minutes, with the time (`at`) and the model as the one asked for: the session's as Coda has it where its service is not known, the
+// row Coda counts a total alone on.
 //   - Codex may start a subagent's turn before the parent tells of the subagent (its thread ID), when the subagent has no handler yet and
 //     the client drops what it says. The turn's start and its count are kept (the first and the latest of them, which is all the increase
 //     needs) until the parent tells of the thread, and counted then, in the session that tells of it; one never told of is never counted
@@ -26,8 +27,9 @@
 // What is counted and not told yet is told as the turn goes too (`unsaid`, toldAsItGoes, live-usage.mjs), as an answer would tell it now; what
 // an answer has taken and is not written yet is still in it. It is a reading alone: the answers are told all the same.
 // Codex tells a response's count once the tools it called have run, however long they take. What the response used is in its
-// `rawResponse/completed`, which comes as it ends: that is told as the turn goes until the count comes (`early`), and is in no answer. Codex
-// gives it only for a thread this process started, where asked (`experimentalRawEvents`); a thread resumed is told by its counts alone.
+// `rawResponse/completed`, which comes as it ends: that is told as the turn goes until the count comes (`early`), and then says when what
+// the count adds was used, never how much. Codex gives it only for a thread this process started, where asked (`experimentalRawEvents`); a
+// thread resumed is told by its counts alone.
 // A prompt that sent no model request (`/status`) has no increase and no usage. Cache writes are part of `input` in Codex's count as
 // cache reads are: the uncached input leaves out both.
 import { services, tellable } from './providers.mjs';
@@ -63,18 +65,23 @@ export class SessionUsage {
     }
   }
   count({ threadId, turnId, tokenUsage }, at) {
-    const total = counts(tokenUsage.total), last = counts(tokenUsage.last), before = this.seen.get(threadId);
+    const total = counts(tokenUsage.total), last = counts(tokenUsage.last), before = this.seen.get(threadId), early = this.early.get(threadId);
     this.seen.set(threadId, total);
     this.early.delete(threadId);
     if (!this.started.has(turnId)) return;
     const grown = before && FIELDS.every(field => total[field] >= before[field]);
-    const increase = !before ? last : grown ? Object.fromEntries(FIELDS.map(field => [field, total[field] - before[field]])) : last;
+    let increase = !before ? last : grown ? Object.fromEntries(FIELDS.map(field => [field, total[field] - before[field]])) : last;
+    for (const each of early?.values() ?? []) {
+      const part = Object.fromEntries(FIELDS.map(field => [field, Math.min(increase[field], each.value[field])]));
+      this.add(this.spent, threadId, part, each.at);
+      increase = Object.fromEntries(FIELDS.map(field => [field, increase[field] - part[field]]));
+    }
     this.add(this.spent, threadId, increase, at);
   }
   add(to, threadId, value, at) {
     if (none(value)) return;
-    const slots = to.get(threadId) ?? to.set(threadId, new Map()).get(threadId), slot = slotOf(at);
-    slots.set(slot, { at, value: sum(slots.get(slot)?.value ?? counts(), value) });
+    const slots = to.get(threadId) ?? to.set(threadId, new Map()).get(threadId), slot = slotOf(at), before = slots.get(slot);
+    slots.set(slot, { at: Math.max(at, before?.at ?? at), value: sum(before?.value ?? counts(), value) });
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
   // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's

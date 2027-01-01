@@ -1,10 +1,12 @@
 // When the tokens of a turn were used, and what of them is not handed over yet. OpenCode answers a prompt with what the model requests (steps) of its
-// own session used in all, a subagent's not in it; its native events tell each step's as it ends, or fails (runtime/server.mjs). Each step is of the
-// ten minutes (UTC) it was told in. Where some of a turn is of other ten minutes than it is answered in, the answer's `usage` gains a
-// `breakdown` that parts it by them, each part with its time (`at`) and who it is counted for as the total is: the service and model asked
-// of it (usage.mjs), else the session's model as Coda has it, as the one asked for. The parts are of one model, with every count the total
-// has, and come to it count by count; the total itself stays as it was, and what no step told has no time, which Coda counts as the turn
-// ends. Else, and with an OpenCode that tells no steps, the answer is as it was.
+// own session used in all, a subagent's not in it; its native events tell each step's as it ends, or fails (runtime/server.mjs), once the tools it
+// called have run, however long they take. Each step is of the ten minutes (UTC) its model was done in (`session.step.streamed`, which says no
+// tokens); where OpenCode does not say that, or to a client that is not told as the turn goes, of those it was told in.
+// Where some of a turn is of other ten minutes than it is answered in, the answer's `usage` gains a `breakdown` that parts it by them, each
+// part with its time (`at`) and who it is counted for as the total is: the service and model asked of it (usage.mjs), else the session's
+// model as Coda has it, as the one asked for. The parts are of one model, with every count the total has, and come to it count by count;
+// the total itself stays as it was, and what no step told has no time, which Coda counts as the turn ends. Else, and with an OpenCode that
+// tells no steps, the answer is as it was.
 // A prompt that fails tells what it used before in its error's data (`_meta.coda.usage`), in the same way: as OpenCode says it where it does
 // (one stopped for its service's long wait, retries.mjs), else as its steps told. Each prompt tells its own alone, one Coda sends again
 // after a failure too.
@@ -53,7 +55,8 @@ export class TurnSteps {
   // `requested` (RequestedModels): the model of each session; `say` writes a message to Coda.
   constructor({ requested, say, now = Date.now }) {
     Object.assign(this, { requested, say, now });
-    // The prompts not answered yet, by their ID: `{ sessionId, requested, taken, cells }`, `taken` once OpenCode took it from the inbox.
+    // The prompts not answered yet, by their ID: `{ sessionId, requested, taken, streamed, cells }`, `taken` once OpenCode took it from the inbox,
+    // `streamed` when the model was done with the step going, null until it is.
     this.prompts = new Map();
     // The inbox's latest messages that are a background command's result: one being taken begins no prompt. Each observer tells of them.
     this.results = new Set();
@@ -62,7 +65,7 @@ export class TurnSteps {
   // What the entry tells OpenCode.
   toAgent({ method, id, params }) {
     if (method === 'initialize') this.live.enabled = takesLiveUsage(params);
-    if (method === 'session/prompt' && id !== undefined) this.prompts.set(id, { sessionId: params?.sessionId, requested: this.requested.prompts.get(id), taken: false, cells: new Map() });
+    if (method === 'session/prompt' && id !== undefined) this.prompts.set(id, { sessionId: params?.sessionId, requested: this.requested.prompts.get(id), taken: false, streamed: null, cells: new Map() });
   }
   event({ type, data } = {}) {
     if (type === 'session.inbox.enqueued') {
@@ -73,10 +76,12 @@ export class TurnSteps {
     // OpenCode runs a session's prompts one after another: the first not answered is the one going.
     const turn = [...this.prompts.values()].find(turn => turn.sessionId === data?.sessionID);
     if (type === 'session.inbox.delivered') { if (!this.results.has(data.inboxID) && turn) turn.taken = true; return; }
+    if (!turn?.taken) return;
+    if (type === 'session.step.streamed') { if (this.live.enabled) turn.streamed = this.now(); return; }
     if (type !== 'session.step.ended' && type !== 'session.step.failed') return;
-    const counts = stepCounts(data.tokens);
-    if (!turn?.taken || !counts || none(counts)) return;
-    const at = this.now(), slot = slotOf(at);
+    const counts = stepCounts(data.tokens), at = turn.streamed ?? this.now(), slot = slotOf(at);
+    turn.streamed = null;
+    if (!counts || none(counts)) return;
     turn.cells.set(slot, { at, counts: plus(turn.cells.get(slot)?.counts ?? zero, counts) });
     this.live.changed(turn.sessionId);
   }

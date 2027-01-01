@@ -38,7 +38,7 @@ function relay(t, { params = TAKES, model = MODEL } = {}) {
   messages.length = 0;
   return { messages, coda, say, event, steps, tick: ms => t.mock.timers.tick(ms), told: () => audit(messages, prompts, S), last: id => messages.findLast(message => message.id === id).result?.usage,
     ask(id) { prompts.push(id); coda({ method: 'session/prompt', id, params: { sessionId: S } }); }, prompt(id) { this.ask(id); event('session.inbox.delivered', { inboxID: `msg_${id}` }); },
-    use(...args) { event('session.step.ended', { tokens: step(...args) }); }, answer(id, ...args) { say({ id, result: { stopReason: 'end_turn', ...(args.length && { usage: native(step(...args)) }) } }); } };
+    streamed() { event('session.step.streamed', {}); }, use(...args) { event('session.step.ended', { tokens: step(...args) }); }, answer(id, ...args) { say({ id, result: { stopReason: 'end_turn', ...(args.length && { usage: native(step(...args)) }) } }); } };
 }
 
 test('each step adds to what is told, thinking in the output, a second apart at most; right after the answer none is left', t => {
@@ -150,6 +150,40 @@ for (let [name, model, identity, top] of [['the model asked, as Coda has it', MO
     assert.deepEqual(settled(c.last(1), model), settled(before, model));
   });
 }
+// A turn's parts: when, the input and the output.
+const times = usage => usage.breakdown?.map(({ at, inputTokens, outputTokens }) => [at.slice(11, 19), inputTokens, outputTokens]);
+test('a step is of the time its model was done, not of when the tools it called had run: as the turn goes and in the answer, each step on its own', t => {
+  const c = relay(t);
+  c.prompt(1); c.streamed(); c.tick(7 * 60_000); c.use(100, 10); c.tick(1000); c.streamed(); c.tick(1000); c.use(50, 5); c.tick(10 * 60_000); c.streamed(); c.use(7, 1); c.tick(1000);
+  c.answer(1, 157, 16);
+  const [live, batch, last] = c.told().slice(-3);
+  assert.deepEqual(times(batch[1]), [['10:05:00', 100, 10], ['10:12:01', 50, 5], ['10:22:02', 7, 1]]);
+  assert.deepEqual([live, last], [['live', batch[1]], ['live', null]]);
+  assert.deepEqual(times(c.told()[0][1]), [['10:05:00', 100, 10]]);
+  const { breakdown: _, ...total } = batch[1];
+  assert.deepEqual(total, told(157, 16));
+});
+test('a step that failed is of the time its model was done too; one whose model was not done, or of an OpenCode that does not say, is of when it was told', t => {
+  const c = relay(t), fail = (...args) => c.event('session.step.failed', { tokens: step(...args) }), end = id => { c.say({ id, error: { code: -1, message: 'x' } }); return times(usageIn(c.messages.find(message => message.id === id))); };
+  c.prompt(1); c.streamed(); c.tick(7 * 60_000); fail(100, 10); c.tick(10 * 60_000); fail(20, 2); c.tick(10 * 60_000);
+  assert.deepEqual(end(1), [['10:05:00', 100, 10], ['10:22:00', 20, 2]]);
+  c.prompt(2); c.tick(10 * 60_000); c.use(3, 1); c.tick(10 * 60_000); c.use(4, 1);
+  assert.deepEqual(end(2), [['10:42:00', 3, 1], ['10:52:00', 4, 1]]);
+});
+test('a step\'s time is its own: not the next one\'s, though it told no tokens, nor the next prompt\'s; and none counts from before OpenCode takes the prompt, or of another session', t => {
+  const c = relay(t), end = (id, ...args) => { c.answer(id, ...args); return times(c.last(id)); };
+  c.prompt(1); c.streamed(); c.event('session.step.ended', { tokens: step(0, 0) }); c.tick(10 * 60_000); c.use(5, 1); c.tick(10 * 60_000);
+  assert.deepEqual(end(1, 5, 1), [['10:15:00', 5, 1]]);
+  c.prompt(2); c.streamed(); c.answer(2);
+  c.streamed(); c.ask(3); c.streamed(); c.tick(10 * 60_000); c.event('session.inbox.delivered', { inboxID: 'msg_3' }); c.event('session.step.streamed', { sessionID: 'child' });
+  c.tick(10 * 60_000); c.use(6, 1); c.tick(10 * 60_000);
+  assert.deepEqual(end(3, 6, 1), [['10:45:00', 6, 1]]);
+});
+test('a client that is not told as the turn goes has each step of when it was told, as before', t => {
+  const c = relay(t, { params: { protocolVersion: 1 } });
+  c.prompt(1); c.streamed(); c.tick(7 * 60_000); c.use(100, 10); c.tick(10 * 60_000); c.answer(1, 100, 10);
+  assert.deepEqual(times(c.last(1)), [['10:12:00', 100, 10]]);
+});
 test('what an answer says more than its steps has no time, and steps that said more are brought down to it; the parts settle as the total did', t => {
   const c = relay(t);
   c.prompt(1); c.use(100, 10); c.tick(7 * 60_000); c.answer(1, 130, 10, 0, 5);
@@ -174,16 +208,18 @@ test('the native plugin tells each step once, whatever Locations see it, by its 
   await new Promise(resolve => server.listen(socket, resolve));
   const event = (type, data, id) => ({ id, type, location: { directory: '/elsewhere' }, data: { sessionID: 'a', ...data } });
   const all = [event('session.step.ended', { tokens: { ...step(1, 2, 3, 4, 5), secret: 1 }, cost: 1, finish: 'stop', text: 'private' }, 'e1'), event('session.step.ended', {}, 'e2'),
-    event('session.step.failed', { error: { message: 'private' } }, 'e3'), event('session.step.failed', { error: { message: 'private' }, tokens: step(6, 0) }, 'e4'), event('session.step.started', { model: 'x' }, 'e5')];
+    event('session.step.failed', { error: { message: 'private' } }, 'e3'), event('session.step.failed', { error: { message: 'private' }, tokens: step(6, 0) }, 'e4'), event('session.step.started', { model: 'x' }, 'e5'),
+    event('session.step.streamed', { assistantMessageID: 'msg_1' }, 'e6')];
   const hook = async () => ({ dispose: async () => {} });
   const observers = await Promise.all(['/a', '/b'].map(directory => plugin.setup({ options: { socket }, location: { directory }, tool: { hook }, session: { hook }, permission: { hook },
     event: { subscribe: ({ signal }) => ({ [Symbol.asyncIterator]: () => { const left = [...all]; return { next: async () => left.length ? { done: false, value: left.shift() } : new Promise(resolve => signal.addEventListener('abort', () => resolve({ done: true }))) }; } }) } })));
-  for (let i = 0; i < 200 && got.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  for (let i = 0; i < 200 && got.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
   await new Promise(resolve => setTimeout(resolve, 50));
   for (const dispose of observers) await dispose();
   for (const connection of connections) connection.destroy();
   server.close(); rmSync(dir, { recursive: true, force: true });
-  assert.deepEqual(got.map(({ event }) => event).sort((a, b) => a.type < b.type ? -1 : 1), [{ type: 'session.step.ended', data: { sessionID: 'a', tokens: step(1, 2, 3, 4, 5) } }, { type: 'session.step.failed', data: { sessionID: 'a', tokens: step(6, 0) } }]);
+  assert.deepEqual(got.map(({ event }) => event).sort((a, b) => a.type < b.type ? -1 : 1), [{ type: 'session.step.ended', data: { sessionID: 'a', tokens: step(1, 2, 3, 4, 5) } }, { type: 'session.step.failed', data: { sessionID: 'a', tokens: step(6, 0) } },
+    { type: 'session.step.streamed', data: { sessionID: 'a' } }]);
 });
 
 const manifest = JSON.parse(readFileSync(join(pluginDir('opencode'), 'package.json'), 'utf8')), binary = process.env.OPENCODE_TEST_BINARY;
