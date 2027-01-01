@@ -3,21 +3,17 @@
 // the locked codex-acp, and the real entry runs against the fixture app-server.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { createServer } from 'node:http';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ServiceModels, chosenServices, servedCodexModels, serviceModels, serviceReference } from '../../../plugins/codex/agent/providers.mjs';
 import { resolveFrom } from '../plugin.mjs';
-import { pluginEnv } from '../command.mjs';
+import { entryOnService, magpie, provided } from './service-entry.mjs';
 
 const bundle = await readFile(resolveFrom('codex', '@agentclientprotocol/codex-acp'), 'utf8');
-const magpie = { plugin: 'magpie', title: 'Magpie · OpenAI Responses', api: 'openai-responses', url: 'http://127.0.0.1:3425/v1' };
-const provided = (services, chosen = Object.keys(services)) => ({ CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.modelProviders': chosen }), CODA_MODEL_PROVIDERS: JSON.stringify(services) });
 
 test('the services chosen are those of this machine that speak the Responses API, in the order chosen, each key read from its file', t => {
   const dir = mkdtempSync(join(tmpdir(), 'coda-codex-providers-'));
@@ -138,50 +134,8 @@ test('the patch applies to the locked codex-acp, and fails loudly once it change
   assert.throws(() => servedCodexModels(bundle.replace('      model: modelId.model,\n      serviceTier\n', '      model: modelId.model,\n')), /no longer matches/);
 });
 
-// The real entry against the fixture app-server, with the service (listing `fake/alpha`, a key of its own) chosen.
-async function entryOnService(t, env = {}, path = '/v1', clientCapabilities = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'coda-codex-service-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const server = createServer((_, response) => { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ data: [{ id: 'fake/alpha' }] })); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const url = `http://127.0.0.1:${server.address().port}${path}`;
-  writeFileSync(join(root, 'key'), 'sk-service');
-  // The fixture's first turn in a state directory dies; here it has died already.
-  writeFileSync(join(root, 'died'), '');
-  const codex = join(root, 'codex');
-  writeFileSync(codex, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url)))}\n`);
-  chmodSync(codex, 0o755);
-  const entry = fileURLToPath(new URL('../../../plugins/codex/agent/entry.mjs', import.meta.url));
-  const child = spawn(process.execPath, [entry], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'],
-    env: pluginEnv('codex', { CODEX_PATH: codex, FAKE_CODEX_STATE: root, CODEX_HOME: join(root, 'home'),
-      ...provided({ 'magpie/responses': { ...magpie, url, keyFile: join(root, 'key') } }), ...env }) });
-  t.after(() => child.kill('SIGKILL'));
-  const out = [];
-  let rest = '', next = 0;
-  child.stdout.setEncoding('utf8').on('data', chunk => {
-    const lines = (rest + chunk).split('\n'); rest = lines.pop();
-    for (const line of lines) out.push(JSON.parse(line));
-  });
-  const request = async (method, params) => {
-    const id = `coda-${++next}`;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    for (let i = 0; i < 2000; i++) { const answer = out.find(m => m.id === id && !m.method); if (answer) return answer; await delay(5); }
-    throw new Error(`${method} 没有回答`);
-  };
-  const read = name => existsSync(join(root, name)) ? readFileSync(join(root, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
-  await request('initialize', { protocolVersion: 1, clientCapabilities });
-  const opened = (await request('session/new', { cwd: root, mcpServers: [], systemPrompt: { mode: 'append', content: [{ type: 'text', text: '# Coda' }] } })).result;
-  return { url, root, opened, request,
-    cancel: () => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: opened.sessionId } })}\n`),
-    set: value => request('session/set_config_option', { sessionId: opened.sessionId, configId: 'model', value }),
-    prompt: text => request('session/prompt', { sessionId: opened.sessionId, prompt: [{ type: 'text', text }] }),
-    // The session's own: not the ephemeral thread and structured turn codex-acp titles the session with.
-    threads: () => read('threads.ndjson').filter(t => !t.params.ephemeral), turns: () => read('prompts.ndjson').filter(p => !p.outputSchema) };
-}
-
 test('through the real entry: a turn on the service\'s model runs on the session moved to the service, and one on Codex\'s own moves it back', async t => {
-  const { url, opened, set, prompt, threads, turns } = await entryOnService(t);
+  const { url, opened, set, prompt, threads, moves, turns } = await entryOnService(t);
   const models = opened.configOptions.find(o => o.category === 'model');
   assert.deepEqual(models.options.map(g => [g.group, g.name, g.options.map(o => [o.value, o.name])]), [['codex', 'Codex', [['fake', 'Fake']]],
     ['magpie/responses', 'Magpie · OpenAI Responses', [['magpie/responses/fake/alpha', 'fake/alpha']]]]);
@@ -189,22 +143,23 @@ test('through the real entry: a turn on the service\'s model runs on the session
   assert.equal(chosen.find(o => o.category === 'model').currentValue, 'magpie/responses/fake/alpha');
   assert.equal(chosen.find(o => o.category === 'thought_level'), undefined, 'no effort to choose');
   assert.deepEqual(threads().map(t => t.method), ['thread/start'], 'chosen, nothing moves yet');
-  // Nothing said in the thread yet: it is named by what it is first told, then resumed on the service, with Coda's instructions.
+  // Nothing said in the thread yet: it is named by what it is first told, then goes on in a fork of it on the service, with Coda's instructions.
   assert.equal((await prompt('  hello\nthere ')).result.stopReason, 'end_turn');
-  const [named, moved] = threads().slice(1);
+  const [named, moved, left] = threads().slice(1);
   assert.deepEqual([named.method, named.params.name], ['thread/name/set', 'hello there']);
-  assert.deepEqual([moved.method, moved.params.threadId, moved.params.modelProvider, moved.params.developerInstructions], ['thread/resume', opened.sessionId, 'custom-gateway', '# Coda']);
+  assert.deepEqual([moved.method, moved.params.threadId, moved.params.modelProvider, moved.params.developerInstructions], ['thread/fork', opened.sessionId, 'custom-gateway', '# Coda']);
+  assert.deepEqual([left.method, left.params.threadId], ['thread/archive', opened.sessionId], 'the thread left behind is out of the list');
   assert.deepEqual(moved.params.config.model_providers['custom-gateway'], { name: 'User-provided gateway', base_url: url, wire_api: 'responses',
     http_headers: { 'X-Client-Feature-ID': 'codex', Authorization: 'Bearer sk-service' } });
   assert.equal(turns().at(-1).model, 'fake/alpha', 'named as the service names it');
   // Another turn on it moves nothing; Codex's own model moves the session back to Codex's provider.
   await prompt('again');
-  assert.equal(threads().length, 3);
+  assert.equal(threads().length, 4);
   await set('fake');
   await prompt('native');
-  const back = threads().at(-1);
+  const back = moves().at(-1);
   assert.deepEqual([threads().length, back.method, back.params.modelProvider, back.params.developerInstructions, back.params.config.model_providers],
-    [4, 'thread/resume', 'openai', '# Coda', undefined]);
+    [6, 'thread/fork', 'openai', '# Coda', undefined]);
   assert.equal(turns().at(-1).model, 'fake');
 });
 
@@ -279,7 +234,7 @@ test('through the real entry: a turn stopped while the session moves to the serv
 test('through the real entry: a model chosen while the session moves for a turn is the next turn\'s; the turn is sent, and says its usage, on the model it moved for', async t => {
   const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
   // Each move is held where it reads the thread, and another model is chosen (and answered) meanwhile.
-  const { root, set, prompt, threads, turns } = await entryOnService(t, { FAKE_CODEX_HOLD: 'thread/read', FAKE_CODEX_TOKENS: '1' }, `/resources/openai-responses/${id}/v1`);
+  const { root, set, prompt, moves, turns } = await entryOnService(t, { FAKE_CODEX_HOLD: 'thread/read', FAKE_CODEX_TOKENS: '1' }, `/resources/openai-responses/${id}/v1`);
   const told = { totalTokens: 30, inputTokens: 15, cachedReadTokens: 5, cachedWriteTokens: 0, outputTokens: 10, thoughtTokens: 2 };
   const moving = async (text, chosen) => {
     for (const name of ['held', 'release']) rmSync(join(root, name), { force: true });
@@ -292,31 +247,31 @@ test('through the real entry: a model chosen while the session moves for a turn 
   };
   await set('magpie/responses/fake/alpha');
   const onService = await moving('hello', 'fake');
-  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['custom-gateway', 'fake/alpha'], 'Codex\'s own model sent to the service');
+  assert.deepEqual([moves().at(-1).params.modelProvider, turns().at(-1).model], ['custom-gateway', 'fake/alpha'], 'Codex\'s own model sent to the service');
   assert.deepEqual(onService.usage, { ...told, service: `coda://openai-responses/${id}`, asked: 'fake/alpha' });
   // `fake`, chosen during that move, is the next turn's, which moves back; the service's, chosen during this one, is not its.
   const own = await moving('native', 'magpie/responses/fake/alpha');
-  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['openai', 'fake'], 'the service\'s model sent to Codex');
+  assert.deepEqual([moves().at(-1).params.modelProvider, turns().at(-1).model], ['openai', 'fake'], 'the service\'s model sent to Codex');
   assert.deepEqual(own.usage, told);
 });
 
 test('through the real entry: a move whose resume fails fails its turn, and the next turn moves the session again', async t => {
-  const { set, prompt, threads, turns } = await entryOnService(t, { FAKE_CODEX_FAIL_ONCE: 'thread/resume' });
+  const { set, prompt, moves, turns } = await entryOnService(t, { FAKE_CODEX_FAIL_ONCE: 'thread/fork' });
   await set('magpie/responses/fake/alpha');
   const failed = await prompt('hello');
   assert.match(failed.error?.message ?? '', /Failed to resume 1 session/);
   assert.equal(turns().length, 0, 'no turn on a thread not resumed');
   assert.equal((await prompt('again')).result?.stopReason, 'end_turn');
-  assert.deepEqual(threads().filter(t => t.method === 'thread/resume').map(t => t.params.modelProvider), ['custom-gateway', 'custom-gateway']);
+  assert.deepEqual(moves().map(t => t.params.modelProvider), ['custom-gateway', 'custom-gateway']);
   assert.equal(turns().at(-1).model, 'fake/alpha');
   // Back on Codex's own after it: moved back as well.
   await set('fake'); await prompt('native');
-  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['openai', 'fake']);
+  assert.deepEqual([moves().at(-1).params.modelProvider, turns().at(-1).model], ['openai', 'fake']);
 });
 
 test('through the real entry: a move whose restarted Codex does not start fails its turn, and the next moves the session on a Codex that does', async t => {
   // The second initialize: that of the app-server started again for the move.
-  const { set, prompt, threads, turns } = await entryOnService(t, { FAKE_CODEX_FAIL_ONCE: 'initialize#2' });
+  const { set, prompt, moves, turns } = await entryOnService(t, { FAKE_CODEX_FAIL_ONCE: 'initialize#2' });
   await set('magpie/responses/fake/alpha');
   const failed = await prompt('hello');
   assert.match(failed.error?.message ?? '', /initialize failed/);
@@ -324,8 +279,9 @@ test('through the real entry: a move whose restarted Codex does not start fails 
   // Back on Codex's own, as well as on to the service again.
   await set('fake');
   assert.equal((await prompt('native')).result?.stopReason, 'end_turn');
-  assert.deepEqual([threads().at(-1).method, threads().at(-1).params.modelProvider, turns().at(-1).model], ['thread/resume', 'openai', 'fake']);
+  // It never left Codex's own: the same thread, resumed.
+  assert.deepEqual([moves().at(-1).method, moves().at(-1).params.modelProvider, turns().at(-1).model], ['thread/resume', 'openai', 'fake']);
   await set('magpie/responses/fake/alpha');
   assert.equal((await prompt('service')).result?.stopReason, 'end_turn');
-  assert.deepEqual([threads().at(-1).params.modelProvider, turns().at(-1).model], ['custom-gateway', 'fake/alpha']);
+  assert.deepEqual([moves().at(-1).params.modelProvider, turns().at(-1).model], ['custom-gateway', 'fake/alpha']);
 });

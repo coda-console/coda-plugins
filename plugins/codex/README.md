@@ -2,7 +2,7 @@
 
 Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、后台命令与命令的自动审核。资源页的「Codex」显示 Codex 自己的登录与额度；打开设置「多账号」（`codex.multipleAccounts`，默认关）后改为插件管理的多个账号（见下）。
 
-Coda 启动的普通会话关闭 Codex 原生记忆的读取、生成、专用工具和外部记忆导入，也不写共享的 `history.jsonl`。启动和恢复都应用这组设置，包括多账号和切换模型服务后重启的进程。封装和隔离借用沿用私有目录并禁用 `features.memories`。仍保存同一线程的记录供续聊，不删除已有记录，不修改用户配置或 Coda 研究记忆。
+Coda 启动的普通会话关闭 Codex 原生记忆的读取、生成、专用工具和外部记忆导入，也不写共享的 `history.jsonl`。启动和恢复都应用这组设置，包括多账号、切换模型服务后重启的进程和换服务时分叉出的线程。封装和隔离借用沿用私有目录并禁用 `features.memories`。仍保存同一线程的记录供续聊，不删除已有记录，不修改用户配置或 Coda 研究记忆。
 
 实时的上下文压缩（自动或手动）作为 Coda 的「整理上下文」记录显示：开始报 `compaction_update` in_progress、完成报 completed，Coda 据此知道会话压缩过；回合失败或中断、压缩未完成时补报 failed，不再出「Compact conversation」工具卡。恢复会话时，历史里的压缩仍显示为「Compact conversation」工具卡，不上报，免得 Coda 把它当成新的压缩。
 
@@ -28,7 +28,7 @@ Coda 启动的普通会话关闭 Codex 原生记忆的读取、生成、专用�
 - **会话指令**：接受 ACP 原生 `systemPrompt` 的 `append` 模式和文本块，兼容历史 `_meta["coda/sessionInstructions"]`。运行时说明和宿主指令作为开发者指令交给 Codex。新建成功后记录内容哈希，恢复沿用线程历史中的指令，仅在内容变化时于下一轮追加并更新哈希。配置关闭 `include_permissions_instructions`，因此模型输入不含 `<permissions instructions>`。
 - **原生 MCP**：新会话用 Codex 原生 MCP，封装接宿主交来的 stdio 服务，借用接项目机的 Streamable HTTP 反向工具。宿主授权的服务统一配 `default_tools_approval_mode: "approve"` 和 `tool_timeout_sec: 900`，工具调用由提供方按自己的权限策略审批。冷恢复时用当前服务配置重新发现工具，热恢复时显式卸载已加载线程再重载，以刷新同一服务地址上的工具表。关闭 `incremental_tools`、`incremental_tools_legacy` 和 `incremental_tools_legacy_gcp`，每轮发送当前工具表。Codex 可附带 `list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource` 三个空壳工具。宿主工具服务和借用 router 均拒绝资源方法，因此列表为空，读取不可用。
 - **历史工具兼容**：已有落盘动态工具清单的 `dynamicTools` 会话继续走原来的工具发现、调用转发和恢复校验。已保存的工具必须保留，非 `workspace__` 工具定义须一致。`workspace` 服务的 `workspace__` 工具可新增，已有工具只允许调整说明或增加可选参数，仍拒绝新增必填参数。
-- **账号与续期**：开启多账号或使用空间托管时，两个运行时都用账号桥取所选账号。否则依次读取本机 `${CODEX_HOME:-~/.codex}/auth.json`、macOS 钥匙串（`Codex Auth` 服务）和宿主的 `OPENAI_API_KEY`。Linux 跳过钥匙串和 `osascript`。macOS 上仅钥匙串条目不存在时继续查环境变量，锁定或拒绝访问会报告状态或退出码。登录交给 app-server 并留在内存中，两轮间切换登录于下一轮生效。ChatGPT 本机登录临近过期或收到续期请求时，用临时净室副本续期，加锁确认原登录未变后只写回新令牌。轮内续期只为当轮已登录的账号进行，防止换账号或同一工作区换用户时混用令牌。会话可在配置的模型服务上使用该服务自己的 Key，Codex 登录只用于自有端点。切换模型服务时重启 app-server 并恢复线程，沿用同一私有目录和限制。所选服务会收到继续对话所需的指令和历史上下文。
+- **账号与续期**：开启多账号或使用空间托管时，两个运行时都用账号桥取所选账号。否则依次读取本机 `${CODEX_HOME:-~/.codex}/auth.json`、macOS 钥匙串（`Codex Auth` 服务）和宿主的 `OPENAI_API_KEY`。Linux 跳过钥匙串和 `osascript`。macOS 上仅钥匙串条目不存在时继续查环境变量，锁定或拒绝访问会报告状态或退出码。登录交给 app-server 并留在内存中，两轮间切换登录于下一轮生效。ChatGPT 本机登录临近过期或收到续期请求时，用临时净室副本续期，加锁确认原登录未变后只写回新令牌。轮内续期只为当轮已登录的账号进行，防止换账号或同一工作区换用户时混用令牌。会话可在配置的模型服务上使用该服务自己的 Key，Codex 登录只用于自有端点。切换模型服务时重启 app-server 并恢复同一线程，沿用同一私有目录和限制：这里的线程从创建起就绑在同一个 provider 名（`custom-gateway`）上，换服务和换回自己的型号都只换它的地址，不用分叉。所选服务会收到继续对话所需的指令和历史上下文。
 - **网络与登录错误**：启动、目录探测和续期以白名单透传大小写形式的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，以及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。代理、DNS、TLS 或账号服务暂时不可用等登录故障，在提交轮次前报告 `service_unavailable (not_accepted)`。缺少登录、未选账号或确认登录失效需要重登时报告 `auth_required`。
 
 ### 封装会话（`CODA_AGENT_POLICY=packaged`）
@@ -129,6 +129,13 @@ Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置
 「模型服务」设置、异步消息与提问见仓库根 README 的「模型服务」「Codex 异步消息与提问」。
 
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）：codex-acp 向 Codex 派发模型请求时，补丁把当时实际派发的型号绑在会话上；这一轮是服务里的模型时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（发给服务的裸模型 ID）。地址不是这个形状、Codex 自己的模型、以及没有派发模型请求的 prompt（如切换模型后执行 `/status`）都不带；每个 prompt 开始时清掉上一轮的绑定。`/review`、`/goal` 这类由 codex-acp 另行派发轮次的命令，在注入服务上运行时的轮次目前不带 `service`、`asked`，用量退回按执行配置的模型 ID 记，数不会错也不会丢，只是暂时归不到服务那一行。不报 `served`。
+
+**换模型服务**（`agent/threads.mjs`、`agent/providers.mjs`，只管普通会话）：Codex 把线程绑在创建它的 provider 上，换了 provider 就拒绝恢复。所以会话在自己的型号与服务之间换时，下一轮先重启 app-server，再把线程分叉（`thread/fork`）到新的 provider 上，历史、名字和目标都带过去；分叉不带计划模式，由插件补设。两个服务之间换用的是同一个 provider 名，只重启、不分叉。
+- **会话号不变**：Coda 和 codex-acp 始终用会话原来的 ID。新线程号只在插件与 app-server 的连接上换算，发出的请求和收到的通知、应答、提问都在这一处换。
+- **记录**：会话在哪个线程、哪个服务上，记在插件状态目录的 `threads/<会话ID>.json`，先写临时文件再改名。没换过服务的会话没有这个文件，也不多一次请求。记不下来时这一轮失败，会话留在原线程，下一轮重来。
+- **留下的线程**：记录写好后归档（`thread/archive`），不删除，所以 Codex 的线程列表里一个会话只有一条。新线程依赖它，不要手动删。记录丢了时，会话从原线程打开（自动取消归档），只有第一次换服务之前的历史，之后的历史在列表里的那条分叉中。
+- **打开会话**：`session/load`、`session/resume` 直接恢复记录里的线程和服务，不分叉。服务已不在设置里时，用一个不会应答的占位地址打开，下一轮再换到所选型号该在的地方。没有记录、线程却在 `custom-gateway` 上的会话（Codex 0.165 及更早换过服务）也这样打开。
+- **用量**：分叉出的线程累计量接着原线程算，基准随之清掉重取，每轮仍只报这一轮新用掉的。
 
 **ChatGPT 用量归类**（`agent/usage.mjs`）按手动聊天处理新建和分支会话（`threadSource=user`），普通输入默认用 `turnTrigger=composer`。当前入口无法区分手动输入和走同一入口的自动任务，这些任务也会采用默认值。原生子 Agent 的 `subagent` 标记由 Codex 自己设置，自动标题单独标为 `thread_title`。恢复会话保留原来源，旧会话缺失的来源和历史用量不会回填。
 
