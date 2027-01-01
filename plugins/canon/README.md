@@ -8,6 +8,8 @@
 | `deliver` | 多仓交付：登记各仓的成员，一张卡批准，逐仓合并一批 |
 | `intent` | 意图确认：一个需求要分几棒做时，只请你确认一次开工 |
 
+另有一条还在试跑的 [`canon`](#canon试跑)：一个意图只用一条运行，不分单仓、多仓和几棒。上面三条照旧，下文没点名的都说的是它们。
+
 全程只有一个标准：你确认过的[意图](#意图)。核验者对它一条一条给结论，批准卡上是同一张清单，每条带着结论。核验者不判合不合并。
 因核验返工至多一轮，之后没做到、没验到的由你在批准卡上决定。
 canon 只管到合并与合并后流程。发包等待、真机验收、部署后的验证由各仓自己的流程做，它们读 canon 的[结束输出](#结束输出)接着走。
@@ -107,6 +109,41 @@ composer 也提供名为 `develop`、`deliver` 的流程，Coda 不允许两个�
 - **多仓环境**：从环境的会话开一条 `deliver`，各仓的 `develop` 由它的「登记成员」给出参数，不再确认。
 - **分几棒做**：先开一条 `intent` 请你确认，后面几棒带上它，不再逐棒确认。
 - 命令 `canon-target-branch` 打印当前目录的合并目标分支。
+
+## canon（试跑）
+
+**还在试跑**：与 `develop`、`deliver`、`intent` 并排放着，跑顺了再由它接替。它不是默认的开发入口，要点名发起。写法和输出之后还可能变。
+
+一个意图从开工到结束只用这一条运行，改一个仓还是几个仓、分几次交，走法都一样。不用登记成员，也不用另开别的流程。
+
+**发起**：`workflow_run` 写 `workflow: canon`、`confirm: true` 和 `message`（[意图三段](#意图)）。可选 `title`（需求名）和 `reviewer`（核验者，不选就按[设置](#设置)里的次序取）。
+从环境的工作区会话发起、里面不止一个仓时，还要写 `project`，任选其中一个仓就行：流程要有一个仓才能检出和开核验会话，不影响交哪些仓的 PR。
+
+**经过**
+
+1. 主 Agent 收到「交上改动」。它推好分支、开好 PR，备注里每行一个 PR 链接，再写做了什么、哪些没验。
+2. 流程在每个 PR 自己的仓里跑项目检查（挂点 `check`）。
+3. 一个核验 Agent 看全部 PR，对照意图决定退回，还是交给你；合哪些、按什么顺序、意图做完没有，也由它定。从头到尾是同一个会话。
+4. 要合的 PR 再跑合并前检查（`premerge`）、等 GitHub 检查、跑[保护检查](#保护检查)（`approval`）。
+5. 你收到「批准合并」：核验者的结论、要合的 PR 与顺序、保护检查要你批的改动，合并后的流程可以勾选。每次合并都要你批准，[合并策略](#合并策略)对它不起作用。
+6. 批准后按顺序合并，合的就是核验过的那个提交。合完同步本机克隆，依次跑勾选的流程。
+7. 核验者说意图还没做完，就回到第 1 步接着交下一批。做完就结束，通知主 Agent 一次。
+
+**没过怎么办**：只有一条路，写明原因回到「交上改动」。检查没过、核验者退回、你选「暂不合并」（带着你写的话）、PR 变了或有冲突，都是这样，已经合并的保留。
+
+- 保护检查没成功不算没过，写在批准卡上由你定。合并后的流程失败也不退回，写在结果里。
+- PR 进了合并队列，会退回等着。等它合完，再交一次同一个链接就会收尾，不用重新核验。
+- 开 PR 用 `env -u CODA_THREAD_ID gh pr create …`，否则 review 插件的 `pull-request` 会跟上同一个 PR，这里就不收。
+- 交的 PR 须在这个会话的仓里，别的仓的检查跑不了。
+- 所有 PR 都用发起所在仓的 `canon.mergeMethod` 合并。
+- 批准卡至多列 12 条合并后的流程，默认勾选的在前，没列的会写明有几条。
+
+**结束输出**
+
+| `outcome` | `result` |
+| --- | --- |
+| `merged` 做完了 | JSON：`v`（1）、`title`、`prs`（每项 `url`、`repo`、`base`、`head`、`commit`）、`failed`（没成功的合并后流程，每项 `repo`、`workflow`、`run`、`reason`）、`summary`（给人看的文字） |
+| `stopped` 主 Agent 选了不做了 | 没有 |
 
 ## 设置
 
@@ -337,12 +374,13 @@ PR 在流程之外被合并了，`deliver` 停在「确认 PR 合并状态」，
 main.mjs                      只读桥：coda self 的 run、owner-context、prior-develop、pull-request-runs、node-history；
                               /canon 模式的说明何时给会话
 mode.mjs                      /canon 模式的说明文字
-.coda/workflows/              develop.bpmn、deliver.bpmn、intent.bpmn
+.coda/workflows/              develop.bpmn、deliver.bpmn、intent.bpmn、canon.bpmn（试跑）
 prompts/                      核验者的提示词
 scripts/intent.mjs            意图：条目怎么读、怎么改、多仓怎么合、清单怎么写
 scripts/develop.mjs           单仓开发各步
 scripts/verify.mjs            取证核验；纯函数在 verify-lib.mjs
 scripts/deliver.mjs           环境交付各步；纯函数在 deliver-lib.mjs
+scripts/canon.mjs             canon（试跑）各步；核验一步在 canon-verify.mjs
 scripts/owner-decisions.mjs   各检查的结论汇成要不要本人批准
 scripts/policy.mjs            合并策略与批准卡上的理由
 scripts/hooks.mjs             合并后流程的勾选与分页

@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow } from '@coda-console/protocol/workflow';
-import { evaluateTyped, typedValue } from '../composer/feel.mjs';
+import { evaluate } from 'feelin';
+import { typedContext, typedValue } from '../composer/feel.mjs';
 
 export const PLUGIN = fileURLToPath(new URL('../../../plugins/canon', import.meta.url));
 export const RUN = '11111111-1111-4111-8111-111111111111', DELIVERY = '22222222-2222-4222-8222-222222222222';
@@ -146,7 +147,9 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
   // 与宿主一样：每个节点的名字一开始就认得，还没有结果时是 null（joiners-instance 不会被读成 joiners 减 instance）。
   const everyone = list => list.flatMap(node => [node.id, ...everyone(node.flowElements ?? [])]);
   const context = { ...Object.fromEntries(everyone(process_.flowElements).map(id => [id, null])), inputs: { ...defaults, ...inputs }, run: { id: RUN, message, attempt: 1 }, vars, github: { event: { coda: { session: { agent: 'writer', model: 'opus', effort: 'high' }, sessionAgentImpl: 'writer' } } } };
-  const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluateTyped(raw.slice(1), { ...context, ...local }) : raw;
+  // 多实例的结果是列表，原样交给表达式；其余照引擎把输出里的 "true"、"false" 变成布尔值。
+  const typed = values => ({ ...typedContext(values), ...Object.fromEntries(Object.entries(values).filter(([, one]) => Array.isArray(one))) });
+  const value = (raw, local = {}) => typeof raw === 'string' && raw.startsWith('=') ? evaluate(raw.slice(1), typed({ ...context, ...local })).value : raw;
   const render = (raw, local = {}) => String(raw ?? '').replace(/\{\{([\s\S]*?)\}\}/g, (_, expression) => text(value(`=${expression}`, local)));
   const interrupted = [...replay], unwritten = [...unwritable], asked = [], path = [], pending = structuredClone(Object.fromEntries(Object.entries(answers).filter(([, a]) => Array.isArray(a) && a.every(x => typeof x !== 'function')))), queues = { ...answers, ...pending };
 
@@ -161,8 +164,8 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     assert.ok(Object.hasOwn(card.choices, given.choice), `「${node.name}」没有选项 ${given.choice}`);
     return { result: 'completed', note: '', options: {}, inputs: {}, attachments: [], ...card.owner ? owner : agent, ...given, chose: Object.fromEntries(Object.keys(card.choices).map(id => [id, id === given.choice])) };
   };
-  const script = async (node, more = {}) => {
-    const extra = Object.fromEntries(of(node, 'Env').map(({ name, value: raw }) => [name, text(value(raw))]));
+  const script = async (node, more = {}, local = {}) => {
+    const extra = Object.fromEntries(of(node, 'Env').map(({ name, value: raw }) => [name, text(value(raw, local))]));
     writeFileSync(w.env.GITHUB_OUTPUT, '');
     const cwd = node.checkout === false || !existsSync(w.at('repo')) ? w.root : w.at('repo');
     await new Promise((resolve, reject) => execFile('bash', ['-c', node.script], { cwd, env: { ...w.env, ...extra, ...more } }, (error, stdout, stderr) => { w.logs.push(stdout); return error ? reject(new Error(stderr || stdout)) : resolve(); }));
@@ -173,12 +176,28 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
     // 与宿主一样：声明了没写的输出是空串。
     return Object.fromEntries(declared.map(key => [key, found[key] ?? '']));
   };
-  const act = node => {
-    const params = Object.fromEntries(of(node, 'Param').map(({ name, value: raw }) => [name, value(raw)])), handle = actions[node.id] ?? actions[node.action ?? node.calledElement];
+  const act = (node, local) => {
+    const params = Object.fromEntries(of(node, 'Param').map(({ name, value: raw }) => [name, value(raw, local)])), handle = actions[node.id] ?? actions[node.action ?? node.calledElement];
     assert.ok(handle, `没有给动作 ${node.action ?? node.calledElement}（${node.id}）准备结果`);
     return handle(params) ?? {};
   };
-  async function scope(container) {
+  // 多实例子流程：一份一份走，元素、loopCounter 与里面各节点的结果只在这一份里读得到；走完的结果是各份结束事件输出组成的列表。
+  // 节点历史与引擎一样：子流程自己一个实例（没有 iteration），每份一个（parent 是它，iteration 从 0），里面的节点的 parent 是那一份。
+  let rounds = 0;
+  const note = (id, instance) => w.change(now => { (now.history[id] ??= []).push(instance); });
+  async function each(node) {
+    const { inputCollection, inputElement } = node.loopCharacteristics, list = value(inputCollection), id = `${node.id}-${++rounds}`, given = [];
+    assert.ok(Array.isArray(list) && list.length, `${node.id} 要一个不空的列表：空列表怎么走引擎没写，用网关绕开`);
+    note(node.id, { executionId: id, state: 'completed' });
+    for (const [i, item] of list.entries()) {
+      note(node.id, { executionId: `${id}_${i}`, parent: id, iteration: i, state: 'completed' });
+      const local = { ...Object.fromEntries(everyone(node.flowElements).map(inner => [inner, null])), loopCounter: i + 1, [inputElement]: item };
+      const { end: _end, ...out } = await scope(node, { part: `${id}_${i}`, local, results: local });
+      given.push(Object.fromEntries(Object.entries(out).map(([key, raw]) => [key, typedValue(raw)])));
+    }
+    return given;
+  }
+  async function scope(container, { part = null, local = {}, results = context } = {}) {
     const flows = container.flowElements;
     let node = flows.find(e => e.$type === 'bpmn:StartEvent');
     for (let steps = 0; steps < limit; steps++) {
@@ -187,24 +206,25 @@ export async function walk(w, name, { inputs = {}, message = '', vars = {}, answ
       let from = node;
       try {
         if (node.$type === 'bpmn:ScriptTask') {
-          if (interrupted.includes(node.id)) { interrupted.splice(interrupted.indexOf(node.id), 1); await script(node); }
+          if (interrupted.includes(node.id)) { interrupted.splice(interrupted.indexOf(node.id), 1); await script(node, {}, local); }
           const lost = unwritten.indexOf(node.id);
-          context[node.id] = await script(node, lost < 0 ? {} : { GITHUB_OUTPUT: join(w.root, unwritten.splice(lost, 1)[0], '不在的目录', 'outputs') });
+          results[node.id] = await script(node, lost < 0 ? {} : { GITHUB_OUTPUT: join(w.root, unwritten.splice(lost, 1)[0], '不在的目录', 'outputs') }, local);
         }
-        else if (['bpmn:ServiceTask', 'bpmn:CallActivity'].includes(node.$type)) context[node.id] = act(node);
-        else if (node.$type === 'bpmn:SubProcess') context[node.id] = await scope(node);
-        else if (node.$type === 'bpmn:UserTask' && node.loopCharacteristics) context[node.id] = value(node.loopCharacteristics.inputCollection).map((item, i) => answerOf(node, { loopCounter: i + 1, [node.loopCharacteristics.inputElement]: item }));
-        else if (node.$type === 'bpmn:UserTask') context[node.id] = answerOf(node);
-        else if (node.$type === 'bpmn:EndEvent') return { end: node.id, ...Object.fromEntries(of(node, 'Output').map(({ name, value: raw }) => [name, text(value(raw))])) };
+        else if (['bpmn:ServiceTask', 'bpmn:CallActivity'].includes(node.$type)) results[node.id] = act(node, local);
+        else if (node.$type === 'bpmn:SubProcess' && node.loopCharacteristics) results[node.id] = await each(node);
+        else if (node.$type === 'bpmn:SubProcess') results[node.id] = await scope(node);
+        else if (node.$type === 'bpmn:UserTask' && node.loopCharacteristics) results[node.id] = value(node.loopCharacteristics.inputCollection).map((item, i) => answerOf(node, { loopCounter: i + 1, [node.loopCharacteristics.inputElement]: item }));
+        else if (node.$type === 'bpmn:UserTask') results[node.id] = answerOf(node);
+        else if (node.$type === 'bpmn:EndEvent') return { end: node.id, ...Object.fromEntries(of(node, 'Output').map(({ name, value: raw }) => [name, text(value(raw, local))])) };
       } catch (error) {
         if (error.code === 'ERR_ASSERTION') throw error;
         from = flows.find(e => e.$type === 'bpmn:BoundaryEvent' && e.attachedToRef === node);
         if (!from) throw error;
         // 与引擎一样：失败的这一次没有输出，步骤上一轮成功时的结果还在。
-        w.change(now => { (now.history[node.id] ??= []).push({ executionId: String(steps), state: 'failed', error: error.message, called: error.called ?? [] }); });
+        w.change(now => { (now.history[node.id] ??= []).push({ executionId: String(steps), ...part && { executionId: `${part}-${steps}`, parent: part }, state: 'failed', error: error.message, called: error.called ?? [] }); });
       }
       const out = flows.filter(e => e.$type === 'bpmn:SequenceFlow' && e.sourceRef === from);
-      const flow = out.find(e => e.conditionExpression && value(e.conditionExpression.body) === true) ?? from.default ?? out.find(e => !e.conditionExpression);
+      const flow = out.find(e => e.conditionExpression && value(e.conditionExpression.body, local) === true) ?? from.default ?? out.find(e => !e.conditionExpression);
       assert.ok(flow, `${from.id} 走不下去`);
       node = flow.targetRef;
     }
