@@ -293,6 +293,15 @@ test('the lender\'s login is another once it is renewed, replaced or gone, and i
   assert.match(first, /^[a-f0-9]{64}$/);
   item = { ...item, mcpOAuth: { a: 2 } };
   assert.equal(await login(), first);
+  // When its subscription was last verified is no other login, whether that appears, changes or goes; its other fields are.
+  for (const at of [1, 2, undefined]) {
+    item = { claudeAiOauth: { accessToken: 'one', subscriptionTypeVerifiedAt: at } };
+    assert.equal(await login(), first);
+  }
+  for (const other of [{ expiresAt: 1 }, { subscriptionType: 'max' }, { subscriptionTypeSource: 'synthetic' }]) {
+    item = { claudeAiOauth: { accessToken: 'one', ...other } };
+    assert.notEqual(await login(), first);
+  }
   item = { claudeAiOauth: { accessToken: 'two' } };
   assert.match(await login(), /^[a-f0-9]{64}$/);
   assert.notEqual(await login(), first);
@@ -446,7 +455,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const token = line.slice('commit:'.length);
     pending.set(id, 'commit');
     send({ id, method: 'credential.commit', params: { id: 'login', version: 'v1', expectedRevision: revision,
-      data: Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: token }, mcpOAuth: { a: 1 } })).toString('base64') } });
+      data: Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: token, subscriptionTypeVerifiedAt: 1 }, mcpOAuth: { a: 1 } })).toString('base64') } });
   }
 });
 send({ method: 'readiness', params: { installed: true } });
@@ -508,6 +517,9 @@ send({ method: 'state', params: { phase: 'running', projectEnvironment: { aligne
   } });
   t.after(() => session.close());
   session.client = { notify: async () => {} };
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = text => { logged.push(String(text)); return true; };
+  t.after(() => { process.stderr.write = write; });
   const { sessionId } = await session.open({ cwd: sessionDir, ...opening });
 
   // Sandbox #1 reads Account A and commits a self-refresh to A2: next prompt keeps the hot CLI.
@@ -515,6 +527,13 @@ send({ method: 'state', params: { phase: 'running', projectEnvironment: { aligne
   assert.equal(await askRunner(launches[0].child, 'commit:account-a-refreshed'), 'commit:committed');
   assert.equal((await say(session, sessionId, 'first')).stopReason, 'end_turn');
   assert.equal(launches.length, 1);
+  assert.deepEqual(JSON.parse(item), { claudeAiOauth: { accessToken: 'account-a-refreshed', subscriptionTypeVerifiedAt: 1 }, mcpOAuth: { a: 1 } });
+
+  // Another session verifies the subscription again, and nothing else: the hot CLI stays.
+  item = JSON.stringify({ claudeAiOauth: { accessToken: 'account-a-refreshed', subscriptionTypeVerifiedAt: 2 }, mcpOAuth: { a: 1 } });
+  assert.equal((await say(session, sessionId, 'verified again')).stopReason, 'end_turn');
+  assert.equal(launches.length, 1);
+  assert.deepEqual(logged, []);
 
   // Lender switches externally to Account B, and sandbox #1 triggers credential.read (e.g. Credential.Stat) before the next prompt.
   item = JSON.stringify({ claudeAiOauth: { accessToken: 'account-b' } });
@@ -527,6 +546,9 @@ send({ method: 'state', params: { phase: 'running', projectEnvironment: { aligne
   assert.equal(await askRunner(launches[1].child, 'read'), 'read:false');
   assert.equal((await say(session, sessionId, 'third')).stopReason, 'end_turn');
   assert.equal(launches.length, 3);
+  // Why, once each runs, and nothing of the logins.
+  while (logged.length < 2) await delay(5, undefined, { signal: t.signal });
+  assert.deepEqual(logged, Array(2).fill('Claude CLI 重新拉起：登录标记变化\n'));
 });
 
 test('cloud credentials keep Claude out of Nocturne unless a setup token overrides them', async t => {
@@ -756,6 +778,10 @@ test('turns in Nocturne: one `nocturne-lend run` for them all, and one after it 
   await mkdir(root);
   const release = await fakeRelease(t, FEATURES, root, { locked: true }), endpoint = await model(t), server = await controller(t);
   let hours = 0;
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = text => { logged.push(String(text)); return true; };
+  t.after(() => { process.stderr.write = write; });
+  const restarts = () => logged.filter(text => text.startsWith('Claude CLI'));
   const { session, layout } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet, now: () => hours * 3600_000 });
   const { sessionId } = await session.open({ cwd: directory, ...opening });
   assert.equal(session.lent, true);
@@ -791,6 +817,13 @@ test('turns in Nocturne: one `nocturne-lend run` for them all, and one after it 
   const system = turn.system.map(block => block.text).join('\n');
   assert.ok(system.includes(root), system.slice(0, 3000));
   assert.ok(!system.includes(layout.cwd) && !system.includes(directory), system.slice(0, 3000));
+  assert.deepEqual(restarts(), ['Claude CLI 重新拉起：进程退出\n']);
+  // One refused before it runs was not started again.
+  await exits(t, session);
+  session.layer = { ...session.layer, release: { ...session.layer.release, path: join(directory, 'missing.json') } };
+  await assert.rejects(say(session, sessionId, 'hello four'));
+  assert.equal((await release.runs()).length, 2);
+  assert.deepEqual(restarts(), ['Claude CLI 重新拉起：进程退出\n']);
   // The runner exits after the Claude Code it ran: neither run is left.
   await session.close();
   for (const { pid } of runs) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
