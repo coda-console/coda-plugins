@@ -169,12 +169,16 @@ function inlineProvider(env, id, provider) {
 // The chosen services' providers by ID, each named by its service's title (groups.mjs).
 export const serviceNames = services => Object.fromEntries(services.map(service => [providerId(service.ref), service.title]));
 
-export async function providerEnvironment(env = process.env, fetcher = fetch, services = chosenServices(env)) {
+// `given(id)`: told the provider ID of each service that is given to OpenCode.
+export async function providerEnvironment(env = process.env, fetcher = fetch, services = chosenServices(env), given = () => {}) {
   const listed = await Promise.all(services.map(async service => {
     try { return [service, await serviceModels(service, fetcher, env.CODA_PLUGIN_STATE)]; }
     catch (error) { log(`模型服务 ${service.ref} 列不出模型：${error.message}`); return [service, []]; }
   }));
   // Invalid user configuration still fails clearly, without echoing config contents (which may include credentials).
-  return listed.filter(([, models]) => models.length).reduce((at, [service, models]) =>
-    inlineProvider(at, providerId(service.ref), serviceProvider(service, models)), env);
+  return listed.filter(([, models]) => models.length).reduce((at, [service, models]) => {
+    const id = providerId(service.ref);
+    given(id);
+    return inlineProvider(at, id, serviceProvider(service, models));
+  }, env);
 }
