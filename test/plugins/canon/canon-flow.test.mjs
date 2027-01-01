@@ -233,22 +233,43 @@ describe('canon', { concurrency: 6 }, () => {
     assert.deepEqual([result.end, f.merges(), result.times('approve')], ['done', ['api'], 3]);
   });
 
-  test('两批里一批自动合、一批机主批：结果分得清，只有最后一批是自动合的才请主 Agent 转告', async t => {
+  test('两批里一批自动合、一批机主批：结果分得清；哪一批是自动合的，就在那一批请主 Agent 转告，机主批的不提', async t => {
     for (const [asks, by] of [[[false, true], ['policy', 'owner']], [[true, false], ['owner', 'policy']]]) {
       const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, until: later(), answers: [pass(['api'], { ask: asks[0], done: false }), pass(['web'], { ask: asks[1] })] });
       const result = await f.go({ submit: [hand('api'), hand('web')], approve: [yes] }), { prs, summary } = JSON.parse(result.result), label = { policy: '自动合并', owner: '机主批准' };
       assert.deepEqual([result.end, result.times('approve'), prs.map(pr => pr.by)], ['done', 1, by]);
       assert.match(summary, new RegExp(`api/pull/1 → \\S+（${label[by[0]]}）\\n- \\S+web/pull/1 → \\S+（${label[by[1]]}）`));
+      assert.match(backs(result)[0], by[0] === 'policy' ? /意图还没有做完。这一批是自动合并的，机主没有看过批准卡，请主 Agent 把下面核验者的话转告机主。核验者说：\n\n意图做到了。/ : /意图还没有做完。核验者说：\n\n意图做到了。/);
       assert.equal(summary.includes('请转告机主'), by[1] === 'policy');
     }
   });
 
-  test('「整理批准卡」中断重跑不改判：判了自动合的，策略到期也照合；判了要机主批的，策略又有效也照出卡', async t => {
-    const f = setup(t, { until: later() }), auto = await f.go({ submit: [hand('api')] }, { replay: ['card'], crashed: { card: () => f.policy(later(-1)) } });
+  test('「整理批准卡」中断重跑不改判：判了自动合的，重跑时策略失效、合并前又有效，照合；判了要机主批的，策略又有效也照出卡', async t => {
+    const f = setup(t, { until: later() }), auto = await f.go({ submit: [hand('api')] }, { replay: ['card'], crashed: { card: () => f.policy(later(-1)) }, before: { merge: () => f.policy(later()) } });
     assert.deepEqual([auto.end, auto.times('approve'), f.merges()], ['done', 0, ['api']]);
     const g = setup(t, { until: later(-1) }), asked = await g.go({ submit: [hand('api')], approve: [{ ...yes, ...agent }, yes] }, { replay: ['card'], crashed: { card: () => g.policy(later()) } });
     assert.match(asked.cards('approve')[1].text, /^\*\*这次没有自动合并：\*\*\n- 合并策略已在 \S+ 到期\n\n\*\*上次没有批成/);
     assert.deepEqual([asked.end, asked.times('approve'), g.merges()], ['done', 2, ['api']]);
+  });
+
+  for (const [what, until, why, asks] of [
+    ['清掉了', undefined, /设置已清空/, /^(?![\s\S]*没有自动合并)/],
+    ['过期了', later(-1), /合并策略已在 \S+ 到期/, /^\*\*这次没有自动合并：\*\*\n- 合并策略已在 \S+ 到期\n/],
+  ]) test(`判了自动合之后、真正合并之前策略${what}：一个都不合，退回写清原因，再交时出批准卡；已经合上、只是补记的照收`, async t => {
+    const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, until: later(), answers: [pass(['api', 'web']), pass(['api', 'web'])] });
+    const again = () => { assert.deepEqual(f.merges(), []); return hand('api', 'web'); };
+    const result = await f.go({ submit: [hand('api', 'web'), again], approve: [yes] }, { before: { merge: () => f.policy(until) } });
+    assert.match(backs(result)[0], new RegExp(`合并停下了：acme/api 的 \\S+ 合并策略已经失效（${why.source}），没有自动合并。后面的没有合`));
+    assert.match(result.cards('approve')[0].text, asks);
+    assert.deepEqual([result.end, result.times('approve'), f.merges(), JSON.parse(result.result).prs.map(pr => pr.by)], ['done', 1, ['api', 'web'], ['owner', 'owner']]);
+    const g = setup(t, { until: later() }), crash = () => {
+      const ledger = g.w.artifact('canon');
+      writeFileSync(g.w.at('artifacts/canon.json'), JSON.stringify({ ...ledger, started: ledger.prs }));
+      g.edit('api', { state: 'MERGED', mergeCommit: { oid: sha('1e') } });
+      g.policy(until);
+    };
+    const late = await g.go({ submit: [hand('api')] }, { before: { merge: crash } });
+    assert.deepEqual([late.end, late.times('approve'), g.merges(), JSON.parse(late.result).prs.map(pr => pr.by)], ['done', 0, [], ['policy']]);
   });
 
   test('自动合到一半退回：没合的那个不会被顺手合上，重新交、重新核验时重新判', async t => {

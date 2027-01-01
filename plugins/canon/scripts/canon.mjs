@@ -85,6 +85,8 @@ function mergeOne(pr) {
   if (live.state === 'OPEN' && !queued(live)) {
     const drift = [...prDrift(live, pr), live.mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean);
     if (drift.length) return `和核验过的不一样了：${drift.join('；')}`;
+    // 自动合并的再看一眼策略：判完就中断，恢复时机主可能已经清掉它，或它过期了。
+    if (pr.by === 'policy' && !currentPolicy()?.until) return `合并策略已经失效（${currentPolicy()?.problem ?? '设置已清空'}），没有自动合并`;
     // 以前发起过的也换成这一次的：勾了哪些流程，以最近一次批准为准。
     save({ started: [...ledger.started.filter(other => !same(other.url, pr.url)), pr] });
     const done = spawnSync('gh', ['pr', 'merge', String(pr.number), '--repo', pr.repo, `--${pr.method}`, '--match-head-commit', pr.head], { encoding: 'utf8', env: ownEnv() });
@@ -224,11 +226,13 @@ const actions = {
     const { title, merged, stop } = ledger, verdict = ledger.verdict ?? { merge: [], done: false, say: '还没有看过这一批。' }, failed = failedHooks(merged);
     const left = verdict.merge.filter(url => !mergedOf(url)), said = failed.length && `没成功的合并后流程：\n${failed.map(({ repo, workflow, reason }) => `- ${repo} 的 ${workflow}：${reason}`).join('\n')}`;
     if (stop || left.length) return back(section([stop ? `合并停下了：${stop}。后面的没有合，要重新交上、重新核验。` : `还有核验者说要合的没有合：${left.join('、')}。要重新交上、重新核验。`, said]));
-    if (!verdict.done) return back(section([`这一批已经合并，意图还没有做完。核验者说：\n\n${verdict.say}`, said]));
+    // 最近这一批是自动合的：机主没看过核验者的话，当批就请主 Agent 转告。
+    const unseen = verdict.merge.some(url => mergedOf(url).by === 'policy');
+    if (!verdict.done) return back(section([`这一批已经合并，意图还没有做完。${unseen ? '这一批是自动合并的，机主没有看过批准卡，请主 Agent 把下面核验者的话转告机主。' : ''}核验者说：\n\n${verdict.say}`, said]));
     const waiting = ledger.started.flatMap(stillComing);
     if (waiting.length) return back(section([`这些 PR 发起过合并，还没收尾，现在不能结束：\n${waiting.join('\n')}`, said]));
-    const unseen = verdict.merge.some(url => mergedOf(url).by === 'policy') && `### 请转告机主：核验者的话\n最后这一批是自动合并的，机主没有看过批准卡。\n\n${closeFences(verdict.say)}`;
-    const result = { v: 1, title, prs: merged.map(({ url, repo, base, head, commit, by }) => ({ url, repo, base, head, commit, by })), failed, summary: section([mergedText(), said, unseen]) };
+    const relay = unseen && `### 请转告机主：核验者的话\n最后这一批是自动合并的，机主没有看过批准卡。\n\n${closeFences(verdict.say)}`;
+    const result = { v: 1, title, prs: merged.map(({ url, repo, base, head, commit, by }) => ({ url, repo, base, head, commit, by })), failed, summary: section([mergedText(), said, relay]) };
     outputs({ route: 'done', result: JSON.stringify(result) });
   },
 };
