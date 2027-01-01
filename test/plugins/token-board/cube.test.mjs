@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DIMENSIONS, DRILL_ORDER, TOKEN_PARTS, nextGroupBy, queryCube, removeFilter } from '../../../plugins/token-board/lib/cube.mjs';
+import { DIMENSIONS, DRILL_ORDER, TOKEN_PARTS, curvePoints, nextGroupBy, queryCube, removeFilter } from '../../../plugins/token-board/lib/cube.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { A, B, C, X, Y, DAY, NOW, bucket, stateOf, usageOf, mirrorDay, mirrorToday, resourceUsageOf, pluginsOf } from './boards.mjs';
 
@@ -115,6 +115,24 @@ test('长尾拉入与其他逐桶互斥，平局按键稳定排序', () => {
   assert.equal(last.dashed, true);
   assert.deepEqual(last.inc.slice(0, 4), [20, 0, 0, 20]);
   assert.equal(q.series.reduce((s, r) => s + r.cum.at(-1), 0), q.summary.totalTokens);
+});
+
+test('曲线从 0 起、终点等于榜上的总数：三种指标、含「其他」都一样；数据停得早的人画到 TA 最后更新的时刻，没有更早的点被丢掉', () => {
+  const early = DAY + 3 * slot + 600_000;
+  const { cube } = read([stateOf(X, { author: A, friends: [B, C] }), ...local([row(100), row(40, { start: DAY + 5 * slot })]),
+    mirrorToday(Y, B, 'b', [row(50), row(9, { start: DAY + 3 * slot })], early), mirrorToday(Y, C, 'c', [row(7, { model: 'mini' })])]);
+  for (const metric of ['tokens', 'cost', 'turns']) for (const topN of [1, 5]) {
+    const q = queryCube(cube, { metric, topN });
+    for (const line of q.series) {
+      const points = curvePoints(q, line), target = line.otherCount ? q.rows.slice(topN).reduce((sum, one) => sum + one.val, 0) : q.rows.find(one => one.key === line.key).val;
+      assert.deepEqual(points[0], [DAY, 0]);
+      assert.equal(points.at(-1)[1], target, `${metric} ${line.label}`);
+      assert.ok(points.every(([x, y], i) => !i || (x > points[i - 1][0] && y >= points[i - 1][1] - 1e-12)), '时刻递增、数不减');
+    }
+  }
+  const q = queryCube(cube), lineOf = key => curvePoints(q, q.series.find(one => one.key === key));
+  assert.equal(lineOf(A).at(-1)[0], NOW - 1, '本人画到此刻');
+  assert.deepEqual(lineOf(B).slice(-2), [[DAY + 3 * slot, 50], [early, 59]]);
 });
 
 test('预编排跳过单值，删中间胶囊反转为跨成员比较', () => {
