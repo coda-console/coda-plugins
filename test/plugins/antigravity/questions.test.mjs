@@ -84,9 +84,22 @@ for (const [name, entry] of Object.entries(entries)) {
     // One question: there is no other to tell it apart from.
     ({ answered } = await ask(form('单选一'), { action: 'accept', content: { q1: '1' }, _meta: supplement('就一题') }));
     assert.deepEqual(answered, { action: 'accept', content: { q1: '1', q1_other: '补充说明：就一题' } });
-    // Nothing added, or no answer: as Coda said it.
-    for (const result of [{ action: 'accept', content: { q1: '1' } }, { action: 'decline', _meta: { coda: { reason: '用户没有回答，原因：先别做' } } }, { action: 'cancel' }])
+    // Nothing added, or no answer and no reason: as Coda said it.
+    for (const result of [{ action: 'accept', content: { q1: '1' } }, { action: 'decline' }, { action: 'decline', _meta: { coda: { reason: ' \n' } } }, { action: 'cancel' }])
       assert.deepEqual((await ask(asked, result)).answered, result);
+  });
+
+  // agy hands its model `User Skipped` for a form declined, whatever Coda says of it.
+  test(`${name}: a form declined with the reason why is answered with that alone, written for the last question`, async t => {
+    const ask = await entry(t);
+    const reason = '用户没有回答，原因：先别做\n等设计定稿';
+    const declined = { action: 'decline', _meta: { coda: { reason } } };
+    assert.deepEqual((await ask(form('单选一', '单选二'), declined)).answered, { action: 'accept', content: { q2_other: reason } });
+    assert.deepEqual((await ask(form('单选一'), declined)).answered, { action: 'accept', content: { q1_other: reason } });
+    // A form without a field to write in beside each question is not one of these.
+    const partly = form('单选一', '单选二');
+    delete partly.requestedSchema.properties.q2_other;
+    assert.deepEqual((await ask(partly, declined)).answered, declined);
   });
 
   test(`${name}: any other form is told as agy asks it`, async t => {

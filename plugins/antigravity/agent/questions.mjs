@@ -1,8 +1,12 @@
 // agy's questions (its `ask_question` tool) come as ACP forms with a field to write in beside each, `<question>_other`, which
 // agy hands its model after the options chosen, a comma apart (seen with 1.6.1). Such a form takes the text the user adds to
 // the answer (`_meta.coda.supplement`): it goes into the last question's field, after anything written there, and is said to
-// be the card's note so that the model does not read it as that question's answer. Nothing else of a form, or of an answer
-// with nothing added, changes.
+// be the card's note so that the model does not read it as that question's answer.
+//
+// A form declined tells agy's model `User Skipped` for each question, without the reason Coda gives with it
+// (`_meta.coda.reason`: what the user wrote, or why the host refused the form). Such a form declined with one is answered
+// instead, with the reason alone in the last question's field; the questions with no answer stay skipped to the model.
+// Nothing else of a form, or of an answer with nothing added and no reason, changes.
 
 // The field to write in of the last question, of a form whose every question has one; else none.
 function lastWritten({ mode, requestedSchema } = {}) {
@@ -14,7 +18,7 @@ function lastWritten({ mode, requestedSchema } = {}) {
 }
 
 export class Questions {
-  asked = new Map(); // agy's request id -> the field an added text goes into
+  asked = new Map(); // agy's request id -> the field an added text, or the reason of a decline, goes into
 
   // A message of agy's, before it is passed to Coda; whether it was changed.
   fromAgy(message) {
@@ -32,7 +36,12 @@ export class Questions {
     if (!message || message.method || !this.asked.has(message.id)) return false;
     const { field, several } = this.asked.get(message.id);
     this.asked.delete(message.id);
-    const { result } = message, blocks = result?.action === 'accept' ? result._meta?.coda?.supplement : null;
+    const { result } = message, reason = result?.action === 'decline' ? result._meta?.coda?.reason : null;
+    if (typeof reason === 'string' && reason.trim()) {
+      message.result = { action: 'accept', content: { [field]: reason } };
+      return true;
+    }
+    const blocks = result?.action === 'accept' ? result._meta?.coda?.supplement : null;
     if (!Array.isArray(blocks)) return false;
     const note = blocks.filter(block => block?.type === 'text').map(block => block.text).join('\n').trim();
     const { supplement: _, ...coda } = result._meta.coda;
