@@ -1,5 +1,5 @@
 // 好友对话的运行时：把群引擎（group-engine.mjs）里的群投影成 coda/session@1 记录，
-// 实现 read、post，并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
+// 实现 read、post，以 friend-chat/shared@1 的 list 流给出群的共用清单（收哪些见 group-shared.mjs），并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
 // 引用、提及随消息一起签，撤回、回应各签一条，读出来的样子与发之前的核对都在 interactions.mjs。
 // 发附件时先把上传收进自己的存储再签名发布，没发成就撤回登记（sendAttached）。
 // 好友发来的附件自动取回：要取哪些由已存的消息与附件存储现推（wanted），什么时候取由 fetcher.mjs 管。
@@ -7,18 +7,21 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { attachmentParts, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia, outgoingParts } from './envelope.mjs';
-import { identityTitles } from '@coda-console/protocol/accord';
 import { parseAddress, recordOf } from '@coda-console/protocol/address';
+import { fromOwner } from './access.mjs';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
 import { accordView } from './group-accord.mjs';
-import { groupNames, groupTitle } from './group-title.mjs';
-import { renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
-import { accepted, checkInput, peopleIn, present } from './interactions.mjs';
+import { sharedItems } from './group-shared.mjs';
+import { groupTitle } from './group-title.mjs';
+import { renderIdenticonPng } from './identity.mjs';
+import { accepted, checkInput, present } from './interactions.mjs';
+import { displayNames } from './names.mjs';
 import { fitting } from './page-size.mjs';
 import { runAll } from './teardown.mjs';
 
 export const SESSION = 'coda/session@1';
+const SHARED = 'friend-chat/shared@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const AVATAR = 'avatar', ATTACHMENT = 'attachment';
 const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
@@ -57,7 +60,10 @@ function callOf(callId) {
 /** `coda`：插件宿主；`groups`：群引擎（group-engine.mjs）；`now`、`setTimer`、`clearTimer`：时钟，测试注入。 */
 export async function startService(coda, { groups, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const avatars = new Map();
-  let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
+  // sessions：宿主里那些会话，key → { 记录 ID, 写过的内容 }，只随写成的变（见 publish）；aligned 为假表示下次整份对齐。
+  // roster：各群概况与由它算的名字表 `{ groups, names }`，用到才算（见 currentRoster）；群或 Accord 一变就换成空的。
+  let sessions = new Map(), aligned = false, roster = {};
+  let accord = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
   let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null;
 
   // 同步与 post 写会话记录一个接一个。
@@ -71,26 +77,37 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   // 证书在 current 时刻是否落在有效窗口 from <= current <= until 内（与宿主一致；缺的一端不限）。
   const within = (certificate, current) => !(Number.isFinite(certificate?.from) && current < certificate.from)
     && !(Number.isFinite(certificate?.until) && current > certificate.until);
-  // 此刻的准入：`{ peers, certificate, inWindow, canSign }`；inWindow 是采样此刻证书是否在有效窗口内，canSign 另要它。
+  // 此刻的准入：`{ view, certificate, inWindow, canSign }`；inWindow 是采样此刻证书是否在有效窗口内，canSign 另要它。
   function standing(entry) {
-    const peers = resolveAccordPeers(entry), certificate = entry?.status?.certificate ?? null;
+    const view = accordView(entry), certificate = entry?.status?.certificate ?? null;
     const inWindow = certificate !== null && within(certificate, now());
-    return { peers, certificate, inWindow, canSign: peers.canSign && inWindow };
+    return { view, certificate, inWindow, canSign: view.certified && inWindow };
+  }
+
+  function adopt(entry) { accord = entry; roster = {}; }
+  // 此刻的各群概况与名字表；算的途中又变了的，结果记在换下来的那份上，下次重算。
+  async function currentRoster() {
+    const mine = roster;
+    if (!mine.names) {
+      const listed = await groups.membership.listGroups();
+      Object.assign(mine, { groups: listed, names: displayNames({ view: accordView(accord), groups: listed }) });
+    }
+    return mine;
   }
 
   // 这一刻应有的 coda/session@1 记录：key → { spec, status }。
   async function projection(state) {
-    const root = groups.selfRoot(), entries = new Map(), listed = [];
+    const root = groups.selfRoot(), entries = new Map(), listed = [], { groups: known, names } = await currentRoster();
     // 在籍的，或已退出但本地有过文本消息的（不因历史发言此刻都被拉黑隐藏而撤下）。
-    for (const info of await groups.membership.listGroups()) {
+    for (const info of known) {
       if (info.active || info.history) listed.push({ ...info, head: await groups.messages.head(info.group) });
     }
     // 本人几台机器都有这些群，只由其中一台发布会话。
     const claimed = await groups.membership.claimSessions(listed.map(one => one.group), provide);
-    const names = groupNames(root, state.peers.friends, listed), container = { id: `${root}:groups`, title: '群聊' };
+    const container = { id: `${root}:groups`, title: '群聊' };
     for (const one of listed) {
       if (!claimed.has(one.group)) continue;
-      const reason = !one.active ? LEFT : state.canSign ? null : state.peers.reason ?? EXPIRED;
+      const reason = !one.active ? LEFT : state.canSign ? null : state.view.reason ?? EXPIRED;
       entries.set(`${root}:${one.group}`, {
         spec: { title: groupTitle(one, root, names), container },
         status: {
@@ -105,21 +122,26 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return entries;
   }
 
-  // 首次整份 replace（清掉上次运行留下的），之后只写变了的、撤下没了的；写失败下次再整份对齐。写完按这轮的快照排到期重算。
+  // 把宿主里的会话记录写成 `entries`：首次整份 replace（清掉上次运行留下的），之后只写变了的、撤下没了的；写失败下次再整份对齐，在那之前写成过的仍认得。
+  async function publish(entries) {
+    const next = new Map([...entries].map(([key, value]) => [key, JSON.stringify(value)])), whole = !aligned;
+    aligned = false;
+    if (whole) {
+      const written = await coda.replace(SESSION, [...entries].map(([key, value]) => ({ key, ...value })));
+      sessions = new Map(written.map(({ id, key }) => [key, { id, json: next.get(key) }]));
+    } else {
+      for (const [key, json] of next) if (sessions.get(key)?.json !== json) sessions.set(key, { id: (await coda.put({ kind: SESSION, key }, entries.get(key))).id, json });
+      for (const key of sessions.keys()) if (!next.has(key)) { await coda.delete({ kind: SESSION, key }); sessions.delete(key); }
+    }
+    aligned = true;
+  }
+
+  // 写完按这轮的快照排到期重算。
   async function project() {
     if (!provide) return withdraw();
     const state = standing(accord), entries = await projection(state);
     if (!provide) return withdraw();
-    const next = new Map([...entries].map(([key, value]) => [key, JSON.stringify(value)]));
-    try {
-      if (published === null) {
-        await coda.replace(SESSION, [...entries].map(([key, value]) => ({ key, ...value })));
-      } else {
-        for (const [key, json] of next) if (published.get(key) !== json) await coda.put({ kind: SESSION, key }, entries.get(key));
-        for (const key of published.keys()) if (!next.has(key)) await coda.delete({ kind: SESSION, key });
-      }
-      published = next;
-    } catch (e) { published = null; throw e; }
+    await publish(entries);
     arm(state);
   }
 
@@ -128,8 +150,10 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     await groups.membership.claimSessions([], false);
     if (timer !== null) clearTimer(timer);
     timer = null;
-    if (published?.size === 0) return;
-    try { await coda.replace(SESSION, []); published = new Map(); } catch (e) { published = null; throw e; }
+    if (aligned && !sessions.size) return;
+    // 整份清空。
+    aligned = false;
+    await publish(new Map());
   }
 
   // 证书生效、到期 Accord 都不推送变更：只读一次时钟，此刻是否在有效窗口与这轮采样时不一致（写投影期间跨过了
@@ -151,7 +175,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   async function syncOnce() {
     if (!provide) return withdraw();
     if (refreshAccord) {
-      try { accord = await coda.get(ACCORD); } catch (e) { if (accord !== null) await project(); throw e; }
+      try { adopt(await coda.get(ACCORD)); } catch (e) { if (accord !== null) await project(); throw e; }
       refreshAccord = false;
     }
     await project();
@@ -217,10 +241,9 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   const fetcher = createFetcher({ wanted, now, setTimer, clearTimer });
 
   const refusal = (status, code, message) => Response.json({ error: { code, message } }, { status, headers: { 'cache-control': 'no-store' } });
-  // 对话里的附件：有就给（200／206），还没取到 409，取不到 404。只认这段对话的消息里确有的那份，访客也不给。
+  // 对话里的附件：有就给（200／206），还没取到 409，取不到 404。只认这段对话的消息里确有的那份。
   async function attachment(request, ctx) {
     guard(ctx);
-    if (ctx.caller?.principal?.owner === false) throw coda.error('forbidden', '好友对话的附件不给访客', { effects: 'none' });
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
     const url = new URL(request.url), [, hex, id, sha256] = (url.search ? null : ATTACHMENT_PATH.exec(url.pathname)) ?? [], context = `grp:${id}`;
     const found = hex ? (await filesIn(`ed25519:${hex}`, context)).filter(one => one.sha256 === sha256) : [];
@@ -231,9 +254,8 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return waiting ? refusal(409, 'not_ready', WAITING[waiting]) : refusal(404, 'not_found', '没有这个附件，或已经取不到');
   }
 
-  // 其他插件不能读写好友对话；本机客户端经宿主来的调用没有 caller.plugin。
-  function guard(ctx) {
-    if (ctx?.caller?.plugin && ctx.caller.plugin !== 'friend-chat') throw coda.error('forbidden', '好友对话不允许其他插件读写', { effects: 'none' });
+  function guard({ caller }) {
+    if (!fromOwner(caller)) throw coda.error('forbidden', '好友对话只给机主本人读写', { effects: 'none' });
   }
 
   // 同一个群里的发送一条接一条。
@@ -285,12 +307,11 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   }
 
   async function readGroup({ root, group }, input) {
-    const page = await groups.messages.readMessages(group, input), { members } = await groups.membership.getGroup(group);
-    const titles = identityTitles([root, ...members.map(member => member.author), ...peopleIn(page.messages)]);
+    const page = await groups.messages.readMessages(group, input), { names } = await currentRoster();
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
       : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
-    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
+    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, names), senderName: names.get(message.sender), ...partsOf(message, attachments) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -309,6 +330,15 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return standing(accord).canSign && (await groups.membership.getGroup(group)).active ? accepted : {};
   }
 
+  // 群的共用清单。会话须是这台发布着的，关了显示就不答。
+  async function shared(request, ctx) {
+    guard(ctx);
+    if (!provide) throw coda.error('not_found', '会话不存在', { effects: 'none' });
+    const { root, group } = groupOf({ record: { key: [...sessions].find(([, { id }]) => id === ctx.input.session)?.[0] } });
+    const messages = await groups.messages.currentMessages(group), { members } = await groups.membership.getGroup(group);
+    return Response.json(sharedItems(messages, { members, self: root, pointer: pointerIn(root, group) }), { headers: { 'cache-control': 'no-store' } });
+  }
+
   // 群里发文字、附件（`media`，见 outgoingMedia）、引用与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
   // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
@@ -317,7 +347,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     const parts = media ? [] : outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
     const { active } = await groups.membership.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
-    if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
+    if (!state.canSign) throw coda.error('invalid_state', state.view.reason ?? EXPIRED, { effects: 'none' });
     // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回所签消息自己的 cursor。
     return inOrder(group, async () => {
       const { sent: already, author } = await groups.messages.checkInteraction(group, input);
@@ -436,10 +466,12 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
       const snapshot = await coda.settings.get();
       if (!notified) provide = providing(snapshot);
     }
-    groupWatch = groups.onChange(() => request());
+    groupWatch = groups.onChange(() => { roster = {}; request(); });
     served.push(await coda.serve(AVATAR, avatar));
     served.push(await coda.serve(ATTACHMENT, attachment));
-    watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; fetcher.wake(); request(); }, { id: ACCORD.id });
+    await coda.put({ kind: SHARED, key: 'local' }, { spec: {} });
+    served.push(await coda.stream(SHARED, 'list', shared));
+    watcher = await coda.watch(ACCORD.kind, change => { adopt(change.type === 'DELETED' ? null : change.entry); fetcher.wake(); request(); }, { id: ACCORD.id });
     await (loop ?? request());
     if (failure) throw failure;
   } catch (e) {
@@ -451,6 +483,8 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   return {
     /** 当前这轮（及尾随的）同步跑完。 */
     settled: () => loop ?? Promise.resolve(),
+    /** 这台此刻发布着的、群 `group` 的会话记录 ID，没在发布为 undefined。 */
+    sessionOf: group => sessions.get(`${groups.selfRoot()}:${group}`)?.id,
     stop,
   };
 }

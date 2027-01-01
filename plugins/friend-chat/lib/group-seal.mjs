@@ -4,7 +4,7 @@
 // 私钥一律是 32 字节 X25519 标量的无填充规范 base64url，公钥是 32 字节 raw 公钥的同一写法。
 import { createCipheriv, createDecipheriv, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
-import { invalidInput } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { canonicalJson } from './canonical-json.mjs';
 
 export const REQUEST_KIND = 'friend-chat/friend-invite-request';

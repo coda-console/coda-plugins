@@ -7,7 +7,7 @@
 //   如缺 create 的 text）的群整个目录原样 rename 进 `<rootDir>/groups-v2.discarded/<groupHash>.<时刻>/`、记一行错误日志，内存从空状态起，groups() 不列它，
 //   等本人其他电脑的搬运记录（group-carry.mjs）照常入账后在原路径重新落盘；rename 失败就抛原错，下次载入再试。
 //   没有 state.json、完整首行又认不出群的目录按目录名同样移走。
-// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers }`。
+// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, pendingLeavePeers }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 // 加好友的私密状态另存 `<stateDir>/roots/<rootHash>/friend-add-secrets.json`（0600，临时文件 + chmod + rename 原子替换，不进事件日志与 state.json）：
@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
-import { invalidInput } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, compareOrder, eventHash, isGroupId, qualification, signerOf } from './group-events.mjs';
 import { generateX25519KeyPair } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
@@ -65,7 +65,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     try { entry = await replay(group); } catch (e) {
       if (!e?.unreplayable) throw e;
       await discard(digest(group), `群 ${group} `, e);
-      entry = { state: createGroupState(group), size: 0, peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], discarded: true };
+      entry = { state: createGroupState(group), size: 0, peerCursors: {}, pendingLeavePeers: [], discarded: true };
     }
     loaded.set(group, entry);
     return entry;
@@ -89,12 +89,12 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     if (bytes && size < bytes.length) await truncate(path, size);
     const saved = JSON.parse((await readOrNull(join(dir, STATE))) ?? 'null');
     for (const record of saved?.neighbors ?? []) state.accept(record, signerOf(record));
-    return { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
+    return { state, size, peerCursors: saved?.peerCursors ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
   }
 
   async function saveState(group, entry) {
     const target = join(dirOf(group), STATE), temporary = `${target}.${process.pid}.${++counter}.tmp`;
-    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites, pendingLeavePeers: entry.pendingLeavePeers };
+    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingLeavePeers: entry.pendingLeavePeers };
     try {
       await writeFile(temporary, `${JSON.stringify(content)}\n`, { mode: 0o600 });
       await rename(temporary, target);
@@ -249,9 +249,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       });
     }),
 
-    /** 群的当前概况：`{ title, members: [{ author }], neighbors（各台机器的快照原件）, pending, size, texts }`。 */
+    /** 群的当前概况：`{ title, members: [{ author }], invited（本人邀请了、还没入群的人，见 createGroupState 的 invited）, neighbors（各台机器的快照原件）, pending, size, texts, speakers（签过 text 的人） }`。 */
     info: group => serial(group, ({ state }) => ({
-      title: state.title(), members: state.members(), neighbors: state.neighbors(), pending: state.pendingCount(), size: state.size(), texts: state.textCount(),
+      title: state.title(), members: state.members(), invited: state.invited(selfRoot), neighbors: state.neighbors(), pending: state.pendingCount(), size: state.size(), texts: state.textCount(), speakers: state.speakers(),
     })),
 
     /** 加好友事件的只读索引，见 createGroupState 的 friendEvents。 */
@@ -259,7 +259,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /** 见 createGroupState 的同名方法。 */
     entered: (group, author) => serial(group, ({ state }) => state.entered(author)),
-    enteredAt: (group, author) => serial(group, ({ state }) => state.enteredAt(author)),
+    leftAt: (group, author) => serial(group, ({ state }) => state.leftAt(author)),
     term: (group, author) => serial(group, ({ state }) => state.term(author)),
     openEntries: (group, author) => serial(group, ({ state }) => state.openEntries(author)),
     consumed: (group, hash) => serial(group, ({ state }) => state.consumed(hash)),
@@ -295,6 +295,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** 带附件的消息，见 createGroupState 的 attached。 */
     attached: (group, options) => serial(group, ({ state }) => state.attached(options)),
 
+    /** 看得见、没撤回的普通消息，见 createGroupState 的 current。 */
+    current: (group, options) => serial(group, ({ state }) => state.current(options)),
+
     /** 已生效的撤回收回了哪些附件，见 createGroupState 的 withdrawn。 */
     withdrawn: group => serial(group, ({ state }) => state.withdrawn(selfRoot)),
 
@@ -307,13 +310,12 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** 当前最后一条可见消息的排序游标，与 readTexts 共用可见性规则。 */
     head: (group, options) => serial(group, ({ state }) => state.head(options)),
 
-    /** state.json 里给同步用的 `{ peerCursors, pendingInvites, pendingLeavePeers }`（pendingLeavePeers：还没确认收到本人那次 leave 的 `[{ author, machine, leaveHash }]`）。 */
-    meta: group => serial(group, ({ peerCursors, pendingInvites, pendingLeavePeers }) => ({ peerCursors, pendingInvites, pendingLeavePeers })),
+    /** state.json 里给同步用的 `{ peerCursors, pendingLeavePeers }`（pendingLeavePeers：还没确认收到本人那次 leave 的 `[{ author, machine, leaveHash }]`）。 */
+    meta: group => serial(group, ({ peerCursors, pendingLeavePeers }) => ({ peerCursors, pendingLeavePeers })),
 
-    /** 替换 `peerCursors` / `pendingInvites` / `pendingLeavePeers`（给了哪个换哪个）并原子落盘。 */
-    setMeta: (group, { peerCursors, pendingInvites, pendingLeavePeers } = {}) => serial(group, async entry => {
+    /** 替换 `peerCursors` / `pendingLeavePeers`（给了哪个换哪个）并原子落盘。 */
+    setMeta: (group, { peerCursors, pendingLeavePeers } = {}) => serial(group, async entry => {
       if (peerCursors !== undefined) entry.peerCursors = peerCursors;
-      if (pendingInvites !== undefined) entry.pendingInvites = pendingInvites;
       if (pendingLeavePeers !== undefined) entry.pendingLeavePeers = pendingLeavePeers;
       await persist(group, entry, [], true);
     }),

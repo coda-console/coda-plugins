@@ -1,7 +1,7 @@
-// 群管理页：待处理群邀请、收到的好友申请、我的群聊（新建、改名、成员与群内加好友、邀请、退群）与全局拉黑名单。目录聚合视图（清单 directoryViews）：
+// 群管理页：收到的好友申请、我的群聊（新建、改名、成员与群内加好友、已邀请、邀请、退群）与全局拉黑名单；带 `session` 打开时只看那一个群。目录聚合视图（清单 directoryViews）：
 // 页面按人显示，不让人选机器：向空间里每台机器上的好友对话模块各读一份快照，同一个人的合成一份（merge），写动作自动发给办得了的那台
 //（postMessage 带 { machine }，动作见 lib/group-view-bridge.mjs，回复 `{ type: 'reply', rid, ok, value | error, effects, code }`）。
-// 没送出去的（明确没有副作用）换下一台；拉黑、解除与拒绝邀请是发给每一台。没连上的机器只说有几台，不列名字。
+// 没送出去的（明确没有副作用）换下一台；拉黑、解除是发给每一台。没连上的机器只说有几台，不列名字。
 // 群名、成员名、公钥、错误信息等外来文字一律用 DOM API / textContent 渲染，从不拼 HTML。
 import { isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { fill, h } from './dom.mjs';
@@ -11,8 +11,8 @@ const root = document.getElementById('root');
 const WAIT_MS = 30_000, POLL_MS = 10_000;
 const NO_CERT = '个人证书未生效或已过期，暂不可新建/邀请/改名/退群，同步搬运与查看历史不受影响';
 const NO_IDENTITY = '还没有绑定个人身份，暂无群聊可管理；前往客户端「设置 › 身份」创建后再来。';
-const HISTORY_HINT = '接受加入后可见邻居保留的历史消息';
-const LEAVE_HINT = '退群不解散群、不影响已拉入的人；重新加入需要再被邀请一次；退群后待处理邀请里仍有另一封未用邀请（例如另一台电脑还收着的）时可以直接接受。';
+const LEAVE_HINT = '退群不解散群、不影响已拉入的人；重新加入需要再被邀请一次。';
+const NO_GROUP = '找不到这个群，可能已退出或还没同步到这台电脑';
 const TIMEOUT = '请求已发出但响应超时，结果待确认，请刷新核对';
 const NO_SEAL = '当前客户端版本不支持群内免扫码同意好友申请，请升级 Coda 客户端后再试。';
 const NO_CREDENTIAL = '请在保存该网络管理凭据的 Mac 或 iPhone 上打开同一申请并同意。';
@@ -31,21 +31,22 @@ const order = [home, ...machines.map(m => m.id).filter(id => id !== home)].filte
 // notes：写在原处的结果与错误，按「范围|操作|行」记，换身份再回来仍在。
 // leaving：开着退群确认的那个「范围|群」。choice：邀请下拉框的选择，按「范围|群」记所选好友，换身份再回来仍在。
 const ui = { data: null, error: null, notice: null, busy: false, writing: null, loaded: false, open: null, leaving: null, choice: new Map(), notes: new Map() };
+// 只看一个群：打开参数给的会话记录 ID，每次画都按它在当前数据里找群；没有就是整页。
+let only = coda.args?.session;
 // generation：读的代次。asked、readAt：各台最近一次发出的读、最近一次读成的代次；snaps：各台最新的快照，读不到就拿掉；down：各台最近一次读失败的原因。
 // bound：新建、按公钥拉黑两个输入框眼下属于哪个范围。ready：打开页面的那台有了结果（或等够了），可以画了。
 let seen = '', generation = 0, stamp = 0, bound = null, ready = false;
 const asked = new Map(), readAt = new Map(), reading = new Map(), snaps = new Map(), down = new Map();
-const SNAPSHOT_VERSION = 3, HOME_WAIT = 1500;
+const SNAPSHOT_VERSION = 4, HOME_WAIT = 1500;
 // 这几台都读成过的代次；读不到的那台不等，全都读不到就按最近读成的算。
 const freshOf = ids => {
   const alive = (ids ?? []).filter(id => snaps.has(id));
   return alive.length ? Math.min(...alive.map(id => readAt.get(id))) : Math.max(0, ...[...snaps.keys()].map(id => readAt.get(id)));
 };
 // 结果未决的那几项（没等到回复，或失败却没标明 effects: 'none'）：按「范围|操作|行」锁住这一项、草稿留着。拉黑的行是目标公钥，
-// 按公钥拉黑与各群成员行的「拉黑」共用它。收到的群邀请两种答复也共用一行，待办消失时停止等待。只有这次请求自己的回复
+// 按公钥拉黑与各群成员行的「拉黑」共用它。只有这次请求自己的回复
 // （晚到的也算）能结案；发去的那台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
 // 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。发给几台的，看合起来的现状。
-// 群邀请答复成功后也沿用行锁，直到回执后发起的快照被采纳。此时只等列表更新，答复结果已确定。
 const pending = new Map();
 // 邀请签发成功只锁该群的该位好友，记下回执时的读取代次与签发的那台，仍可改选其他好友。
 const issued = new Map();
@@ -71,14 +72,14 @@ function ask(type, input = {}, machine, late) {
     }, WAIT_MS);
     replies.set(rid, { machine, resolve: settle(resolve), reject: settle(reject) });
     Promise.resolve().then(() => coda.postMessage({ type, rid, ...input }, { machine }))
-      .catch(e => replies.get(rid)?.reject(Object.assign(new Error(`发送失败：${e?.message ?? e}`), { effects: e?.effects, terminalFailure: true, unsent: e?.effects === 'none' })));
+      .catch(e => replies.get(rid)?.reject(Object.assign(new Error(`发送失败：${e?.message ?? e}`), { effects: e?.effects, unsent: e?.effects === 'none' })));
   });
 }
 addEventListener('message', event => {
   const { type, rid, ok, value, error, effects, code } = event.data ?? {};
   const wait = type === 'reply' ? replies.get(rid) : null;
   if (!wait || (event.machine?.id && event.machine.id !== wait.machine)) return;
-  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code, terminalFailure: ok === false }));
+  if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code }));
 });
 
 // 发给 `ids` 每一台，都有了结果才算完；有一台超时就先按超时结束等待，之后都到齐了再交给 late。只有每台都明确无副作用才允许立即重试。
@@ -99,7 +100,7 @@ function askAll(type, input, ids, late) {
           const name = machines.find(m => m.id === id)?.name || id, error = results.get(id);
           return `${name} ${!error ? '已生效' : error.effects === 'none' ? '未生效' : '待核对'}${error ? `（${error.message}）` : ''}`;
         });
-        failure = Object.assign(new Error(detail.join('，')), { effects, terminalFailure: errors.every(e => e.terminalFailure) });
+        failure = Object.assign(new Error(detail.join('，')), { effects });
       }
       if (expired) late?.(null, failure);
       else if (failure) reject(failure);
@@ -120,12 +121,13 @@ async function askFirst(type, input, ids, late, onTry = () => {}) {
 }
 
 // ---- 合并各台的快照 ----
-const LINKS = ['ready', 'pending', 'no_card', 'none'], FRIENDS = ['friend', 'incoming', 'connecting', 'invited', 'outgoing', 'conflict', 'expired', 'none', 'no_inbox_key'];
+const LINKS = ['ready', 'pending', 'no_card', 'none'], FRIENDS = ['friend', 'incoming', 'connecting', 'invited', 'outgoing', 'conflict', 'expired', 'none', 'no_inbox_key'], INVITED = ['delivered', 'waiting', 'outdated'];
 const best = (list, rank) => list.reduce((a, b) => (rank(b) < rank(a) ? b : a));
 /**
  * 同一个人各台的快照合成一份。身份取 order 里第一台绑了的；旧版快照只合并拉黑名单。
  * - 群：同一个群取事件条数最多的那台的说法（较新）；直连、加好友状态取各台最好的，`at` 是说这话的那台；`holders` 是在籍且此刻能签名的各台；
- * - 待处理邀请、好友申请：各台的并在一起，`at` 是收着它的那台（那几台）；已在籍的群不再列邀请；
+ * - 已邀请：按人合一行，状态取各台最好的，任一台已把他列为成员就不列；`sessions` 是各台发布着的会话 ID；
+ * - 好友申请：各台的并在一起，`at` 是收着它的那台；
  * - 好友：按人合一位，`via` 是联系得上他的各台；拉黑：任一台拉黑了就列，`missing` 是读得到、却没拉黑他的台数。
  */
 function merge() {
@@ -142,16 +144,14 @@ function merge() {
         return { ...member, link: member.self ? null : best(views, view => LINKS.indexOf(view.member.link)).member.link, blocked: views.some(view => view.member.blocked),
           friend: state && { ...state.member.friend, at: state.id } };
       }),
+      invited: grouped(list.flatMap(({ id, one }) => one.invited.map(person => ({ id, one: person }))), person => person.author)
+        .map(views => best(views, ({ one }) => INVITED.indexOf(one.state)).one).filter(({ author }) => !told(author).length),
+      sessions: list.flatMap(({ one }) => one.session ?? []),
       incoming: grouped(list.flatMap(({ id, one }) => one.incoming.map(request => ({ id, one: request }))), request => request.requestId).map(([{ id, one }]) => ({ ...one, at: id })) };
   });
-  const active = new Set(groups.filter(info => info.active).map(info => info.group));
   return {
     root, certActive: certified.length > 0, provideSessions: mine.some(one => one.data.provideSessions), certified: certified.map(one => one.id), all: same.map(one => one.id),
     away: order.filter(id => !snaps.has(id) && down.has(id)).length, outdated: same.length - mine.length, groups,
-    pendingInvites: grouped(every(data => data.pendingInvites), one => one.group).filter(([{ one }]) => !active.has(one.group)).map(list => {
-      const { one } = list.find(({ id }) => certified.some(machine => machine.id === id)) ?? list[0];
-      return { ...one, at: list.filter(item => item.one.admitHash === one.admitHash).map(item => item.id) };
-    }),
     friends: grouped(every(data => data.friends), one => one.author).map(list => ({ author: list[0].one.author, name: list[0].one.name, outdated: list.every(({ one }) => one.outdated),
       via: list.filter(({ one }) => !one.outdated).map(({ id }) => id) })),
     blocked: grouped(same.flatMap(({ id, data }) => data.blocked.map(one => ({ id, one }))), one => one.author)
@@ -176,7 +176,7 @@ async function read(machine, mine) {
 function refresh(machine) {
   const held = rename && !rename.caught, data = merge();
   // 全都读不到时留着上次的画面。
-  const error = data ? null : snaps.size ? '这几台电脑上的「好友对话」都要升级到 0.13.0 或更新，才能在这里管理群聊' : down.size === order.length ? `读取失败：${down.get(home)}` : null;
+  const error = data ? null : snaps.size ? '这几台电脑上的「好友对话」都要升级到 0.15.0 或更新，才能在这里管理群聊' : down.size === order.length ? `读取失败：${down.get(home)}` : null;
   if (!data && !error) return;
   const pendingChanged = observe(machine, data);
   const next = JSON.stringify([data, error]);
@@ -211,14 +211,14 @@ async function act(send, done) {
 }
 // 行级写（进行中全页按钮停用）。`to` 是办得了的各台（依次试，见 askFirst），`all` 是每台都要发。回复一到、解锁之前就按发起的身份结案（done 收
 // 'ok' | 'rejected' | 'closed'，'closed' 另带核对那次读里看到的群名，只动发起那个身份、提交时那一版的草稿），之后另起一次刷新，不等它。
-async function write(op, row, type, input, { to = [], all, ok, done = () => {}, target, invite }) {
+async function write(op, row, type, input, { to = [], all, ok, done = () => {}, target }) {
   const who = scope(), slot = slotOf(who, op, row);
   if (ui.busy || pending.has(slot)) return;
   // 先给这行留出顶部提示。后续操作会替换或清掉它，晚到的回执就只在原行显示。
   Object.assign(ui, { busy: true, writing: slot, notice: { slot } });
   ui.notes.delete(slot);
   draw();
-  const job = { slot, who, machines: all ?? [], op, row, input, ok, done, target, invite, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title, unblock: type === 'groupUnblock' };
+  const job = { slot, who, machines: all ?? [], op, row, input, ok, done, target, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title, unblock: type === 'groupUnblock' };
   if (type === 'groupBlock') job.block = { author: row };
   try {
     const message = op === 'block' ? input : { payload: { expectedRoot: job.root, ...input } };
@@ -249,35 +249,24 @@ function finish(job, error) {
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
     if (job.op === 'invite') issued.set(issuedKey(job.slot, job.target), { at: generation, machines: job.machines });
-    if (job.op === 'respond') {
-      job.confirmedAt = generation;
-      pending.set(job.slot, job);
-    }
     if (ownsNotice && (job.op !== 'block' || job.unblock)) {
       ui.notice = { kind: 'ok', text: job.ok };
       if (job.op === 'invite') ui.notice.inviteGroup = job.row;
-      if (job.op === 'respond') ui.notice.invite = job.row;
-    } else if (job.op !== 'respond' && !job.unblock && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block, target: job.target });
+    } else if (!job.unblock && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block, target: job.target });
     job.done('ok', undefined, job.machines);
   } else if (error.effects === 'none') {
-    if (ownsNotice && job.op === 'respond') ui.notice = null;
     // 旧持有机会按旧格式校验顶层字段。保留拒绝原因，绝不降级重投。
     const incompatible = job.op !== 'block' && error.code === 'invalid_input' && ['群 ID 不合法', '群名不能为空'].includes(error.message);
     const text = incompatible ? `${error.message}。请升级电脑上的好友对话插件，刷新后重新核对身份。` : error.message;
-    ui.notes.set(job.slot, { kind: 'error', rejected: true, text, target: job.target, invite: job.invite, ...(job.unblock ? { unblock: true } : {}) });
+    ui.notes.set(job.slot, { kind: 'error', rejected: true, text, target: job.target, ...(job.unblock ? { unblock: true } : {}) });
     job.done('rejected');
   } else {
     job.note = error.timeout ? PENDING : `${error.message}（结果待确认，在此之前不能重复提交）`;
-    if (job.op === 'respond') {
-      job.canObserve = error.timeout || error.terminalFailure;
-      if (ownsNotice) ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
-    }
     pending.set(job.slot, job);
   }
 }
 // 未决时的现状：只描述快照里看到的，不认领同名新群、已不在籍等为这次的结果。
 const OBSERVE = {
-  respond: () => '当前有该群的待处理邀请，无法确认是否为原邀请，也无法确认上次操作的结果。',
   create: (job, data) => {
     const { title } = job.input, count = data.groups.filter(info => info.name === title).length, what = title ? `名为「${title}」的群` : '没写群名的群';
     return count ? `列表里现有 ${count} 个${what}，看不出是不是这次建的。` : `列表里现在找不到${what}。`;
@@ -289,7 +278,7 @@ const OBSERVE = {
   invite: (job, data) => {
     const info = data.groups.find(one => one.group === job.row);
     if (!info) return '列表里现在没有这个群。';
-    return info.members.some(one => one.author === job.input.author) ? '对方现在在群成员里。' : '对方现在不在群成员里（邀请签发后要等对方同意才入群）。';
+    return info.members.some(one => one.author === job.input.author) ? '对方现在在群成员里。' : '对方现在不在群成员里（对方的电脑收到邀请后才入群）。';
   },
   block: (job, data) => (data.blocked.some(one => one.author === job.input.author) ? '拉黑名单里现在有这把公钥。' : '拉黑名单里现在没有这把公钥。'),
   leave: (job, data) => (data.groups.some(one => one.group === job.row && one.active) ? '你现在仍在这个群里。' : '你现在不在这个群里。'),
@@ -298,7 +287,6 @@ const OBSERVE = {
 // 改名另记下这次读里这个群实际的群名（seen，缺群为 undefined），结束等待时只拿它当比较基线，不当成这次的结果。
 function observe(machine, data) {
   let changed = false;
-  const listed = data && new Set(data.pendingInvites.map(one => one.group));
   if (data) {
     reconcileBlocks(data);
     const invites = slotOf(`${data.root}`, 'invite');
@@ -308,11 +296,6 @@ function observe(machine, data) {
         changed = true;
       }
     }
-    // 行内提示随待办一起移除。顶部保留最近的结果，直到同群邀请再次出现。
-    const head = slotOf(`${data.root}`, 'respond');
-    for (const slot of ui.notes.keys()) if (slot.startsWith(head) && !listed.has(slot.slice(head.length))) ui.notes.delete(slot);
-    const group = ui.notice?.invite;
-    if (group && listed.has(group) && !ui.data.pendingInvites.some(one => one.group === group)) ui.notice = null;
   }
   for (const job of pending.values()) {
     // 没有一台办得了、或刚读的不是它发去的那台：与这一项无关。
@@ -321,26 +304,6 @@ function observe(machine, data) {
     const single = job.machines.length === 1;
     const told = single ? snaps.get(machine) : data;
     const mine = !!data && told?.root === job.root && data.root === job.root && (!single || job.op === 'block' || told.v === SNAPSHOT_VERSION);
-    if (job.confirmedAt !== undefined) {
-      // 邀请成功只随行锁显示在原行。即使投影完全相同，解锁后也不能把这次结果算到当前待办上。
-      if (mine && freshOf(job.machines) > job.confirmedAt) {
-        pending.delete(job.slot);
-        if (job.who === scope() && ui.notice?.invite === job.row && listed.has(job.row)) {
-          ui.notice.text = `上一笔邀请的处理结果：${job.ok}`;
-        }
-        changed = true;
-      }
-      continue;
-    }
-    // 快照按群折叠邀请。原待办消失后不再接收这笔回执，只显示现状，不认领这次操作的结果。
-    if (job.op === 'respond' && mine && !told.pendingInvites.some(one => one.group === job.row)) {
-      pending.delete(job.slot);
-      replies.delete(job.rid);
-      if (ui.notice?.slot === job.slot) ui.notice = { kind: 'ok', invite: job.row };
-      changed = true;
-      continue;
-    }
-    if (job.op === 'respond' && !job.canObserve) continue;
     const observed = mine ? OBSERVE[job.op](job, told) : null;
     const title = mine && job.op === 'rename' ? told.groups.find(one => one.group === job.row)?.name : undefined;
     if (job.observed !== observed || job.seen !== title) {
@@ -356,9 +319,7 @@ function closeWait(job) {
   if (job.who !== scope() || pending.get(job.slot) !== job || !job.observed) return;
   pending.delete(job.slot);
   replies.delete(job.rid);
-  if (job.op === 'respond' && ui.notice?.slot === job.slot) ui.notice = null;
-  const text = job.op === 'respond' ? '已结束等待（没有写任何东西），上次操作的结果仍无法确认。请核对当前邀请后再决定是否处理。' : CLOSED;
-  ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite, ...(job.unblock ? { unblock: true } : {}) });
+  ui.notes.set(job.slot, { kind: 'error', text: CLOSED, target: job.target, ...(job.unblock ? { unblock: true } : {}) });
   job.done('closed', job.seen);
   draw();
 }
@@ -569,28 +530,17 @@ const inviteTarget = one => `邀请对象：${friendOf(one)}（${shortAuthor(one
 const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '');
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
-const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
+const OPS = { create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有发去的那台、同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row, chosen) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
-  if (job?.confirmedAt !== undefined) {
-    return h('p', { class: 'hint', role: 'status' }, ui.notice?.invite === row ? '' : `${job.ok}。`, '邀请列表尚未更新，请刷新。');
-  }
-  if (op === 'respond' && !job?.observed && (job || ui.writing === slot)) {
-    return h('p', { class: 'warn', role: 'status' }, job ? `${job.note} 请刷新核对。` : '正在处理邀请，结果待确认。');
-  }
   if (job) {
     return h('div', { class: 'warn stack', role: 'status' }, h('span', {}, job.note),
       job.target ? h('span', {}, inviteTarget(job.target)) : null,
-      job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, op === 'respond' ? '结束等待不会撤销原命令，原操作仍可能生效。再次提交可能重复处理。' : WAITING)] : h('span', {}, '等读到新的列表后可看现状；读不到时请点「刷新」。'),
+      job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, WAITING)] : h('span', {}, '等读到新的列表后可看现状；读不到时请点「刷新」。'),
       h('div', { class: 'line' }, button('结束等待', event => {
         if (event.currentTarget.isConnected) closeWait(job);
       }, { kind: 'quiet', aria: `结束等待：${op === 'block' ? `${job.unblock ? '解除拉黑' : OPS.block} ${shortAuthor(row)}` : OPS[op]}`, disabled: !job.observed })));
-  }
-  // 结案时行上可能已经换了邀请，不能等下一次读取才清理。
-  if (note?.invite && note.invite.admitHash !== chosen.admitHash) {
-    ui.notes.delete(slot);
-    return null;
   }
   // 原对象已不可选时仍提示上次结果，改选其他直连好友后隐藏，选回时恢复。
   if (note?.target && chosen && friendKey(note.target) !== friendKey(chosen)) return null;
@@ -599,9 +549,7 @@ function noteOf(op, row, chosen) {
 
 // ---- 各节 ----
 function status(data) {
-  const invite = ui.notice?.invite;
-  let text = ui.notice?.inviteGroup && ui.notice.inviteGroup !== ui.open ? null : ui.notice?.text;
-  if (invite && !text) text = data.groups.some(one => one.group === invite && one.active) ? '当前已加入群聊' : '该群当前暂无待处理邀请';
+  const text = ui.notice?.inviteGroup && ui.notice.inviteGroup !== ui.open ? null : ui.notice?.text;
   return h('section', { class: 'stack' },
     h('div', { class: 'line' },
       h('button', { class: 'btn small quiet', type: 'button', disabled: ui.busy, onclick: () => { seen = ''; load(); } }, '刷新'),
@@ -609,27 +557,9 @@ function status(data) {
       data && !data.provideSessions ? h('span', { class: 'badge' }, '未投影成会话') : null),
     data?.root === null ? h('p', { class: 'warn' }, NO_IDENTITY) : data && !data.certActive ? h('p', { class: 'warn' }, NO_CERT) : null,
     data?.away ? h('p', { class: 'hint' }, `有 ${data.away} 台电脑没连上，那边的好友和待办暂时看不到。`) : null,
-    data?.outdated ? h('p', { class: 'warn' }, `有 ${data.outdated} 台电脑上的「好友对话」要升级到 0.13.0 或更新，升级后才会一起显示。`) : null,
+    data?.outdated ? h('p', { class: 'warn' }, `有 ${data.outdated} 台电脑上的「好友对话」要升级到 0.15.0 或更新，升级后才会一起显示。`) : null,
     ui.error ? h('p', { class: 'error' }, ui.error) : null,
     text ? h('p', { class: ui.notice.kind === 'ok' ? 'hint' : 'error' }, text) : null);
-}
-
-function invites(data) {
-  if (!data.pendingInvites.length) return null;
-  // 同意只要一台签，拒绝要让收着它的每台都记下。
-  const respond = (invite, type, ok, where) => event => {
-    if (event.currentTarget.isConnected) write('respond', invite.group, type, { group: invite.group, admitHash: invite.admitHash }, { ...where, ok, invite });
-  };
-  return h('section', {},
-    h('h2', { class: 'sec' }, '待处理的群邀请', h('span', { class: 'count' }, String(data.pendingInvites.length))),
-    h('ul', { class: 'cards' }, data.pendingInvites.map(one => h('li', { class: 'card' },
-      h('div', { class: 'name' }, one.title),
-      h('div', { class: 'hint' }, `邀请人：${one.inviter.name || shortAuthor(one.inviter.author)}`),
-      h('p', { class: 'hint' }, HISTORY_HINT),
-      h('div', { class: 'line' },
-        button('同意加入（签 join）', respond(one, 'groupAcceptInvite', '已加入群聊', { to: one.at.filter(id => data.certified.includes(id)) }), { disabled: locked('respond', one.group) || !one.at.some(id => data.certified.includes(id)) }),
-        button('拒绝', respond(one, 'groupDeclineInvite', '已拒绝邀请', { all: one.at }), { kind: 'quiet', disabled: locked('respond', one.group) })),
-      noteOf('respond', one.group, one)))));
 }
 
 const LINK = { ready: '直连可达', pending: '查名片中', no_card: '待同步名片', none: '非直连' };
@@ -644,6 +574,8 @@ function sendRequest(info, member) {
 function friendLine(data, info, member) {
   const state = member.friend;
   if (!info.active || member.self || member.blocked || !state) return null;
+  // 只看一个群时，他在别的群发来的申请不在这里办（带 `group` 的就是别的群）。
+  if (only && state.status === 'incoming' && state.group) return null;
   const off = ui.busy || !data.certActive;
   return h('div', { class: 'line friend' },
     FRIEND[state.status] ? h('span', { class: `badge${state.status === 'friend' ? ' ok' : state.status === 'conflict' ? ' off' : ''}` }, FRIEND[state.status]) : null,
@@ -669,8 +601,16 @@ function members(data, info) {
   });
 }
 
-function requests(data) {
-  const list = data.groups.filter(info => info.active).flatMap(info => (info.incoming ?? []).map(one => ({ info, one })));
+const INVITE_STATE = { delivered: '已送达', waiting: '等对方上线', outdated: '对方要升级到 0.13.0' };
+function invited({ invited: list }) {
+  return [h('h3', { class: 'sec' }, '已邀请', h('span', { class: 'count' }, String(list.length))),
+    list.map(one => h('div', { class: 'member' },
+      h('div', { class: 'line' }, h('span', { class: 'name' }, one.name || shortAuthor(one.author)), h('span', { class: 'badge' }, INVITE_STATE[one.state])),
+      h('div', { class: 'hint mono' }, shortAuthor(one.author))))];
+}
+
+function requests(data, groups = data.groups) {
+  const list = groups.filter(info => info.active).flatMap(info => (info.incoming ?? []).map(one => ({ info, one })));
   if (!list.length) return null;
   return h('section', {},
     h('h2', { class: 'sec' }, '收到的好友申请', h('span', { class: 'count' }, String(list.length))),
@@ -752,6 +692,7 @@ function detail(data, info) {
     info.active ? [h('div', { class: 'line' }, renameInput, renameNo, renameOk), rename.note] : null,
     h('h3', { class: 'sec' }, '成员', h('span', { class: 'count' }, String(info.members.length))),
     members(data, info),
+    ...(info.active && info.invited.length ? invited(info) : []),
     info.active ? [h('h3', { class: 'sec' }, '邀请好友入群'), ...inviting(data, info)] : null,
     ui.leaving === here
       ? h('div', { class: 'confirm' }, h('span', {}, LEAVE_HINT),
@@ -811,18 +752,19 @@ function groups(data) {
 function elsewhere(data) {
   const inline = job => {
     const info = data.groups.find(one => one.group === job.row);
-    return !job.row || job.op === 'block' || job.op === 'respond' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
+    return !job.row || job.op === 'block' || (ui.open === job.row && !!info && (job.op === 'leave' || info.active));
   };
-  const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job));
+  const jobs = [...pending.values()].filter(job => job.who === scope() && !inline(job) && (!only || job.row === ui.open));
   return jobs.length ? h('ul', { class: 'cards' }, jobs.map(job => h('li', { class: 'card' },
     h('div', { class: 'name' }, `${OPS[job.op]}${job.title ? `「${job.title}」` : ''}`), noteOf(job.op, job.row)))) : null;
 }
 
-// 拉黑（不论从表单还是成员行发起）的结果、未决与核对：按目标公钥在拉黑名单下各列一项，群收起或消失也照样在。
-function blockNotes(data) {
+// 拉黑（不论从表单还是成员行发起）的结果、未决与核对：按目标公钥在拉黑名单下各列一项，群收起或消失也照样在；给了 `within` 只列其中的人。
+function blockNotes(data, within) {
   const head = `${scope()}|block|`, targets = new Set();
   for (const job of pending.values()) if (job.who === scope() && job.op === 'block') targets.add(job.row);
   for (const slot of ui.notes.keys()) if (slot.startsWith(head) && slot.length > head.length) targets.add(slot.slice(head.length));
+  if (within) for (const author of targets) if (!within.some(one => one.author === author)) targets.delete(author);
   if (!targets.size) return null;
   const named = [...data.groups.flatMap(info => info.members), ...data.blocked, ...data.friends];
   return h('ul', { class: 'cards' }, [...targets].map(author => {
@@ -868,18 +810,33 @@ function blocklist(data) {
       : h('p', { class: 'empty' }, '没有被拉黑的公钥。'));
 }
 
+// 只看一个群：没有群列表、新建与拉黑名单，这个群直接展开；拉黑成员的结果跟在后面。
+function single(data, info) {
+  if (!info) return h('p', { class: 'empty' }, NO_GROUP);
+  return [requests(data, [info]), h('section', {}, h('h2', { class: 'sec' }, info.title), elsewhere(data), detail(data, info), blockNotes(data, info.members))];
+}
+
 const page = h('div', { class: 'page' });
 function draw() {
   const data = ui.data, focused = [createInput, blockInput, ...editing].find(node => node === document.activeElement);
+  const info = only && data?.groups.find(one => one.sessions.includes(only));
+  if (only) ui.open = info?.group ?? null;
   drawing = true;
   try {
     bindRename();
-    fill(page, status(data), data ? [invites(data), requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
+    fill(page, status(data), data ? only ? single(data, info) : [requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
     focused?.focus();
   } finally { drawing = false; }
 }
 root.replaceChildren(page);
 draw();
+// 打开参数换了就切过去。
+coda.on('context', ({ args }) => {
+  if (args?.session === only) return;
+  only = args?.session;
+  Object.assign(ui, { open: null, leaving: null, notice: null });
+  draw();
+});
 
 try { coda.header?.({ text: '群聊' })?.catch?.(() => {}); } catch {}
 load();

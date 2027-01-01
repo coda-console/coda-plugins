@@ -6,7 +6,7 @@ import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 export function createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   // 取件的落点：对方开始给正文时先告诉 `onStart`。
-  const started = (sink, onStart) => ({ ...sink, start(from) { onStart?.(); return sink.start(from); } });
+  const started = (sink, onStart) => ({ ...sink, start() { onStart?.(); return sink.start(); } });
   // 本机在 `group` 的本人当前任期 termHash；不在籍给 invalid_state。
   async function memberTerm(group) {
     const term = await ledger.requireStore().term(group, identity.root);

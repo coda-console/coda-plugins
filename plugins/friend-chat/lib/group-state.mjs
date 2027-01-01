@@ -8,7 +8,8 @@
 // 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts）。
 // 引用、提及、撤回、回应写在 text 事件的可选键里（`replyTo`、`mentions`、`about`），状态机照普通 text 入账、转发，怎么合成现在的样子在 interactions.mjs。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
-import { changeOf, cleanAttachments, digestsOf, invalidInput, linksOf } from './envelope.mjs';
+import { changeOf, cleanAttachments, digestsOf, linksOf } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { createInteractions } from './interactions.mjs';
 import { fitting } from './page-size.mjs';
 import { GROUP_NEIGHBORS_KIND, compareOrder, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, nodeKey, originalOf, signerOf } from './group-events.mjs';
@@ -47,14 +48,15 @@ function limitOf(limit) {
  */
 export function createGroupState(group) {
   // people：作者 → 各期群籍 Map<期的键, { hash（本机最早入账的那条入群）, closedAt, contents }>；期的键是所引用的 admit，建群的是 'create'。
-  // entries：入群事件哈希 → { author, term }；consumed：已被 join 用过的 admit。
+  // entries：入群事件哈希 → { author, term }；consumed：已被 join 用过的 admit；admits：还没因受邀人退群作废的 admit，按入账顺序。
   const people = new Map(), entries = new Map(), consumed = new Set(), byHash = new Map(), log = [], texts = [], profiles = [], friendEntries = [], pending = new Map();
-  // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条。
-  const neighbors = new Map(), interactions = createInteractions(), calls = new Map();
-  let created = null;
+  // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条；speakers：签过 text 的人。
+  const neighbors = new Map(), interactions = createInteractions(), calls = new Map(), speakers = new Set();
+  let created = null, admits = [];
 
   const termsOf = author => [...people.get(author)?.values() ?? []], openTerm = author => termsOf(author).find(term => term.closedAt === null);
   const orderOf = entry => [entry.record.version, entry.hash];
+  const leftAt = author => Math.max(0, ...termsOf(author).map(term => term.closedAt ?? 0));
 
   // 同步日志只追加。消息索引按签名顺序插入，翻页只需排序键，锚点不可见或不在本机也能定位。
   function boundary(order, after = false) {
@@ -110,9 +112,11 @@ export function createGroupState(group) {
         enter(author, 'create', hash);
         return false;
       case 'join': consumed.add(body.admitHash); enter(author, body.admitHash, hash); return false;
-      case 'admit': return false;
+      case 'admit': admits.push(entry); return false;
       case 'leave': {
         const { term } = entries.get(body.entryHash);
+        // 之前给他的邀请都作废。
+        admits = admits.filter(one => one.record.body.invitee !== author);
         term.closedAt = Math.min(term.closedAt ?? Infinity, version);
         for (const content of term.contents) if (content.record.version > term.closedAt) content.void = true;
         let changed = false;
@@ -129,6 +133,7 @@ export function createGroupState(group) {
           entry.attachments = Object.hasOwn(body, 'about') ? [] : cleanAttachments(body.attachments);
           entry.event = eventOf(record, hash, entry.attachments);
           interactions.add(entry);
+          speakers.add(author);
           if (typeof body.call === 'string') calls.set(`${author}\n${body.call}`, entry);
         }
         return false;
@@ -207,8 +212,8 @@ export function createGroupState(group) {
     isActive: author => Boolean(openTerm(author)),
     /** 本机见过这个人的有效入群（现在不一定在籍）。 */
     entered: author => people.has(author),
-    /** 这个人最近一次入群的签名时间，没有为 0。 */
-    enteredAt: author => Math.max(0, ...[...entries].filter(([, entry]) => entry.author === author).map(([hash]) => byHash.get(hash).record.version)),
+    /** 这个人最近一次退群的签名时间，从没退过为 0；收到的邀请须签在它之后才有效。 */
+    leftAt,
     /** 这个人此刻在籍的一期 `{ hash }`：本机最早入账的那条入群事件（重启不变），不在籍为 null。 */
     term(author) {
       const term = openTerm(author);
@@ -218,6 +223,15 @@ export function createGroupState(group) {
     openEntries: author => termsOf(author).filter(term => term.closedAt === null).map(term => term.hash),
     /** 这封邀请已被用过。 */
     consumed: hash => consumed.has(hash),
+    /** `self`（任一台机器）邀请了、还没入群的人 `[{ author, hash }]`：对方不在籍，那封 admit 在他最近一次退群之后入账；一人只取最新一封。 */
+    invited(self) {
+      const latest = new Map();
+      for (const entry of admits) {
+        const { author, body: { invitee } } = entry.record, known = latest.get(invitee);
+        if (author === self && !openTerm(invitee) && (!known || compareOrder(orderOf(known), orderOf(entry)) < 0)) latest.set(invitee, entry);
+      }
+      return [...latest].map(([author, { hash }]) => ({ author, hash }));
+    },
     has: hash => byHash.has(hash),
     /** 在籍的人各台机器最新的邻居快照原件（拷贝）。 */
     neighbors: () => structuredClone([...neighbors.values()]),
@@ -271,6 +285,13 @@ export function createGroupState(group) {
         .map(({ event: { id, author }, record, attachments }) => ({ id, author, machine: signerOf(record), attachments })).reverse();
     },
 
+    /** 看得见、没撤回的普通消息，新的在前：`[{ id, author, at, text, parts, attachments }]`，parts 未经校验；`blocked` 同上。 */
+    current({ blocked = NONE } = {}) {
+      const { recalled } = reading(blocked);
+      return texts.filter(entry => entry.event && !entry.event.about && visible(entry, blocked) && !recalled(entry.event.id))
+        .map(({ event: { id, author, at, text }, record: { body: { parts } }, attachments }) => ({ id, author, at, text, parts, attachments })).reverse();
+    },
+
     /** 已生效的撤回收回了哪些附件，见 interactions.mjs 的 withdrawn；拉黑只影响读，不影响撤回。 */
     withdrawn: self => interactions.under(entry => !entry.void).withdrawn(self),
 
@@ -290,5 +311,7 @@ export function createGroupState(group) {
 
     /** 已入账的 text 条数（含被拉黑隐藏的）。 */
     textCount: () => texts.length,
+    /** 签过 text 的人（含已退群、被拉黑的）：个人公钥。 */
+    speakers: () => [...speakers],
   };
 }

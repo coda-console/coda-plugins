@@ -9,7 +9,7 @@ import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { answer, arrived, bytesOf, get, groupOf, keyOf, messages, network, sha } from './attachment-fixtures.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { SESSION } from './host.mjs';
-import { groupNetwork, invite, pushGroupEvents, signGroupEvent, until } from './group-network-host.mjs';
+import { groupNetwork, invite, pushGroupEvents, routed, signGroupEvent, until } from './group-network-host.mjs';
 
 const PROVIDE = 'friend-chat.provideSessions', SOON = '正在取回', AWAY = '等对方的电脑上线后取回';
 /** `from` 把 `bytes` 接管成发给 `group` 的附件，给描述。 */
@@ -315,6 +315,7 @@ test('本人另一台电脑发的：显示名字和缩略图，不去取，取�
   net.befriend(a, b2);
   const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
+  await routed(a, b, group);
   for (const to of [a, b2]) await send(b, to, group, [await attach(b, group, randomBytes(100), { thumb: 'QUJD' })]);
   // 同一个群的会话只由一台发布，附件服务照样按本机的群答。
   const read = async node => (await node.handlers.get('read')({}, { record: { key: keyOf(node, group) } })).messages;

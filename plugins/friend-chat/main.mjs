@@ -16,7 +16,7 @@ export async function activate(coda) {
     engine = null;
     throw e;
   }
-  const actions = createGroupViewBridge(coda, engine);
+  const actions = createGroupViewBridge(coda, engine, service.sessionOf);
   for (const [name, action] of Object.entries(actions)) handles.push(coda.self.handle(name, input => action(input ?? {})));
   handles.push(coda.views.register('groups', {
     open(view) {

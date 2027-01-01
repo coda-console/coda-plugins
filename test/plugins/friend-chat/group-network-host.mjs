@@ -7,7 +7,7 @@
 // （对端个人证书过期时 `author: null`，`machine`、`bindingAuthor` 照给），中止或断网时两头一起断。
 // 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
 // 测试可给一端设 `gate(sent, signal)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
-// 一端的 `certified` 为 false 时，它在好友表里是裸机器钥匙好友（`certified: false`）。
+// 一端的 `certified` 为 false 时，它是裸机器钥匙好友：好友表里 `certified: false`，它打来的流 `author`、`bindingAuthor` 都是机器钥匙。
 // 群内加好友另模拟 Level 39 的 `accept`（凭 `sealInvite` 发出的一次性口令接入签发人的通道，`linkId` 已被别的通道占用即 conflict）与
 // `handshake`（签发人离线即 peer_offline，互认成功即两端成为好友），`faults` 里排着的错误依次让下一次 accept / handshake / sign 失败（排 null 表示这次放行）。
 // 接入过的通道在本端好友表里叫 `link:<linkId>`，经它也拨得通；`bindings` 按好友名覆写本端好友表里那条的字段（如另一台 machine），
@@ -67,9 +67,9 @@ function derivedId(...parts) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-/** 等待条件，3 秒只作为测试失败的期限。 */
+/** 等待条件，15 秒只作为测试失败的期限：别的用例同时把大文件刷进磁盘时，macOS 上一次普通的落盘能卡三秒多。 */
 export async function until(check, what = '条件成立') {
-  const deadline = performance.now() + 3000;
+  const deadline = performance.now() + 15_000;
   do {
     if (await check()) return;
     await nextTurn();
@@ -98,7 +98,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         ...(node.root ? { certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until } } : {}),
         friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
           ? { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
-          : { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified,
+          : { node: channelOf(node, other), mode: 'link', scope: SCOPE, ...(other.certified ? { author: other.root, bound: certActive(other) } : { author: other.machine, bound: true }), machine: other.machine, certified: other.certified,
             ...node.bindings.get(other.name) })).concat(structuredClone(node.extraFriends)),
         networkRemovals: [],
         blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
@@ -226,7 +226,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const ctrl = new AbortController(), pipe = { from, to, ctrl };
     signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
     const request = new Request(`http://stream/${search ?? ''}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), body, headers, duplex: 'half', signal: ctrl.signal });
-    const friend = { author: certActive(from) ? from.root : null, machine: from.machine, bindingAuthor: from.root, channel: `link:${from.name}`, scope: SCOPE };
+    const friend = { ...(from.certified ? { author: certActive(from) ? from.root : null, bindingAuthor: from.root } : { author: from.machine, bindingAuthor: from.machine }), machine: from.machine, channel: `link:${from.name}`, scope: SCOPE };
     const sent = { from: from.name, to: to.name, id, stream, method: request.method, body: typeof body === 'string' ? JSON.parse(body) : undefined, ...friend };
     log.push(sent);
     pipes.add(pipe);
@@ -559,12 +559,15 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   return net;
 }
 
-/** `from` 邀请好友 `to` 入群，`to` 收到邀请后同意，直到 `from` 看到它入群。 */
+/** `from` 邀请好友 `to` 入群，直到两边都看到 `to` 在籍。 */
 export async function invite(from, to, group) {
   await from.engine.membership.inviteFriend(group, from.friend(to));
-  await until(async () => (await to.engine.membership.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
-  await to.engine.membership.acceptInvite(group);
-  await until(async () => (await from.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
+  for (const node of [to, from]) await until(async () => (await node.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${node.name} 看到 ${to.name} 入群`);
+}
+
+/** 等两端都看到去对方的可用路由：入群只保证名单一致，取件或拨号前还要等邻居快照互相列出（自动取回头一次没路由就退避，手动时钟不推进就不会再试）。 */
+export async function routed(a, b, group) {
+  for (const [from, to] of [[a, b], [b, a]]) await until(async () => (await from.engine.attachments.listGroupRoutes(group, to.root)).routes.some(one => one.route && one.target.machine === to.machine), `${from.name} 有去 ${to.name} 的路由`);
 }
 
 /** 绕过引擎取时，用指定时间签一条真实的群事件。 */
@@ -577,7 +580,15 @@ export async function signGroupEvent(node, fields, version) {
   return record;
 }
 
-export function pushGroupEvents(from, to, group, events) {
-  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/sync`;
-  return from.open({ suffix, body: JSON.stringify({ op: 'push', group, events }) });
+/** 绕过宿主的个人身份代签，直接用机器钥匙签一条群事件（不带证书）：改过插件的裸机器钥匙好友能这样签。 */
+export function signWithMachine(node, fields, version) {
+  const event = { author: node.machine, kind: GROUP_EVENT_KIND, version, body: { v: 2, ...fields } }, record = { ...event, id: eventId(event) };
+  return { ...record, sig: signText(node.keys.machine.privateKey, signedPart(record)) };
 }
+
+/** `from` 直接经好友通道开 `to` 的一条群流（记录 ID 是 `to` 那台后端派生的）。 */
+export function openGroupStream(from, to, stream, body) {
+  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/${stream}`;
+  return from.open({ suffix, body: JSON.stringify(body) });
+}
+export const pushGroupEvents = (from, to, group, events) => openGroupStream(from, to, 'sync', { op: 'push', group, events });

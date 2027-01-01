@@ -4,7 +4,7 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.13.0",
+  "version": "0.15.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -102,7 +102,7 @@
         "operations": {},
         "streams": {
           "invite": {
-            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后只记为待处理邀请。",
+            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后当场入群。此刻签不了答 503，由对方稍后重投。",
             "shape": "write",
             "input": {
               "type": "object",
@@ -139,11 +139,45 @@
             }
           }
         }
+      },
+      {
+        "name": "friend-chat/shared@1",
+        "title": "群的共用清单",
+        "description": "群里发过的引用与回复快照，从群消息现推，每台一条（key 为 local）。只给机主本人读，含经机主的其他机器转来的。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {},
+        "streams": {
+          "list": {
+            "description": "这台发布的会话 session（coda/session@1 记录 ID）那个群的清单，新的在前：JSON { items: [{ author, at, message, reference | file }], more? }。整份至多 768 KiB，放不下时丢最旧的并带 more: true，客户端应提示更早的没有列出。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
       }
     ],
     "protocolImplementations": [
       "coda/session@1",
-      "friend-chat/group-sync@1"
+      "friend-chat/group-sync@1",
+      "friend-chat/shared@1"
     ],
     "friendStreams": [
       {

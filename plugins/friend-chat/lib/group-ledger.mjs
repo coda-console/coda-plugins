@@ -1,8 +1,7 @@
 // 群引擎的「账本」：当前个人身份的群日志（group-store.mjs）与它的进出。成员见 group-engine.mjs 的 startGroupEngine。
 // - 签发：本人签一条群事件并随即入账；
 // - 入账：别人送来的逐条验签后交给状态机；
-// - 邀请验收：直连好友投来的首跳邀请逐条验签、沙箱状态机验收邀请人的入群证明，确认是这位好友发给本人的有效 admit 后只记为待处理邀请：
-//   不签 join、不开放该群同步、不公布邻居、不转发；
+// - 邀请验收：直连好友投来的首跳邀请逐条验签、沙箱状态机验收邀请人的入群证明，确认是这位好友发给本人的有效 admit 后当场签 join 入群，不问本人；
 // - 非成员自证入群：来访者还不是成员时只收它推来的资格事件（夹带正文即 403），在本机状态的隔离副本上推演能让来访者本人在籍，
 //   才写入证明它所需的最小资格事件，否则 403、一条不写。
 import { ACCORD, accordView } from './group-accord.mjs';
@@ -11,14 +10,13 @@ import { EVENT_VERSION, GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES
 import { isMember } from './group-identity.mjs';
 import { createGroupState } from './group-state.mjs';
 
-const MAX_INVITES = 16;
 export const MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
 
 /**
- * `ingested(group)`：群里有新入账；`left(group, closed, from, owner)`：本人在另一台机器上退了群，`closed` 是刚结束的各期任期哈希，在群锁里调。
+ * `ingested(group)`：群里有新入账；`joined(group, peer, from)`：本人刚凭 `peer` 投来的邀请入了群；`left(group, closed, from, owner)`：本人在另一台机器上退了群，`closed` 是刚结束的各期任期哈希，在群锁里调。
  * `store` 只由引擎切换身份时改。
  */
-export function createLedger(coda, { accord, identity, transport, now, ingested, left }) {
+export function createLedger(coda, { accord, identity, transport, ingested, joined, left }) {
   const locks = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
 
@@ -26,14 +24,15 @@ export function createLedger(coda, { accord, identity, transport, now, ingested,
   async function verified(record) {
     try { return await accord.verify(originalOf(record)); } catch (e) { if (e?.code === 'invalid_input') return null; throw e; }
   }
-  async function issue(group, type, fields, { owner, from, check }) {
+  // `proof`：要与签出的这条一起入账的前置（已验签的 `{ record, signer }`），签不出就都不入账。
+  async function issue(group, type, fields, { owner, from, check }, proof = []) {
     const event = { author: owner, kind: GROUP_EVENT_KIND, version: identity.stamp(), body: { v: EVENT_VERSION, group, type, ...fields } }, id = eventId(event);
     const problem = groupEventProblem({ ...event, id }, group);
     if (problem) throw fail('invalid_input', problem);
     check();
     const record = await accord.sign(owner, GROUP_EVENT_KIND, id, event.body, event.version);
     check(record.author);
-    const [result] = await from.ingest(group, [{ record, signer: signerOf(record) }]);
+    const result = (await from.ingest(group, [...proof, { record, signer: signerOf(record) }])).at(-1);
     if (result.status !== 'accepted') throw coda.error('internal_error', `本机签出的事件没能入账：${result.reason ?? result.status}`, { effects: 'unknown' });
     if (from === ledger.store) ledger.changed(group);
     return record;
@@ -94,9 +93,9 @@ export function createLedger(coda, { accord, identity, transport, now, ingested,
       const verify = async () => check(accordView(await coda.get(ACCORD)).selfRoot);
       return { owner, from, check, verify };
     },
-    async signMembership(group, type, fields, op) {
+    async signMembership(group, type, fields, op, proof) {
       await op.verify();
-      return issue(group, type, fields, op);
+      return issue(group, type, fields, op, proof);
     },
     async signContent(group, type, fields, op = ledger.writer()) {
       const term = await op.from.term(group, op.owner);
@@ -116,38 +115,41 @@ export function createLedger(coda, { accord, identity, transport, now, ingested,
       const from = op?.from ?? ledger.store, owner = op?.owner ?? identity.root, before = await from.openEntries(group, owner);
       const results = items.length ? await from.ingest(group, items) : [];
       if (from === ledger.store && results.some(result => result.status === 'accepted')) {
+        // 入账后先告诉监听再等别的：此后读得到这批消息的人，名字表已经作废。
+        ledger.changed(group);
         // 本人在另一台机器上退了群：这台随之停下，也帮着告诉它连得到的群友。
         if (before.length && !await from.term(group, owner)) transport.track(ledger.lock(group, () => left(group, before, from, owner)).catch(() => {}));
-        ledger.changed(group);
       }
       return slots.map(index => (index < 0 ? { status: 'rejected', reason: '验签不过' } : results[index]));
     },
 
-    // 验收直连好友 `peer` 投来的首跳邀请（形状已由 group-sync.mjs 核过）：拒收给 `{ refusal: [status, message] }`，记为待处理邀请给 `{}`。
+    // 验收直连好友 `peer` 投来的首跳邀请（形状已由 group-sync.mjs 核过），通过就当场签 join 入群，连同邀请人的入群证明落盘，给 `{}`；拒收给
+    // `{ refusal: [status, message] }`。此刻签不了（个人证书过期等）什么都不记、给 503，由对方稍后重投。
     async admitInvite(group, events, admitHash, peer) {
-      if (isMember(await ledger.store.info(group), identity.root)) return { refusal: [409, '本机已是这个群的成员'] };
-      // 沙箱里验收邀请人的入群证明：只收资格事件，每条都过宿主验签。
-      const sandbox = createGroupState(group), accepted = new Set(), originals = [];
-      for (const record of events) {
-        if (record?.kind !== GROUP_EVENT_KIND || !MEMBERSHIP.has(record.body?.type)) return { refusal: [400, '邀请只带资格事件'] };
-        const signer = await verified(record);
-        if (!signer) return { refusal: [400, '邀请里有事件验签不过'] };
-        originals.push(originalOf(record));
-        for (const one of sandbox.accept(originals.at(-1), signer).appended) accepted.add(one.hash);
-      }
-      const admit = originals.find(record => eventHash(record) === admitHash);
-      if (!accepted.has(admitHash) || admit.body.type !== 'admit' || admit.body.invitee !== identity.root
-        || admit.author !== peer.author) return { refusal: [403, '这不是这位好友发给你的有效邀请'] };
-      // 一封邀请只能用一次，本人在哪台机器上用过都算。
-      if (await ledger.store.consumed(group, admitHash)) return { refusal: [409, '邀请已用过'] };
-      await ledger.lock(group, async () => {
-        const { pendingInvites } = await ledger.store.meta(group);
-        if (pendingInvites[admitHash]) return;
-        const entries = Object.entries({ ...pendingInvites, [admitHash]: { from: peer, title: sandbox.title(), events: originals, receivedAt: now() } });
-        await ledger.store.setMeta(group, { pendingInvites: Object.fromEntries(entries.slice(-MAX_INVITES)) });
+      const op = ledger.writer(), { from, owner } = op;
+      const refusal = await ledger.lock(group, async () => {
+        if (isMember(await from.info(group), owner)) return [409, '本机已是这个群的成员'];
+        // 沙箱里验收邀请人的入群证明：只收资格事件，每条都过宿主验签。
+        const sandbox = createGroupState(group), accepted = new Set(), proof = [];
+        for (const record of events) {
+          if (record?.kind !== GROUP_EVENT_KIND || !MEMBERSHIP.has(record.body?.type)) return [400, '邀请只带资格事件'];
+          const signer = await verified(record);
+          if (!signer) return [400, '邀请里有事件验签不过'];
+          proof.push({ record: originalOf(record), signer });
+          for (const one of sandbox.accept(proof.at(-1).record, signer).appended) accepted.add(one.hash);
+        }
+        const admit = proof.find(({ record }) => eventHash(record) === admitHash)?.record;
+        if (!accepted.has(admitHash) || admit.body.type !== 'admit' || admit.body.invitee !== owner
+          || admit.author !== peer.author) return [403, '这不是这位好友发给你的有效邀请'];
+        // 一封邀请只能用一次，本人在哪台机器上用过都算；退群之前签的邀请晚到也不能把人拉回去。
+        if (await from.consumed(group, admitHash)) return [409, '邀请已用过'];
+        if (admit.version <= await from.leftAt(group, owner)) return [409, '邀请早于最近一次退群'];
+        try { await ledger.signMembership(group, 'join', { admitHash }, op, proof); } catch { return [503, '对方此刻不能入群，稍后再投']; }
+        await from.setMeta(group, { pendingLeavePeers: [] });
+        return null;
       });
-      ledger.known.add(group);
-      ledger.emit(group);
+      if (refusal) return { refusal };
+      await joined(group, peer, from);
       return {};
     },
 

@@ -224,3 +224,37 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
     assert.deepEqual(texts(state), ['开头', '隐藏一', '隐藏二', '可见', '隐藏三']);
   });
 }
+
+// A 邀请 B 的几封与 B 的进出，版本依次递增；每行是入账的事件与此刻「已邀请」里 B 的那封。
+{
+  const a = actor(KA, MA), b = actor(KB, MB), x = actor(KX, MX), join = (who, admit) => who.sign('join', { admitHash: eventHash(admit) });
+  const create = a.sign('create', { nonce: NONCE }), admitX = a.sign('admit', { invitee: KX }), joinX = join(x, admitX), prefix = [create, admitX, joinX];
+  const unused = a.sign('admit', { invitee: KB }), used = a.draft('admit', { invitee: KB }, { by: MB2 }), joinB = join(b, used), during = a.sign('admit', { invitee: KB }), leaveB = b.sign('leave');
+  const again = a.sign('admit', { invitee: KB }), latest = a.draft('admit', { invitee: KB }, { by: MB2 }), byOther = x.sign('admit', { invitee: KB });
+  const rejoinB = join(b, latest), leaveLast = b.sign('leave');
+  for (const [name, events, expected] of [
+    ['没用过的算', [unused], unused],
+    ['同一人几封只取最新的，本人哪台签的都算，不看到达先后', [used, unused], used],
+    ['已在籍的不算，哪怕另有一封没用过', [unused, used, joinB], null],
+    ['用过的、入群之前签的、入群之后退群之前签的，退群后都不算', [unused, used, joinB, during, leaveB], null],
+    ['退群后重新邀请的算', [unused, used, joinB, leaveB, again], again],
+    ['退群后又邀请几次，取最新的', [used, joinB, leaveB, latest, again], latest],
+    ['退群之前入账的作废，哪怕签名时间比退群晚', [used, joinB, again, leaveB], null],
+    ['退群之后入账的算，哪怕签名时间比退群早', [used, joinB, leaveB, during], during],
+    ['进出过两期，按后一次退群算', [used, joinB, leaveB, again, latest, rejoinB, leaveLast], null],
+    ['别人签的不算', [byOther], null],
+  ]) test(`已邀请：${name}`, () => {
+    const state = fresh();
+    feed(state, ...prefix, ...events);
+    assert.deepEqual(state.invited(KA), expected ? [{ author: KB, hash: eventHash(expected) }] : []);
+  });
+  for (const [name, events, probe, expected] of [
+    ['用过的邀请算已用过，没用过的不算', [unused, used, joinB], state => [used, unused].map(admit => state.consumed(eventHash(admit))), [true, false]],
+    ['leftAt 没退过为 0', [used, joinB], state => state.leftAt(KB), 0],
+    ['leftAt 是最近一次退群的签名时间', [used, joinB, leaveB, again, latest, rejoinB, leaveLast], state => state.leftAt(KB), leaveLast.version],
+  ]) test(`邀请的效力：${name}`, () => {
+    const state = fresh();
+    feed(state, ...prefix, ...events);
+    assert.deepEqual(probe(state), expected);
+  });
+}

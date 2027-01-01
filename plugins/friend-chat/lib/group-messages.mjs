@@ -29,5 +29,7 @@ export function createMessages(coda, { ledger, identity, transport }) {
     /** 会话 head：最后一条可见消息的游标，没有为 null。 */
     head: group => ledger.requireStore().head(group, { blocked: identity.view.blocked }),
     readMessages: (group, options = {}) => ledger.requireStore().readTexts(group, { ...options, blocked: identity.view.blocked }),
+    /** 看得见、没撤回的普通消息，新的在前，见 group-state.mjs 的 current。 */
+    currentMessages: group => ledger.requireStore().current(group, { blocked: identity.view.blocked }),
   };
 }

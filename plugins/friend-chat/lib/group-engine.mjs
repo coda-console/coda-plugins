@@ -36,7 +36,7 @@ const FULL_SCAN = 600_000;
  * 各模块共用的三个对象，每次用到时现取成员（身份会切换），不要先解构出来：
  * - `ledger` 账本（group-ledger.mjs）：`store` 当前账本（没绑个人身份为 null），`requireStore()` 同上、没绑就报错，`known` 本机知道的群，`lock(group, run)` 群锁，
  *   `writer(owner?)` 排队前固定个人根与账本，`signMembership(group, type, fields, op)`、`signContent(group, type, fields, op?)` 以本人签一条群事件并入账（后者用本人当前任期），
- *   `receive(group, records, op?)` 别人送来的入账，`admitInvite(group, events, admitHash, peer)` 验收邀请，`enter(group, records, peer)` 非成员自证入群（这两个给
+ *   `receive(group, records, op?)` 别人送来的入账，`admitInvite(group, events, admitHash, peer)` 验收邀请并当场入群，`enter(group, records, peer)` 非成员自证入群（这两个给
  *   `{ refusal: [status, message] }` 或结果），`introduction(group)` 本人的入群证明 `{ events, neighbors }`（没入过群为 null），`page(group, after, limit)` 给来访者的导出页，
  *   `allEvents(group, from?)`，`routingView(group)` 群的路由视图，`changed(group)` 有新入账，`emit(group)` 告诉 `listeners` 里的监听；
  * - `identity` 身份与签名（group-identity.mjs）：`root` 本人个人根，`machine` 本机机器钥匙，`view` 此刻的 Accord 视图，`inbox` 本机收件公钥（写进邻居快照，供群内加好友），
@@ -56,7 +56,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     pushOut: (group, records) => sync.pushOut(group, records),
     // 同步循环与后台投递登记在 background：stop() 等它们收尾（落盘写完；它们受停止信号约束，不会被名片查询拖住）。
     track(task) { background.add(task); task.finally(() => background.delete(task)); },
-    // 送不到的邀请与退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
+    // 没送到的邀请与退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
     retryLater() {
       if (!transport.stopped && retryTimer === null) retryTimer = setTimer(() => { retryTimer = null; transport.reconcileSoon(); }, RETRY_MAX);
     },
@@ -74,9 +74,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   };
   const stopped = () => transport.stopped;
   const identity = createIdentity(coda, { accord, now, adopt: entry => adoptSoon(entry) });
-  const ledger = createLedger(coda, { accord, identity, transport, now,
+  const ledger = createLedger(coda, { accord, identity, transport,
     ingested: group => { upkeep.reclaimSoon(group); sync.wake(group); },
-    left: (...args) => delivery.departed(...args) });
+    joined: (...args) => delivery.joined(...args), left: (...args) => delivery.departed(...args) });
 
   // 附件存储与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
@@ -119,7 +119,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
             part.forEach(({ index }, at) => { if (had[at]) statuses[index] = 'duplicate'; });
             wanted.forEach(({ index }, at) => { statuses[index] = results[at].status; });
           }
-          if (from === ledger.store) await delivery.recoverInvites(from, owner, group);
           return statuses;
         }, { full });
         if (full) {
@@ -163,16 +162,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   // 换上一份 Accord 快照；个人身份换了就整套重来。
   async function adopt(entry) {
-    const rootBefore = identity.root, nextView = accordView(entry);
+    const before = identity.view, nextView = accordView(entry);
     if (nextView.selfRoot !== identity.root) {
       // 先在临时变量里把群目录与各群状态全部载入，成功了才连同新的 Accord 快照一并换上；失败就抛出，view、root 都不变，
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
-      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map();
+      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [];
       const nextInbox = nextStore ? (await nextStore.inboxKey()).publicKey : null;
-      if (nextStore) for (const group of await friendAdd.recover(nextStore, nextRoot)) {
-        nextKnown.push(group);
-        await delivery.recoverInvites(nextStore, nextRoot, group, nextInvites);
-      }
+      if (nextStore) nextKnown.push(...await friendAdd.recover(nextStore, nextRoot));
       identity.view = nextView;
       closeAll();
       ledger.known.clear();
@@ -183,15 +179,14 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       identity.inbox = nextInbox;
       friendAdd.reset();
       for (const group of nextKnown) { ledger.known.add(group); upkeep.reclaimSoon(group); }
-      delivery.reset(nextInvites);
     } else identity.view = nextView;
+    // 群概况随个人身份与拉黑名单变，变了一换上就告诉监听（group 为 null：不指某个群）。
+    if (nextView.selfRoot !== before.selfRoot || nextView.blocked.symmetricDifference(before.blocked).size) ledger.emit(null);
     scan = true;
     delivery.forgetUnsigned();
     endpoint.forget();
     endpoint.readCards(invitees(identity.view));
     if (!endpoint.announced) await endpoint.announce();
-    // 换了个人身份，本机的群随之变，通知监听重算（group 为 null：不指某个群）。
-    if (identity.root !== rootBefore) ledger.emit(null);
     // 拉黑即断：涉及被拉黑钥匙的出站同步与入站长读立即结束。
     sync.cut(identity.blockedPeer);
     // 缺名片而在退避的同步，Accord 一变就补拨。
@@ -243,7 +238,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
 
   return {
-    membership: createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => adoptSoon(await coda.get(ACCORD)) }),
+    membership: createMembership(coda, { accord, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => adoptSoon(await coda.get(ACCORD)) }),
     messages: createMessages(coda, { ledger, identity, transport }),
     attachments: createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }),
     friendAdd: {

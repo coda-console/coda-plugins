@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rm, truncate } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
@@ -283,4 +283,27 @@ test('索引写不进去：这条明确没发出，抄好的正文不留在盘�
   await rm(blocked, { recursive: true });
   await say([file(upload)]);
   assert.equal((await stored(a)).blobs.length, 1);
+});
+
+test('附件索引的版本不对：插件照常激活、文字照常收发，附件操作报错写明文件与版本，原文件不动', async t => {
+  t.mock.method(console, 'error', () => {});
+  const { a, b, group, key, say, got } = await setup(t), index = join(a.dir, 'group-attachments', 'index.json'), saved = JSON.stringify({ v: 1, blobs: {}, cache: {} });
+  await a.stop();
+  await mkdir(dirname(index), { recursive: true });
+  await writeFile(index, saved);
+  await a.start();
+  await a.service.settled();
+
+  await a.post(key, { text: '发得出' });
+  assert.equal((await got(1)).text, '发得出');
+  await b.post(keyOf(b, group), { text: '收得到' });
+  await until(async () => (await messages(a, group)).some(one => one.text === '收得到'), 'A 收到文字');
+
+  const refused = error => error.code === 'invalid_state' && error.message.includes(index) && /版本是 1/.test(error.message);
+  await assert.rejects(say([file(await a.upload({ name: 'a.bin', bytes: randomBytes(100) }))]), refused);
+  const sent = await b.post(keyOf(b, group), { text: '[文件] a.bin', parts: [file(await b.upload({ name: 'a.bin', bytes: randomBytes(100) }))] });
+  const arrivedAt = async () => (await messages(a, group)).find(one => one.id === sent.message.id);
+  await until(arrivedAt, 'A 收到带附件的消息');
+  await assert.rejects(get(a, (await arrivedAt()).parts[0].blob), refused);
+  assert.equal(await readFile(index, 'utf8'), saved);
 });

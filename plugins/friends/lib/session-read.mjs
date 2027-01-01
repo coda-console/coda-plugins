@@ -26,13 +26,14 @@
 // - 读：接收网关 C 的 `read` 流（outgoing）带 `holder`、`kind`、`session` 的是 v2，按签发人根身份依次试本机连到它的个人证书通道（对方的网关 B1、B2…），
 //   按（本机, 签发人）记着上次读成（HTTP 2xx）的那条通道，它此刻仍是这样的通道就先走它，其余按新鲜度；
 //   开流时抛出的 not_found、peer_offline、service_unavailable 是这条路没打通（通道此刻解绑、端点不符、对方没在线或没开这条流），换下一条（记着的那条没打通就忘掉它），
-//   都不通答 gateway_unreachable；对方应答了的（HTTP 应答，含业务 404）与它答的别的错误原样带回；从不因本机没收到（或收到已撤的）通知就拒绝。
+//   都不通答 gateway_unreachable；一条这样的通道都没有时，是好友、只是对方个人证书此刻过期的也答它，没有带个人证书的好友绑定答 forbidden；
+//   对方应答了的（HTTP 应答，含业务 404）与它答的别的错误原样带回；从不因本机没收到（或收到已撤的）通知就拒绝。
 //   签发网关 B 的 `share` 流（incoming）收到 v2 的，只认带 rootAuthor 的好友，经单跳委托（`delegateFriend: holder`）打开持有机 A 上那条会话记录的
 //   `friend-read` 流，A 连不上答 holder_offline；A 自己的回答（206、revoked、forbidden）原样带回，A 答的 not_found 作 HTTP 404 应答带回
 //   （`{ error: { code, message } }`），C 由此分得清它和没打通的路。不带这三个参数的照旧是 v1：B 先看本机署的这条记录确是 v1 授权（种类 friends/session-read、
 //   `body.v` 不是 2）才交给 Accord 的 share，不是的答 forbidden；C 读回的那条不是 v1 授权的同样答 forbidden。
 import { randomUUID } from 'node:crypto';
-import { statusOf } from './friends.mjs';
+import { hasMachineBinding, statusOf } from './friends.mjs';
 import { readJson, writeJson } from './json-file.mjs';
 import { LOOKUP_PENDING, createInFlight, lookupId, lookupOf, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestOf, requestTable } from './request-log.mjs';
 import { isAuthor, machineOf } from './rpc-format.mjs';
@@ -366,7 +367,12 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     if (!isAuthor(issuer)) throw invalid('需要有效的签发人根身份');
     const self = await me(), memo = `${self.author}\u0000${issuer}`, last = lastRoutes.get(memo);
     const channels = rootChannels(self.friends, issuer);
-    if (!channels.length) throw coda.error('not_found', '和签发人没有带个人证书的已互认通道', { effects: 'none' });
+    if (!channels.length) {
+      // 是好友、只是对方的个人证书此刻过期的，不能答 forbidden：客户端据它清掉已缓存的会话。
+      if (self.friends.some(friend => friend.author === issuer && friend.certified === true && hasMachineBinding(friend, isAuthor)))
+        throw coda.error('gateway_unreachable', '对方的个人证书此刻过期，暂时连不上', { effects: 'none' });
+      throw coda.error('forbidden', '你和对方还不是好友，打不开对方分享的会话', { effects: 'none' });
+    }
     const first = channels.find(friend => friend.node === last?.node && friend.machine === last?.machine);
     const { suffix, ...options } = route({ share, holder, kind, session });
     for (const friend of first ? [first, ...channels.filter(one => one !== first)] : channels) {

@@ -1,6 +1,6 @@
-// 好友对话的身份纯逻辑：个人身份准入、确定性几何纹 PNG；公钥的昵称、尾号、展示名与几何纹格子都来自 @coda-console/protocol/accord。
+// 头像：由公钥确定性地画出几何纹 PNG，格子来自 @coda-console/protocol/accord。
 import { crc32, deflateSync } from 'node:zlib';
-import { identiconPattern, identityTitles, isAuthor, parseAuthor } from '@coda-console/protocol/accord';
+import { identiconPattern, isAuthor, parseAuthor } from '@coda-console/protocol/accord';
 
 function hslToRgb(h, s, l) {
   const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
@@ -37,24 +37,4 @@ export function renderIdenticonPng(author, { size = 96 } = {}) {
   ihdr.writeUInt32BE(size, 4);
   ihdr.set([8, 2, 0, 0, 0], 8);
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
-}
-
-const NO_IDENTITY = '请先在「设置 › 身份」绑定个人身份';
-const NOT_ACTIVE = '本机签名证书已过期或未生效，打开客户端后自动续期';
-const NOT_PERSONAL = '本机当前不是以个人身份签名，请先在「设置 › 身份」绑定个人身份';
-
-/**
- * 从 coda/accord@1 的记录推出本机能否以个人身份签名、有哪些好友：`{ canSign, reason?, friends: [{ author, title }] }`。
- * 同一公钥的多条通道只算一位。`title` 是 `identityTitles`：本机身份与当前所有好友一起比，同昵称且尾号相撞时向左加位。
- */
-export function resolveAccordPeers(accord) {
-  const certificate = accord?.status?.certificate;
-  const personal = typeof certificate === 'object' && certificate !== null && isAuthor(certificate.root);
-  const selfRoot = personal ? certificate.root : null;
-  const canSign = personal && certificate.active === true && accord?.spec?.author === selfRoot;
-  const reason = canSign ? undefined : !personal ? NO_IDENTITY : certificate.active !== true ? NOT_ACTIVE : NOT_PERSONAL;
-  const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
-  const authors = [...new Set(friends.map(friend => friend?.author).filter(author => isAuthor(author) && author !== selfRoot))];
-  const titles = identityTitles([selfRoot, ...authors]);
-  return { canSign, ...(reason ? { reason } : {}), friends: authors.map(author => ({ author, title: titles.get(author) })) };
 }

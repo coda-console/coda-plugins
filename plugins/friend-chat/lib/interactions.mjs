@@ -5,7 +5,8 @@
 // - 目标还没到、看不到、不是普通消息，或撤的不是自己的：变更既不生效也不显示，目标到了自然生效。
 // - 撤回收回哪些附件也只从这里推出（`withdrawn`），不另记清单。
 // 索引只有「消息 ID → 条目」「目标 ID → 它的变更」「撤过的目标」和「摘要 → 写着它的消息」，在内存里由签名原件按入账顺序重建，不另落盘；读一页只看页内各条自己的变更。
-import { changeOf, changeText, invalidInput, REACTIONS, unsupported } from './envelope.mjs';
+import { changeOf, changeText, REACTIONS } from './envelope.mjs';
+import { invalidInput, unsupported } from './errors.mjs';
 
 export const RECALLED = '消息已撤回';
 const MAX_QUOTE = 200;
@@ -140,19 +141,15 @@ export function createInteractions() {
   };
 }
 
-/** 一页消息里要配名字的人：发送者、引文的作者、点了回应的。 */
-export const peopleIn = messages => messages.flatMap(({ sender, quote, reactions = [], about }) =>
-  [sender, ...(quote ? [quote.sender] : []), ...[...reactions, ...(about?.reactions ?? [])].flatMap(({ by }) => by.map(({ id }) => id))]);
-
 /**
  * 按读的一方收尾：没在 `accept` 里要 interactions 的不给 quote、recalled、reactions，取消回应那一行也不给 about（旧版会当成加了回应）。
- * `titles`（个人公钥 → 展示名）给引文与回应里的人配上名字。
+ * `names`（见 names.mjs）给引文与回应里的人配上名字。
  */
-export function present({ quote, recalled, reactions, about, ...message }, accept, titles) {
+export function present({ quote, recalled, reactions, about, ...message }, accept, names) {
   const { reactions: now, remove, ...change } = about ?? {};
   if (!accept?.includes('interactions')) return about && !remove ? { ...message, about: change } : message;
-  const named = list => list.map(({ emoji, by }) => ({ emoji, by: by.map(({ id }) => ({ id, name: titles.get(id) })) }));
+  const named = list => list.map(({ emoji, by }) => ({ emoji, by: by.map(({ id }) => ({ id, name: names.get(id) })) }));
   return { ...message, ...(about ? { about: { ...change, ...(now ? { reactions: named(now) } : {}) } } : {}),
-    ...(quote ? { quote: { ...quote, senderName: titles.get(quote.sender) } } : {}),
+    ...(quote ? { quote: { ...quote, senderName: names.get(quote.sender) } } : {}),
     ...(recalled ? { recalled } : {}), ...(reactions ? { reactions: named(reactions) } : {}) };
 }

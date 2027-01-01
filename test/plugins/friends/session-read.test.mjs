@@ -730,11 +730,24 @@ test('v2 读（接收网关 C）：只收本机客户端；按签发人根身份
     }
     assert.equal(opened.length, 1, 'nothing opened for a friend, a plugin or another machine');
     await rejects(t.sessions.outgoing('me', get(`/history?${v2Query().replace('coda%2Fthread%401', 'coda%2Fagent%401')}`), client), 'invalid_input');
-    await rejects(t.sessions.outgoing('me', get(`/history?${v2Query().replace(encodeURIComponent(F1), encodeURIComponent(STRANGER))}`), client), 'not_found');
+    await rejects(t.sessions.outgoing('me', get(`/history?${v2Query().replace(encodeURIComponent(F1), encodeURIComponent(STRANGER))}`), client), 'forbidden');
     await rejects(t.sessions.outgoing('me', new Request(`http://friends.local/history?${v2Query()}`, { method: 'POST', body: 'x' }), client), 'method_not_allowed');
     await rejects(t.sessions.outgoing('me', get(`/secrets?${v2Query()}`), client), 'not_found');
     assert.equal(opened.length, 1);
   } finally { await t.cleanup(); }
+});
+
+test('v2 读（接收网关 C）：一条可走的通道都没有时，只绑了机器钥匙的、冲突的不算好友，答 forbidden；是好友、对方个人证书此刻过期的答 gateway_unreachable', async () => {
+  const [expired] = ROUTES.map(friend => ({ ...friend, bound: false })), bare = ROUTES[3], conflict = ROUTES[2];
+  for (const [friends, code] of [[[bare], 'forbidden'], [[{ ...bare, bound: false }], 'forbidden'], [[conflict, { ...conflict, bound: false }], 'forbidden'],
+    [[{ ...expired, author: F2 }], 'forbidden'], [[bare, expired], 'gateway_unreachable']]) {
+    const t = await setup({ friends });
+    try {
+      const opened = streams(t.coda);
+      await rejects(t.sessions.outgoing('me', get(`/history?${v2Query()}`), client), code);
+      assert.equal(opened.length, 0);
+    } finally { await t.cleanup(); }
+  }
 });
 
 test('v2 读（接收网关 C）：首选的网关 B 连不上就换下一条在线通道；都连不上答 gateway_unreachable；B 答的持有机离线、已撤销原样带回，不再换路；本机没收到通知或收到已撤的通知都照样去问', async () => {
