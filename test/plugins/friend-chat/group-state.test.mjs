@@ -229,13 +229,13 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
 {
   const a = actor(KA, MA), b = actor(KB, MB), x = actor(KX, MX), join = (who, admit) => who.sign('join', { admitHash: eventHash(admit) });
   const create = a.sign('create', { nonce: NONCE }), admitX = a.sign('admit', { invitee: KX }), joinX = join(x, admitX), prefix = [create, admitX, joinX];
-  const unused = a.sign('admit', { invitee: KB }), used = a.draft('admit', { invitee: KB }, { by: MB2 }), joinB = join(b, used), leaveB = b.sign('leave');
+  const unused = a.sign('admit', { invitee: KB }), used = a.draft('admit', { invitee: KB }, { by: MB2 }), joinB = join(b, used), during = a.sign('admit', { invitee: KB }), leaveB = b.sign('leave');
   const again = a.sign('admit', { invitee: KB }), latest = a.draft('admit', { invitee: KB }, { by: MB2 }), byOther = x.sign('admit', { invitee: KB });
   for (const [name, events, expected] of [
     ['没用过的算', [unused], unused],
     ['同一人几封只取最新的，本人哪台签的都算，不看到达先后', [used, unused], used],
     ['已在籍的不算，哪怕另有一封没用过', [unused, used, joinB], null],
-    ['用过的、入群之前签的，退群后都不算', [unused, used, joinB, leaveB], null],
+    ['用过的、入群之前签的、入群之后退群之前签的，退群后都不算', [unused, used, joinB, during, leaveB], null],
     ['退群后重新邀请的算', [unused, used, joinB, leaveB, again], again],
     ['退群后又邀请几次，取最新的', [used, joinB, leaveB, latest, again], latest],
     ['别人签的不算', [byOther], null],

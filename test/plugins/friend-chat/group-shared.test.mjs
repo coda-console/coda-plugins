@@ -15,7 +15,9 @@ const reference = (to, more) => ({ type: 'reference', kindTitle: '远程浏览�
 const pointing = (...parts) => ({ text: parts.map(part => `@${part.title} · ${part.machine}`).join(''), parts });
 const attachment = (name, mime, more) => ({ type: 'file', name, size: 3, sha256: sha(name), mime, ...more });
 const attached = (...attachments) => ({ text: '[文件]', attachments });
-const pointer = ({ sha256 }) => ({ path: sha256 });
+const pointer = ({ sha256 }) => ({ path: sha256, sha256 });
+// 与 1.md 内容相同、另起了名字的快照。
+const renamed = attachment('改名.md', REPLY_MIME, { sha256: sha('1.md') });
 const X = target('x'), Y = target('y');
 
 // 每例 `say({ a, b, c, d, put, undo })` 依次入账，给新的在前的 `[谁, target 的 id 或文件名]`。
@@ -39,6 +41,17 @@ const CASES = [
     put(a, pointing(reference(X, { title: '改了名' })));
   }, [['a', 'x'], ['a', 'y'], ['a', 'x'], ['a', 'x']]],
   ['两人分享同一样各算一项', ({ a, b, put }) => { put(a, pointing(reference(X))); put(b, pointing(reference(X))); }, [['b', 'x'], ['a', 'x']]],
+  ['同一作者重复发内容相同的快照只留最近一条；内容不同各算一项', ({ a, put }) => {
+    put(a, attached(attachment('1.md', REPLY_MIME)));
+    put(a, attached(attachment('2.md', REPLY_MIME)));
+    put(a, attached(renamed));
+  }, [['a', '改名.md'], ['a', '2.md']]],
+  ['重复的快照最近一条撤回了，更早的一条顶上', ({ a, put, undo }) => {
+    put(a, attached(attachment('1.md', REPLY_MIME)));
+    put(a, attached(attachment('2.md', REPLY_MIME)));
+    undo(a, put(a, attached(renamed)));
+  }, [['a', '2.md'], ['a', '1.md']]],
+  ['两人发同一份快照各算一项', ({ a, b, put }) => { for (const by of [a, b]) put(by, attached(attachment('1.md', REPLY_MIME))); }, [['b', '1.md'], ['a', '1.md']]],
   ['同一条消息里重复引用算一项', ({ a, put }) => put(a, pointing(reference(X), reference(Y), reference(X))), [['a', 'x'], ['a', 'y']]],
   ['只是提到的、普通文件与图片不收', ({ a, put }) => {
     put(a, pointing(reference()));

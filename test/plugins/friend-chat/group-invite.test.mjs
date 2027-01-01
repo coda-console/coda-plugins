@@ -82,6 +82,42 @@ test('退群之后，入群前签的另一封邀请才送到也不再入群；�
   await invite(a, b, group);
 });
 
+test('邀请人时钟快一分钟：入群前签的那封时间落在入群之后，退群后才送到也不再入群；他重新邀请可以', async t => {
+  const { net, a, b, group } = await pair(t), c = await net.node('C', { skew: 60_000 });
+  net.befriend(a, c);
+  net.befriend(b, c);
+  await invite(a, c, group);
+  b.gate = ({ from, stream }) => (from === 'C' && stream === 'invite' ? new Response(null, { status: 503 }) : undefined);
+  await c.engine.membership.inviteFriend(group, { author: b.root });
+  await until(() => sentTo(net, b).some(one => one.status === 503), 'C 的邀请没送到');
+  const late = sentTo(net, b)[0].body;
+  await invite(a, b, group);
+  net.clock.pass(120_000);
+  await b.engine.membership.leaveGroup(group);
+  b.gate = null;
+  assert.equal((await openGroupStream(c, b, 'invite', late)).status, 409);
+  assert.equal((await groupOf(b, group)).active, false);
+  // 名单里没有 B 也可能是还没收到他入群，那时旧邀请还列在「已邀请」里。
+  await until(async () => { const { members, invited } = await groupOf(c, group); return members.length === 2 && !invited.length; }, 'C 知道 B 退群');
+  assert.notEqual((await c.engine.membership.inviteFriend(group, { author: b.root })).admitHash, late.admitHash);
+  await until(async () => (await groupOf(b, group)).active && (await names(c, group)).includes(b.root), 'B 重新入群，C 也看到');
+});
+
+test('入群记录没推到邀请人、人又退了群：恢复后补收进退群记录，「已邀请」为空，重新邀请可以入群', async t => {
+  const { net, a, b, group } = await pair(t);
+  a.gate = () => new Response(null, { status: 503 });
+  await a.engine.membership.inviteFriend(group, { author: b.root });
+  await joins(net, b, group);
+  await b.engine.membership.leaveGroup(group);
+  assert.equal((await groupOf(a, group)).invited.length, 1);
+  a.gate = null;
+  await until(async () => { await net.clock.advance(1000); return !(await groupOf(a, group)).invited.length; }, 'A 补收 B 的进退群记录');
+  assert.deepEqual(await names(a, group), [a.root]);
+  await until(async () => !(await createGroupStore(b.dir, b.root).meta(group)).pendingLeavePeers.length, 'B 的退群通知结案');
+  await invite(a, b, group);
+  assert.equal((await admits(a, group)).length, 2);
+});
+
 test('对方证书过期签不了：答 503、什么都不记，续期后由邀请方重投入群', async t => {
   const { net, a, b, group } = await pair(t, { certHours: 1 });
   net.clock.pass(2 * 3_600_000);

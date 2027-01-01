@@ -212,7 +212,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /**
      * 非成员推来的入群证明：已验签的资格事件与它本人的邻居快照 `items`。在当前状态重放出的隔离副本上推演资格事件，
-     * 没有一条被拒收、最终确实让 `author` 在籍，才把证明它所需的最小资格事件连同邻居快照依次验收落盘、给各自的结果；
+     * 没有一条被拒收、确实让 `author` 有效入过群（最终在籍或已退群都行），才把证明它所需的最小资格事件连同邻居快照依次验收落盘、给各自的结果；
      * 否则什么也不写，给 null。这批资格事件本机都已入账时（如重投的退群）只答 duplicate。判断与写入在同一个串行里。
      */
     enter: (group, items, { author }) => serial(group, async entry => {
@@ -233,7 +233,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
         if (result.status === 'rejected') return null;
         proved.push(...result.appended.map(one => one.record));
       }
-      if (!sandbox.isActive(author)) return null;
+      if (!sandbox.entered(author)) return null;
       const needed = new Set(qualification([...trusted, ...proved], author));
       const minimal = proved.filter(record => needed.has(record));
       const neighbors = items.filter(({ record }) => record.kind === GROUP_NEIGHBORS_KIND);
@@ -259,7 +259,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /** 见 createGroupState 的同名方法。 */
     entered: (group, author) => serial(group, ({ state }) => state.entered(author)),
-    enteredAt: (group, author) => serial(group, ({ state }) => state.enteredAt(author)),
+    leftAt: (group, author) => serial(group, ({ state }) => state.leftAt(author)),
     term: (group, author) => serial(group, ({ state }) => state.term(author)),
     openEntries: (group, author) => serial(group, ({ state }) => state.openEntries(author)),
     consumed: (group, hash) => serial(group, ({ state }) => state.consumed(hash)),

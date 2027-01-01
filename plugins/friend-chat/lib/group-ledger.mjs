@@ -2,8 +2,8 @@
 // - 签发：本人签一条群事件并随即入账；
 // - 入账：别人送来的逐条验签后交给状态机；
 // - 邀请验收：直连好友投来的首跳邀请逐条验签、沙箱状态机验收邀请人的入群证明，确认是这位好友发给本人的有效 admit 后当场签 join 入群，不问本人；
-// - 非成员自证入群：来访者还不是成员时只收它推来的资格事件（夹带正文即 403），在本机状态的隔离副本上推演能让来访者本人在籍，
-//   才写入证明它所需的最小资格事件，否则 403、一条不写。
+// - 非成员自证入群：来访者还不是成员时只收它推来的资格事件（夹带正文即 403），在本机状态的隔离副本上推演能让来访者本人有效入过群
+//   （此刻在籍或已退群都行），才写入证明它所需的最小资格事件，否则 403、一条不写。
 import { ACCORD, accordView } from './group-accord.mjs';
 import { MAX_EVENTS, PAGE } from './group-constants.mjs';
 import { EVENT_VERSION, GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, eventHash, eventId, groupEventProblem, originalOf, qualification, signerOf } from './group-events.mjs';
@@ -26,9 +26,9 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
   }
   // `proof`：要与签出的这条一起入账的前置（已验签的 `{ record, signer }`），签不出就都不入账。
   async function issue(group, type, fields, { owner, from, check }, proof = []) {
-    // 邀请要签在对方最近一次入群之后才有效：他的时钟比本机快时，只把这一条往后推，不带动本机之后的签发时间。
-    const stamp = identity.stamp(), version = type === 'admit' ? Math.max(stamp, await from.enteredAt(group, fields.invitee) + 1) : stamp;
-    if (version > (identity.view.certUntil ?? Infinity)) throw fail('invalid_state', '对方最近一次入群的时间超出了本机签名证书的有效期，现在签不出有效的邀请，请等证书续期后再试');
+    // 邀请要签在对方最近一次退群之后才有效：他的时钟比本机快时，只把这一条往后推，不带动本机之后的签发时间。
+    const stamp = identity.stamp(), version = type === 'admit' ? Math.max(stamp, await from.leftAt(group, fields.invitee) + 1) : stamp;
+    if (version > (identity.view.certUntil ?? Infinity)) throw fail('invalid_state', '对方最近一次退群的时间超出了本机签名证书的有效期，现在签不出有效的邀请，请等证书续期后再试');
     const event = { author: owner, kind: GROUP_EVENT_KIND, version, body: { v: EVENT_VERSION, group, type, ...fields } }, id = eventId(event);
     const problem = groupEventProblem({ ...event, id }, group);
     if (problem) throw fail('invalid_input', problem);
@@ -143,9 +143,9 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
         const admit = proof.find(({ record }) => eventHash(record) === admitHash)?.record;
         if (!accepted.has(admitHash) || admit.body.type !== 'admit' || admit.body.invitee !== owner
           || admit.author !== peer.author) return [403, '这不是这位好友发给你的有效邀请'];
-        // 一封邀请只能用一次，本人在哪台机器上用过都算；退群之后，入群前签的旧邀请晚到也不能把人拉回去。
+        // 一封邀请只能用一次，本人在哪台机器上用过都算；退群之前签的邀请晚到也不能把人拉回去。
         if (await from.consumed(group, admitHash)) return [409, '邀请已用过'];
-        if (admit.version <= await from.enteredAt(group, owner)) return [409, '邀请早于最近一次入群'];
+        if (admit.version <= await from.leftAt(group, owner)) return [409, '邀请早于最近一次退群'];
         try { await ledger.signMembership(group, 'join', { admitHash }, op, proof); } catch { return [503, '对方此刻不能入群，稍后再投']; }
         await from.setMeta(group, { pendingLeavePeers: [] });
         return null;
@@ -156,7 +156,7 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
     },
 
     // 非成员自证群籍的窄通道：只收资格事件与它本人的邻居快照，夹带正文或别的、有一条验签不过都整批拒收；在本机状态的隔离副本上
-    // 推演，确实让来访者本人在籍，才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
+    // 推演，确实让来访者本人有效入过群（此刻在籍或已退群都行，漏收的进退群记录这样补上），才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
     // 否则一条不写、不转发。拒收给 `{ refusal: [status, message] }`，收下给与 `records` 逐条对应的 `{ results }`。
     async enter(group, records, peer) {
       const items = [], slots = [];
