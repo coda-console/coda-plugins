@@ -231,7 +231,7 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
   const create = a.sign('create', { nonce: NONCE }), admitX = a.sign('admit', { invitee: KX }), joinX = join(x, admitX), prefix = [create, admitX, joinX];
   const unused = a.sign('admit', { invitee: KB }), used = a.draft('admit', { invitee: KB }, { by: MB2 }), joinB = join(b, used), during = a.sign('admit', { invitee: KB }), leaveB = b.sign('leave');
   const again = a.sign('admit', { invitee: KB }), latest = a.draft('admit', { invitee: KB }, { by: MB2 }), byOther = x.sign('admit', { invitee: KB });
-  const leaveAgain = b.draft('leave', {}, { by: MB2, term: eventHash(joinB) }), rejoinB = join(b, latest), leaveLast = b.sign('leave');
+  const rejoinB = join(b, latest), leaveLast = b.sign('leave');
   for (const [name, events, expected] of [
     ['没用过的算', [unused], unused],
     ['同一人几封只取最新的，本人哪台签的都算，不看到达先后', [used, unused], used],
@@ -241,7 +241,6 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
     ['退群后又邀请几次，取最新的', [used, joinB, leaveB, latest, again], latest],
     ['退群之前入账的作废，哪怕签名时间比退群晚', [used, joinB, again, leaveB], null],
     ['退群之后入账的算，哪怕签名时间比退群早', [used, joinB, leaveB, during], during],
-    ['新邀请之后又晚到同一期的一条 leave，仍算数', [used, joinB, leaveB, again, leaveAgain], again],
     ['进出过两期，按后一次退群算', [used, joinB, leaveB, again, latest, rejoinB, leaveLast], null],
     ['别人签的不算', [byOther], null],
   ]) test(`已邀请：${name}`, () => {

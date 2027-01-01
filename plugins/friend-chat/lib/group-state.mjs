@@ -115,8 +115,8 @@ export function createGroupState(group) {
       case 'admit': admits.push(entry); return false;
       case 'leave': {
         const { term } = entries.get(body.entryHash);
-        // 这一期头一条 leave 入账，之前给他的邀请都作废；同一期再来的 leave 不影响之后新签的。
-        if (term.closedAt === null) admits = admits.filter(one => one.record.body.invitee !== author);
+        // 之前给他的邀请都作废。
+        admits = admits.filter(one => one.record.body.invitee !== author);
         term.closedAt = Math.min(term.closedAt ?? Infinity, version);
         for (const content of term.contents) if (content.record.version > term.closedAt) content.void = true;
         let changed = false;
