@@ -2,12 +2,12 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "具名的长期研究记忆：零依赖的 OptMem 引擎，每本记忆按名字存在持有它的那台机器的插件状态目录里（只追加的定宽日志加摘要树），唤醒时近处原文、远处摘要，落在行数预算内；装上即全空间生效，仓内 .coda/memory.json 声明了名字的工作区开场才带上记忆说明，空间里任意机器的机主会话都能按名读写，访客能否使用由宿主判定",
+  "description": "具名的长期研究记忆：零依赖的 OptMem 引擎，每本记忆是一条记录，存在持有它的那台机器的插件状态目录里（只追加的定宽日志加摘要树），唤醒时近处原文、远处摘要，落在行数预算内；在环境的插件设置里选用哪一本，会话开场就带上记忆说明，空间里任意机器的机主会话按记录地址读写，访客不能用",
   "icon": {
     "symbol": "brain",
     "color": "purple"
   },
-  "version": "1.1.2",
+  "version": "2.0.0",
   "coda": {
     "channels": [
       "stable",
@@ -23,271 +23,80 @@
     "onStartupFinished"
   ],
   "uses": {
-    "coda/thread@1": [
-      "workspace"
-    ],
     "coda/machine@1": [
       "read"
-    ],
-    "memory/engine@2": [
-      "peer"
     ]
   },
   "contributes": {
     "configuration": {
       "title": "研究记忆",
       "properties": {
+        "memory.book": {
+          "title": "用哪本记忆",
+          "type": "string",
+          "format": "coda-record",
+          "recordKinds": [
+            "memory/book@1"
+          ],
+          "order": 0,
+          "default": "",
+          "description": "本环境和继承它的下层的会话用这本研究记忆：开场说明写明它的地址，引导 Agent 先唤醒。可以选空间里任意一台机器上的。不选时会话不带记忆说明。还没有记忆本时，让会话用 memory_engine_create 建一本再来选。"
+        },
         "memory.wakeLines": {
           "title": "唤醒行数",
           "type": "integer",
-          "order": 0,
+          "order": 1,
           "default": 96,
           "minimum": 8,
           "maximum": 1000,
-          "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens；工作区声明了多本时是各本合计的预算，按本均分（每本至少 8 行，放不下的延后）。记忆条数的二进制写法里 1 的个数多于预算时会超出几行。单独唤醒一本而那本目录里的 config 写了 WAKE_LINES 时以 config 为准。以本机插件设置层为准。"
-        },
-        "memory.disabledNames": {
-          "title": "停用的记忆本",
-          "type": "array",
-          "order": 1,
-          "default": [],
-          "items": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "title": "名字",
-                "description": "要在本机停用的记忆本的规范名（小写 slug）：name_conflict 的消息里列出了它与各台机器。"
-              }
-            },
-            "required": [
-              "name"
-            ]
-          },
-          "description": "默认空。同一个名字在空间里有多台机器各有一本时，按名读写会停下（name_conflict）并列出各台；带 existing 的 note 例外，只写本机那一份、不检查冲突，本机停用的名字对它也算没有。选定继续用的那台，在其余每台把这个名字加一行写进这里：那一本的文件留在本机不删不改，只是对空间不再可见、不再参与按名读写；删掉一行即恢复。每行只存规范名（小写 slug），不合规的行不生效；以本机插件设置层为准。"
+          "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens。记忆条数的二进制写法里 1 的个数多于预算时会超出几行。那本目录里的 config 写了 WAKE_LINES 时以 config 为准。以持有那本记忆的机器的机器环境里的值为准。"
         }
       }
     },
     "protocols": [
       {
-        "name": "memory/engine@2",
-        "title": "研究记忆节点",
-        "description": "一台机器上的研究记忆引擎节点。记录只公布机器名与就绪状态，不含任何记忆本的名字、日志或摘要；会话按名读写（省略 target），由本机引擎经私有流 peer 找到持有那本的机器。",
+        "name": "memory/book@1",
+        "title": "记忆本",
+        "description": "一本具名的研究记忆，每本一条记录，由持有它的机器读写。",
         "spec": {
           "type": "object",
           "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "title": "名字",
+              "description": "这本记忆的规范名。"
+            },
             "machine": {
               "type": "string",
               "minLength": 1,
               "title": "机器",
-              "description": "引擎所在机器的名字。"
-            },
-            "status": {
-              "type": "string",
-              "title": "状态",
-              "description": "引擎当前状态的简述。"
+              "description": "持有它的机器的名字。"
             }
           },
           "required": [
-            "machine",
-            "status"
+            "name",
+            "machine"
           ],
           "additionalProperties": false
         },
         "status": {
           "type": "object",
-          "properties": {
-            "ready": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "ready"
-          ],
           "additionalProperties": false
         },
         "resource": {
           "columns": [
-            "machine",
-            "status"
+            "name",
+            "machine"
           ],
-          "symbol": "brain"
+          "symbol": "book.closed"
         },
         "operations": {
-          "list": {
-            "description": "列出空间里的具名记忆本：名字、状态（ready；conflict 是多台各有一本）与持有机（machine、machineId、条数）。complete 为 false 时有机器没问到，见 unavailable。有下一页时带 next，作 cursor 传回。只读。",
-            "input": {
-              "type": "object",
-              "properties": {
-                "cursor": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64,
-                  "description": "上一页的 next。"
-                },
-                "limit": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 200,
-                  "description": "每页至多几本，默认 50。"
-                }
-              },
-              "required": [],
-              "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "books": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "name": {
-                        "type": "string"
-                      },
-                      "state": {
-                        "type": "string",
-                        "enum": [
-                          "ready",
-                          "conflict"
-                        ]
-                      },
-                      "holders": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "machine": {
-                              "type": "string"
-                            },
-                            "machineId": {
-                              "type": [
-                                "string",
-                                "null"
-                              ]
-                            },
-                            "total": {
-                              "type": "integer",
-                              "minimum": 0
-                            }
-                          },
-                          "required": [
-                            "machine",
-                            "machineId",
-                            "total"
-                          ],
-                          "additionalProperties": false
-                        }
-                      }
-                    },
-                    "required": [
-                      "name",
-                      "state",
-                      "holders"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "complete": {
-                  "type": "boolean",
-                  "description": "是否问遍了空间里的每台机器。"
-                },
-                "unavailable": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "machine": {
-                        "type": "string"
-                      },
-                      "machineId": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "machine",
-                      "machineId"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "next": {
-                  "type": "string",
-                  "description": "下一页的 cursor。"
-                }
-              },
-              "required": [
-                "books",
-                "complete",
-                "unavailable"
-              ],
-              "additionalProperties": false
-            },
-            "safe": true
-          },
-          "create": {
-            "description": "在本机建一本空的具名记忆。先问遍空间：已有同名本返回它的持有机（created 为 false，不覆盖）；有机器问不到报 discovery_incomplete，多台持有报 name_conflict。",
-            "input": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64,
-                  "description": "记忆本名：1–64 字节的小写 slug，如 company-knowledge。"
-                }
-              },
-              "required": [
-                "name"
-              ],
-              "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string"
-                },
-                "created": {
-                  "type": "boolean"
-                },
-                "machine": {
-                  "type": "string",
-                  "description": "持有它的机器名。"
-                },
-                "machineId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "total": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "name",
-                "created",
-                "machine",
-                "machineId",
-                "total"
-              ],
-              "additionalProperties": false
-            }
-          },
           "wake": {
-            "description": "读出记忆：近处逐条原文，远处折叠成摘要（#a-b 行是记忆 a 到 b 的摘要），总行数在预算内。省略 name 按工作区的 .coda/memory.json：没声明返回 declared 为 false；声明一本直接唤醒；声明多本返回 books，对 pending 的逐本带 name 与 wakeLines 再调。带 next 就原样传回续读到 awake 为 true；带 blocked 先按 nap 压缩再重调；带 nap 立刻压缩。只读。",
+            "description": "读出记忆：近处逐条原文，远处折叠成摘要（#a-b 行是记忆 a 到 b 的摘要），总行数在预算内。带 next 就原样传回续读到 awake 为 true；带 blocked 先按 nap 压缩再重调；带 nap 立刻压缩。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64,
-                  "description": "记忆本名；省略按工作区声明。"
-                },
                 "part": {
                   "type": "integer",
                   "minimum": 1,
@@ -307,7 +116,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 1000,
-                  "description": "行数预算；多本时照抄 books 的（多本省略 name 时总预算至少 8）。"
+                  "description": "行数预算，省略按设置；续页照抄 next。"
                 }
               },
               "required": [],
@@ -320,46 +129,6 @@
                   "type": "boolean",
                   "description": "是否已读完。"
                 },
-                "declared": {
-                  "type": "boolean",
-                  "description": "省略 name 时给出：工作区是否声明了记忆本。"
-                },
-                "books": {
-                  "type": "array",
-                  "description": "工作区声明了多本时给出：各本的预算分配。",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "name": {
-                        "type": "string"
-                      },
-                      "wakeLines": {
-                        "type": "integer",
-                        "minimum": 0
-                      },
-                      "state": {
-                        "type": "string",
-                        "enum": [
-                          "pending",
-                          "deferred"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "name",
-                      "wakeLines",
-                      "state"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "problems": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  },
-                  "description": "没有生效的声明文件与原因。"
-                },
                 "name": {
                   "type": "string"
                 },
@@ -368,10 +137,7 @@
                   "description": "持有它的机器名。"
                 },
                 "machineId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                  "type": "string"
                 },
                 "total": {
                   "type": "integer",
@@ -400,9 +166,6 @@
                   "type": "object",
                   "description": "还没读完时给出：原样传回再调一次。",
                   "properties": {
-                    "name": {
-                      "type": "string"
-                    },
                     "part": {
                       "type": "integer",
                       "minimum": 1
@@ -421,7 +184,6 @@
                     }
                   },
                   "required": [
-                    "name",
                     "part",
                     "snapshot",
                     "digest",
@@ -453,7 +215,7 @@
                 },
                 "nap": {
                   "type": "object",
-                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_book_nap 交回 block、summary。",
                   "properties": {
                     "name": {
                       "type": "string"
@@ -501,30 +263,24 @@
                 }
               },
               "required": [
-                "awake"
+                "awake",
+                "name",
+                "machine",
+                "machineId"
               ],
               "additionalProperties": false
             },
             "safe": true
           },
           "note": {
-            "description": "向记忆本追加一条，返回编号 id。text 一行，UTF-8 默认不超过 560 字节（约 186 个汉字），写有长期价值的发现或决定，末尾附仓内出处如 [docs/x.md]；只追加，不能改删。工作区只声明一本时可省略 name；已声明而空间里还没有的名字，普通写入的第一次 note 在本机建出；带 existing 的写入（如访客经宿主发起的）不建本，本机没有时须机主先在本机建好；别的名字须已存在。带 nap 时立刻压缩。",
+            "description": "向记忆本追加一条，返回编号 id。text 一行，UTF-8 默认不超过 560 字节（约 186 个汉字），写有长期价值的发现或决定，末尾附仓内出处如 [docs/x.md]；只追加，不能改删。带 nap 时立刻压缩。",
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64
-                },
                 "text": {
                   "type": "string",
                   "minLength": 1,
                   "description": "一行记忆的正文。"
-                },
-                "existing": {
-                  "type": "boolean",
-                  "description": "为 true 时只追加到本机已有的本：不问别台、不转发、不检查同名冲突（有冲突时记在本机那一份），本机没有就报 book_not_found，不新建。宿主对访客的 note 自动带上。"
                 }
               },
               "required": [
@@ -552,7 +308,7 @@
                 },
                 "nap": {
                   "type": "object",
-                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_book_nap 交回 block、summary。",
                   "properties": {
                     "name": {
                       "type": "string"
@@ -606,19 +362,14 @@
                 "total"
               ],
               "additionalProperties": false
-            }
+            },
+            "timeout": 60000
           },
           "nap": {
-            "description": "完成或查询压缩：记忆每凑满一块（2、4、8……条）要压成一行摘要。不带 block 与 summary 返回下一个待压缩的块，done 为 true 表示没有了；带上就写下这一块的摘要并返回下一个。name、block 照抄提示，summary 一行、不超过提示的 limit 字节，只留长期有价值的内容，不编造，按提示顺序压。",
+            "description": "完成或查询压缩：记忆每凑满一块（2、4、8……条）要压成一行摘要。不带 block 与 summary 返回下一个待压缩的块，done 为 true 表示没有了；带上就写下这一块的摘要并返回下一个。block 照抄提示，summary 一行、不超过提示的 limit 字节，只留长期有价值的内容，不编造，按提示顺序压。",
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64,
-                  "description": "照抄提示。"
-                },
                 "block": {
                   "type": "string",
                   "pattern": "^\\d+-\\d+$",
@@ -644,7 +395,7 @@
                 },
                 "nap": {
                   "type": "object",
-                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_book_nap 交回 block、summary。",
                   "properties": {
                     "name": {
                       "type": "string"
@@ -708,18 +459,14 @@
                 "done"
               ],
               "additionalProperties": false
-            }
+            },
+            "timeout": 60000
           },
           "recall": {
             "description": "用正则（JavaScript 语法，不区分大小写）搜记忆本的全部原文，对整行「#编号 日期 正文」匹配，返回最新的若干条，旧的在前；truncated 为 true 时收窄正则再查。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64
-                },
                 "pattern": {
                   "type": "string",
                   "minLength": 1,
@@ -775,11 +522,6 @@
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64
-                },
                 "block": {
                   "type": "string",
                   "pattern": "^\\d+-\\d+$",
@@ -814,15 +556,10 @@
             "safe": true
           },
           "forget": {
-            "description": "丢掉一个块及由它建出的上层摘要（压坏时用），再按返回的 nap 重新压缩；原始记忆一条不少。只能在持有机本机用。",
+            "description": "丢掉一个块及由它建出的上层摘要（压坏时用），再按返回的 nap 重新压缩；原始记忆一条不少。",
             "input": {
               "type": "object",
               "properties": {
-                "name": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-                  "maxLength": 64
-                },
                 "block": {
                   "type": "string",
                   "pattern": "^\\d+-\\d+$",
@@ -849,7 +586,7 @@
                 },
                 "nap": {
                   "type": "object",
-                  "description": "压缩提示：把 block 压成一行摘要，用 memory_engine_nap 交回 name、block、summary。",
+                  "description": "压缩提示：把 block 压成一行摘要，用 memory_book_nap 交回 block、summary。",
                   "properties": {
                     "name": {
                       "type": "string"
@@ -902,26 +639,14 @@
                 "from"
               ],
               "additionalProperties": false
-            }
-          }
-        },
-        "streams": {
-          "peer": {
-            "description": "各机研究记忆插件之间的私有通道，不开放给会话与好友：POST 一个 JSON 请求 { action, name?, input? }，按名查询（probe）、列本（list）与转发读写（wake、note、nap、recall、zoom），请求体上限 64 KiB，响应 no-store。",
-            "shape": "write",
-            "input": {
-              "type": "object",
-              "properties": {},
-              "additionalProperties": false
-            }
+            },
+            "timeout": 60000
           }
         },
         "capabilities": {
           "use": {
-            "title": "按名读写空间里的具名研究记忆",
+            "title": "读写空间里的研究记忆",
             "operations": [
-              "list",
-              "create",
               "wake",
               "note",
               "nap",
@@ -929,20 +654,117 @@
               "zoom",
               "forget"
             ],
-            "audiences": { "plugin": { "sessions": true } }
+            "audiences": {
+              "plugin": {
+                "sessions": true
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "memory/engine@3",
+        "title": "研究记忆节点",
+        "description": "一台装了研究记忆的机器，在它上面新建记忆本。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "machine": {
+              "type": "string",
+              "minLength": 1,
+              "title": "机器",
+              "description": "这台机器的名字。"
+            }
           },
-          "peer": {
-            "title": "研究记忆插件在各机之间按名查询与转发读写（只给本插件自己）",
-            "streams": [
-              "peer"
+          "required": [
+            "machine"
+          ],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": false
+        },
+        "resource": {
+          "columns": [
+            "machine"
+          ],
+          "symbol": "brain"
+        },
+        "operations": {
+          "create": {
+            "description": "在 target 那台机器上建一本空的具名记忆（省略 target 就是本机），返回它的记录地址 address，直接用作 memory_book_* 的 target。那台已有同名本就返回它，created 为 false，不覆盖。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "maxLength": 64,
+                  "description": "记忆本名：1–64 字节的小写 slug，如 company-knowledge。"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "created": {
+                  "type": "boolean"
+                },
+                "address": {
+                  "type": "string",
+                  "description": "这本记忆的记录地址 coda://…，用作 memory_book_* 的 target。"
+                },
+                "machine": {
+                  "type": "string",
+                  "description": "持有它的机器名。"
+                },
+                "machineId": {
+                  "type": "string"
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "name",
+                "created",
+                "address",
+                "machine",
+                "machineId",
+                "total"
+              ],
+              "additionalProperties": false
+            },
+            "timeout": 60000
+          }
+        },
+        "capabilities": {
+          "use": {
+            "title": "在一台机器上新建研究记忆",
+            "operations": [
+              "create"
             ],
-            "audiences": { "plugin": {} }
+            "audiences": {
+              "plugin": {
+                "sessions": true
+              }
+            }
           }
         }
       }
     ],
     "protocolImplementations": [
-      "memory/engine@2"
+      "memory/book@1",
+      "memory/engine@3"
     ],
     "skills": [
       "skills/research-memory"
@@ -953,7 +775,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 108
+    "coda": 117
   },
   "license": "MIT",
   "repository": {

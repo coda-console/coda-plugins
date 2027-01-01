@@ -1,95 +1,81 @@
 ---
 name: research-memory
-description: 具名研究记忆（OptMem）用法：开场说明要求唤醒时 wake 到 awake，用户指定读写某本具名记忆时按名 list、wake、note、recall、zoom，收到 nap 立刻压缩，摘要压坏用 forget 重建。只在这两种场合用，普通仓不主动调。
+description: 具名研究记忆（OptMem）用法：开场说明写了本环境选用的记忆时 wake 到 awake，用户指定读写某本记忆时按记录地址 wake、note、recall、zoom，收到 nap 立刻压缩，摘要压坏用 forget 重建。只在这两种场合用，没有开场说明时不主动调。
 ---
 
 # 研究记忆
 
 一本**具名记忆**是一份只追加的定宽日志（`LOG.txt`）加一棵按 2 的幂分层的摘要树（`TREE/`），存在**持有它的那台机器**的插件状态目录里，不随仓库提交、没有备份。`wake` 读出「近处逐条原文、远处一行摘要」的全景，总行数落在预算内（预算极小时可能超出几行）。摘要由**你**来写：插件不调用模型，没有后台任务。
 
-名字是 1–64 字节的小写 slug（如 `company-knowledge`），全空间唯一。插件按名字找到持有这本记忆的机器。
-
-宿主沿本机会话和运行的权限父链判定能否调用，再检查工具许可与环境限制。重启或混批唤醒不改变归属。定时和事件自动运行归本机机主。访客会话能否使用以宿主答复为准：有的宿主一律拒绝访客，有的只放行访客读写所在目录声明的记忆本，不能列本、新建或丢弃摘要。访客事件派生的会话不能调用。
-
-**仅当记忆工具返回 `forbidden` 且提示「只接受本机机主会话的调用」时，立即跳过本轮研究记忆，不重试、不换方式读取，直接继续正常任务。**
-
-收到其他 `forbidden`（如「访客只能读写所在目录声明的记忆本」）时，按提示改用列出的本名或放弃这一步，不原样重试。
-
-其他错误按提示处理或转告用户。跨机调用 `forget` 也会返回 `forbidden`，请告诉用户只能在持有机本机使用，并指出消息中的持有机。若宿主暂时无法确认本机机器身份（`service_unavailable`），可稍后重试。
+每本记忆是一条 `memory/book@1` 记录，地址是 `coda://memory-1book-21/<UUID>`。在哪台机器上都用同一个地址读写，Coda 会送到持有它的那台。
 
 ## 什么时候用
 
 只在两种场合用，别的时候不主动调：
 
-1. **开场要求唤醒**：会话开场说明写着「当前工作区声明了研究记忆」（仓里的 `.coda/memory.json` 声明了名字）。没有这段说明的仓不用记忆。
-2. **用户指定**：用户让你读或写某本具名记忆（给了名字，或让你先 `memory_engine_list` 找）。
+1. **开场要求唤醒**：会话开场说明写着「这个环境选用了研究记忆」，并给出地址。没有这段说明就不用记忆。
+2. **用户指定**：用户让你读或写某本记忆，给了地址或名字。
 
 ## 红线
 
-- **子 Agent 红线**：主会话派出的子会话、子 Agent **不得写记忆**，不调用 `memory_engine_note`、`memory_engine_nap`、`memory_engine_forget`。子 Agent 想留下的发现，写进给主会话的汇报里，由主会话决定记不记。
-- **不建无主的本**：名字不在当前工作区声明里时，不要靠 `note` 新建；用户要新本就用 `memory_engine_create`。
+- **子 Agent 红线**：主会话派出的子会话、子 Agent **不得写记忆**，不调用 `memory_book_note`、`memory_book_nap`、`memory_book_forget`。子 Agent 想留下的发现，写进给主会话的汇报里，由主会话决定记不记。
+- **不自己建本**：用户要新本才调 `memory_engine_create`。
+
+## 指到哪一本：target
+
+- `memory_book_*` **每次都带 `target`**，写开场说明给的地址。续读、压缩也要带。
+- 用户只给了名字时，用 `coda resources list memory-1book-21` 列出空间里的记忆本，找到地址再用。不同机器上可以有同名的本，分不清就问用户用哪一本。
+- 用户要新建时，调 `memory_engine_create`，给 `name`（1–64 字节的小写 slug，如 `company-knowledge`）。省略 `target` 就建在本机。返回的 `address` 就是之后的 `target`；`created` 为 `false` 表示那台已有同名本，直接用它。
+- 要让以后的会话一开场就用某本，请用户在「设置 › 环境」的研究记忆里选它（设置 `memory.book`）。
 
 ## 开场：唤醒
 
-调 `memory_engine_wake`，**省略 `name`**，插件按工作区的声明处理：
+调 `memory_book_wake`，读到 `awake` 为 `true`：
 
-1. `declared` 为 `false`：这个工作区没有声明记忆，什么都不用做。
-2. 声明了一本：直接返回那一本的结果（带 `name`）。
-3. 声明了多本：返回 `books`，每本有 `name`、`wakeLines`、`state`。对 `state` 为 `pending` 的逐本调 `memory_engine_wake`，带上它的 `name` 与 `wakeLines`；`deferred` 的这次预算放不下，需要时再单独唤醒。
-
-每一本都读到 `awake` 为 `true`：
-
-- 带 `next` 时把整个 `next` 对象（含 `name`、`part`、`snapshot`、`digest`、`wakeLines`）原样作为下一次 `wake` 的参数。提示翻页期间记忆有变时，只带 `name` 重新 `wake`。
-- 带 `blocked` 时某一块还没压缩：先按结果里的 `nap` 用 `memory_engine_nap` 逐块压完，再重新 `wake` 这一本。
+- 带 `next` 时把整个 `next` 对象（含 `part`、`snapshot`、`digest`、`wakeLines`）连同同一个 `target` 作为下一次 `wake` 的参数。提示翻页期间记忆有变时，只带 `target` 重新 `wake`。
+- 带 `blocked` 时某一块还没压缩：先按结果里的 `nap` 用 `memory_book_nap` 逐块压完，再重新 `wake`。
 - 最后一片可能带 `nap`，收到就立刻压缩（见下）。
-- 结果带 `problems` 时，有声明文件没生效（写着相对路径与原因）：转告用户。
 
 读到的行里，`#12 2026-11-29 …` 是第 12 条记忆的原文，`#16-31 …` 是第 16 到 31 条的一行摘要。
 
 ## 记：note
 
-工作中有持久价值的新发现或决定，调 `memory_engine_note` 记下一条：
+工作中有持久价值的新发现或决定，调 `memory_book_note` 记下一条：
 
-- **带上 `name`**：工作区只声明了一本时可省略；声明了多本或没有声明时必须带。
 - **单行精炼**：一行文本，不含换行，不超过 **560 字节**（约 186 个汉字）；太长就精简，不要拆成半截话。
 - **附仓内出处**：末尾写在哪份文件里得到或能查到，如 `[docs/design.md]`。
 - **只记长期有用的**：结论、取舍的理由、踩过的坑、已排除的方案；不记过程流水、临时状态、能从代码里直接读出的东西。
 - **写入时机**：只记已经在默认分支上、或本次改动确定会合入默认分支的结论；对应改动后来放弃了，就追加一条更正。
 - 记忆只追加，不能改、不能删。写错了，在后面再记一条更正。
-- 名字已在工作区声明、空间里还没有这本时，第一条 `note` 在本机建出它；别的名字须已存在，否则报 `book_not_found`（先 `memory_engine_list` 核对名字，用户要新本再 `memory_engine_create`）。访客会话的 `note` 只追加到本机已有的本，本机没有这本时报 `book_not_found`，请用户让机主先在本机建好。
 
 ## 压缩：nap
 
-记忆每凑满一块（2 条、4 条、8 条……），就要把这一块压成一行摘要。任何结果里带 `nap` 提示时，**立刻**调 `memory_engine_nap` 完成它，再做别的事：
+记忆每凑满一块（2 条、4 条、8 条……），就要把这一块压成一行摘要。任何结果里带 `nap` 提示时，**立刻**调 `memory_book_nap` 完成它，再做别的事：
 
 1. 读提示里的 `source`、`text`、`limit`：`size ≤ 16` 的块 `source` 是 `raw`，`text` 是原始记忆，每条一行；更大的块 `source` 是 `summaries`，`text` 是左右两半的摘要，共两行。
 2. 写出一行能代表这一段的摘要：只保留有长期价值的结论、决定与出处，不要编造，不超过 `limit` 个 UTF-8 字节。
-3. 调 `memory_engine_nap`，只传三项：提示里的 `name`、`block`（照抄，如 `0-1`、`16-31`）和你写的 `summary`；不要把整个提示传回。
+3. 调 `memory_book_nap`，带上同一个 `target`，只传两项：提示里的 `block`（照抄，如 `0-1`、`16-31`）和你写的 `summary`；不要把整个提示传回。
 4. 返回里带下一条 `nap` 就接着压，直到 `done` 为 `true`。块必须按提示的顺序压，压错块会被拒绝并告知正确的块。
-5. 也可以只带 `name` 调 `memory_engine_nap` 查询下一个待压缩的块。
+5. 也可以只带 `target` 调 `memory_book_nap` 查询下一个待压缩的块。
 
 `status` 为 `already_settled`（早已压好）或 `raced`（被别的会话抢先）都不是错，什么也没改，继续下一块即可。
 
-## 查：list、recall 与 zoom
+## 查：recall 与 zoom
 
-- `memory_engine_list`：列出全空间的具名记忆本与持有机；`complete` 为 `false` 时有机器没问到，`next` 作为 `cursor` 翻页。
-- `memory_engine_recall`：用正则（JavaScript 语法，不区分大小写）搜一本的全部原文，对整行 `#编号 日期 正文` 匹配，返回最新的若干条。`truncated` 为 `true` 时把正则收窄再查。
-- `memory_engine_zoom`：`block` 写 `wake` 里摘要行开头的范围（如 `16-31`），展开成左右两半，逐层下钻直到原文；核对摘要有没有失真就用它。
+- `memory_book_recall`：用正则（JavaScript 语法，不区分大小写）搜一本的全部原文，对整行 `#编号 日期 正文` 匹配，返回最新的若干条。`truncated` 为 `true` 时把正则收窄再查。
+- `memory_book_zoom`：`block` 写 `wake` 里摘要行开头的范围（如 `16-31`），展开成左右两半，逐层下钻直到原文；核对摘要有没有失真就用它。
 
 ## 修：forget
 
-摘要压坏了，用 `memory_engine_forget` 丢掉那一块的摘要；由它建出来的所有上层摘要也会一并丢掉，**原始记忆一条不少**。丢完按返回的 `nap` 用 `memory_engine_nap` 重建。`forget` 只能在持有那本的机器上用。
+摘要压坏了，用 `memory_book_forget` 丢掉那一块的摘要；由它建出来的所有上层摘要也会一并丢掉，**原始记忆一条不少**。丢完按返回的 `nap` 用 `memory_book_nap` 重建。
 
-## 几种状态
+## 出错时
 
-都没有读写、没有另建副本，把消息转告用户：
-
-- `name_conflict`：同名本在多台机器上各有一本。请用户选定继续用的那台，在其余每台的插件设置 `memory.disabledNames` 里加上这个名字（文件不删），之后重试即收敛。不要自己挑一本接着写。
-- `holder_offline`：持有那本的机器此刻连不上，等它上线再试。写入报这个错（`effects` 为 `unknown`）时是否生效未知：上线后先 `wake` 或 `recall` 核对，再决定要不要重记。
-- `discovery_incomplete`：还有机器没问到，不能确认那本在哪、有没有，稍后重试。
-- `name_disabled`：本机停用了这个名字、空间里又没有别的；告诉用户从 `memory.disabledNames` 删掉即恢复。
-- `name_required`：工作区声明了多本或没有声明，调用要带 `name`。
-- `recall_too_costly`：别台持有的本上正则在预算内没匹配完，收窄或简化它。
+- `forbidden`：访客不能用研究记忆。跳过它，不重试、不换方式读取，继续正常任务。
+- 写操作报错时看 `effects`：`none` 是没写；`some` 是已写下一部分，消息里写明了，不要重做；`unknown` 是不知道写没写（多半是持有机离线或超时），先用 `wake` 或 `recall` 核对，再决定要不要重记。
+- `book_not_found`：那本的目录不在了，告诉用户。
+- `recall_too_costly`：正则在时限内没匹配完，收窄或简化它。
+- 其他错误按提示处理或转告用户，不要为此另建一本。
 
 ## 不能手工编辑
 
