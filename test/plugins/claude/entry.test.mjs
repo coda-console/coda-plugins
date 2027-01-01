@@ -1127,6 +1127,42 @@ test('a turn stopped takes the pictures not taken yet with it, and none are sent
   assert.equal(c.query.received.filter(pictured).length, 1);
 });
 
+test('an answer with pictures is given once Claude Code has queued them: a stop meanwhile stops it, and it waits two seconds at most', async t => {
+  const { c, prompt } = await askingTurn(t);
+  const answering = async () => {
+    const { request, answered } = await asks(c), asked = { given: null };
+    asked.answered = answered.then(result => (asked.given = result));
+    const sent = c.query.received.filter(pictured).length;
+    c.answer(request.id, accepted(added('', picture)));
+    await until(() => c.query.received.filter(pictured).length > sent);
+    return asked;
+  };
+  // Claude Code is still at the pictures: the answer is not given, and is once they are queued.
+  let release = c.query.slowPictures();
+  const slow = await answering();
+  await delay(100);
+  assert.equal(slow.given, null, 'not given while the pictures are being processed');
+  release();
+  assert.equal((await slow.answered).behavior, 'allow');
+  assert.equal(c.query.inbox.filter(pictured).length, 1, 'queued by the time the answer is given');
+  // Nothing says they are queued: given all the same, after two seconds.
+  release = c.query.slowPictures();
+  const since = performance.now(), unsaid = await answering();
+  assert.equal((await unsaid.answered).behavior, 'allow');
+  assert.ok(performance.now() - since >= 1900, 'waited for, but not for ever');
+  release();
+  await until(() => c.query.inbox.filter(pictured).length === 2);
+  // Stopped while waiting: the wait ends there, and the answer is not given.
+  release = c.query.slowPictures();
+  const stopped = await answering(), at = performance.now();
+  c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+  assert.deepEqual(await stopped.answered, { behavior: 'deny', message: '问答已失效' });
+  assert.ok(performance.now() - at < 1500, 'at once');
+  release();
+  await writeFile(join(c.cwd, '.finish-tool'), '');
+  assert.deepEqual((await prompt).result, { stopReason: 'cancelled' });
+});
+
 test('asked in a turn of Claude\'s own, the pictures go into it; a stop drops those not taken and the next prompt is not held by them', async t => {
   const c = await setup(t); await c.open();
   const end = c.query.own();

@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
+import { randomFillSync } from 'node:crypto';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
@@ -86,8 +88,26 @@ test('native questions accept or cancel through Coda, and a denied command stays
 
 // The note of a question and the pictures sent beside its answer, by the locked CLI: both in the request that brings the
 // answer, and the turn's result names the message, so the prompt ends with that turn.
-test('native: text and a picture added to an answer reach the model in the one request that brings the answer', { timeout: 120_000 }, async t => {
-  const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+// A PNG of noise, which stays about the size of its pixels: in base64.
+function noise(width, height) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]), framed = Buffer.alloc(body.length + 8);
+    framed.writeUInt32BE(data.length, 0); body.copy(framed, 4); framed.writeUInt32BE(crc32(body), body.length + 4);
+    return framed;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+  const rows = randomFillSync(Buffer.alloc((width * 3 + 1) * height));
+  for (let y = 0; y < height; y++) rows[y * (width * 3 + 1)] = 0;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]).toString('base64');
+}
+
+// A picture over a megabyte takes the CLI long enough to process that an answer written ahead of it would go without it.
+for (const [size, picture] of [
+  ['a small', () => 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='],
+  ['a large', () => noise(700, 700)],
+]) test(`native: text and ${size} picture added to an answer reach the model in the one request that brings the answer`, { timeout: 120_000 }, async t => {
+  const data = picture();
   const requests = [], updates = [];
   let asked = false;
   const { session } = await nativeSession(t, { permissions: {}, reply: (last, result, payload) => {
@@ -97,7 +117,7 @@ test('native: text and a picture added to an answer reach the model in the one r
     return { type: 'tool_use', id: 'tool-ask', name: 'AskUserQuestion', input: { questions: [{ question: 'Continue?', header: 'Choice',
       multiSelect: false, options: [{ label: 'Yes', description: 'Continue' }, { label: 'No', description: 'Stop' }] }] } };
   }, card: () => ({ action: 'accept', content: { q0: 'Yes' }, _meta: { coda: { supplement: [
-    { type: 'text', text: 'supplement-note-marker' }, { type: 'image', mimeType: 'image/png', data: PIXEL }] } } }) });
+    { type: 'text', text: 'supplement-note-marker' }, { type: 'image', mimeType: 'image/png', data }] } } }) });
   session.client.notify = async (method, params) => { updates.push({ method, params }); };
   const { stopReason } = await session.prompt({ prompt: [{ type: 'text', text: 'Ask me' }] });
   assert.equal(stopReason, 'end_turn');
@@ -106,7 +126,10 @@ test('native: text and a picture added to an answer reach the model in the one r
   const blocks = turn[1].messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
   const results = blocks.filter(block => block.type === 'tool_result');
   assert.match(JSON.stringify(results), /supplement-note-marker/);
-  assert.ok(JSON.stringify(turn[1].messages).includes(PIXEL), 'the picture is in the same request');
+  const sent = blocks.find(block => block.type === 'image')?.source.data;
+  assert.ok(sent, 'the picture is in the same request');
+  // The CLI sends a large one re-encoded.
+  if (data.length < 1000) assert.equal(sent, data);
   assert.equal(session.steering.size, 0, 'the result named the message');
   assert.equal(updates.some(({ params }) => params.update?.sessionUpdate === 'user_message_chunk'), false);
   assert.equal(updates.some(({ method }) => method === '_coda/wait'), false, 'no turn of Claude\'s own');

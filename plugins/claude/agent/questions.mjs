@@ -41,10 +41,12 @@ export function questionForm({ sessionId, toolCallId, input, attach }) {
       return [q.question, Array.isArray(value) ? value.map(pick).join(', ') : pick(value)];
     }));
     const { note, images } = supplement(response), last = questions.at(-1)?.question;
-    if (images.length) attach?.(images);
+    const sent = images.length ? attach?.(images) : undefined;
     const annotations = note && last !== undefined ? { ...input.annotations, [last]: { ...input.annotations?.[last],
       notes: questions.length > 1 ? `对整张卡的补充（不只这一题）：${note}` : note } } : null;
-    return { behavior: 'allow', updatedInput: { ...input, answers, ...(annotations && { annotations }) } };
+    const result = { behavior: 'allow', updatedInput: { ...input, answers, ...(annotations && { annotations }) } };
+    // With pictures sent, the answer is given once they can be in the same request (attach).
+    return sent ? sent.then(() => result) : result;
   };
   return { params, answer };
 }

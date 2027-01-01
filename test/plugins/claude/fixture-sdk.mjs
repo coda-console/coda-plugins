@@ -26,13 +26,24 @@ export function fixtureSdk(argv = []) {
       // that comes while one runs is taken into it at its next tool round (fold), as Claude Code does; else it runs after it.
       // A turn of Claude Code's own (own) takes in at its tool rounds whatever is queued, marked `next` or not.
       this.inbox = []; this.received = [];
-      void (async () => { for await (const m of prompt) { if (this.closed) break; this.received.push(m); this.inbox.push(m); this.arrived?.(); } })();
+      // A message with pictures is queued once processed, which a test can hold back (slowPictures), and said so, as Claude Code
+      // says of what it queues (command_lifecycle); what was written behind it waits its turn, as on its input.
+      void (async () => { for await (const m of prompt) {
+        if (this.closed) break;
+        const pictured = Array.isArray(m.message.content) && m.message.content.some(block => block.type === 'image');
+        this.received.push(m);
+        if (pictured) await this.slow;
+        this.inbox.push(m); this.arrived?.();
+        if (pictured) this.emit({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'queued' });
+      } })();
       void (async () => { while (!this.closed) { const m = this.paused ? undefined : this.inbox.shift(); if (m) await this.respond(m); else await new Promise(r => { this.arrived = r; }); } })();
     }
     persist() { writeFileSync(path(this.options.cwd, this.id), JSON.stringify(this.entries)); }
     emit(message) { this.queue.push({ session_id: this.id, uuid: randomUUID(), ...message }); this.wake?.(); }
     // What is given is not taken until the test lets it (the function returned), as while a turn of Claude Code's own goes on.
     pause() { this.paused = true; return () => { this.paused = false; this.arrived?.(); }; }
+    // Messages with pictures are read and not queued until the test lets them (the function returned), as while they are processed.
+    slowPictures() { let release; this.slow = new Promise(r => { release = r; }); return () => { this.slow = null; release(); }; }
     // What it says from now on is not read until the test lets it (the function returned): said, as the entry has not read it yet.
     hold() { let release; const held = new Promise(r => { release = r; }); this.queue.push(() => held); this.wake?.(); return release; }
     system(subtype, payload = {}) { this.emit({ type: 'system', subtype, ...payload }); }
