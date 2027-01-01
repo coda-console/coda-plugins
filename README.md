@@ -274,11 +274,16 @@ Codex 把每次调用报成一条 `delivery: "async"` 的完整 Agent 消息、�
 - **这一轮**：卡片都有结果之前，Coda 的这一轮一直在进行，codex-acp 那次 `session/prompt` 的答复先不转给 Coda。
   回答作为用户消息交给 Codex，每题一行：「回答你的提问「<问题>」：<答案>」；用户取消或卡片被撤回，就说「用户没有回答「<问题>」」。
   宿主当场拒绝这张表单（回 `decline`，`_meta.coda.reason` 是非空文字，协议「宿主当场拒绝表单」）时，交给 Codex 的就是这段文字原文，只一条，不再逐题写；不带 reason 的 `decline` 照旧。
-  `item/tool/requestUserInput`（同步提问）由 codex-acp 处理，拒绝时它只回 `{ answers: {} }`，插件够不到这段文字，所以同步提问的拒绝还是没有 reason。
+  用户随答案补充的说明和图片（表单声明 `_meta.coda.supplement: { "images": true }`）接在这段文字后面，同一条消息；模型不收图片时去掉图片重发。
   codex-acp 那次 prompt 还在跑时经插话（`idleBehavior: "promptRequired"`）加进去；回 `promptRequired` 或已经跑完，入口自己向 codex-acp 发 `session/prompt`，
   它的输出照常算在 Coda 的这一轮里，最后一次答复才结束这一轮。
 - **等卡片时**：停止会话撤回没答的卡片（`$/cancel_request`），把取消转给 codex-acp，这一轮按取消结束；
   Codex 已停下时收到的插话作为下一次 `session/prompt` 跑、回 `injected`，仍算这一轮，卡片保留。
+- **同步提问**（`request_user_input`，计划模式里用；`item/tool/requestUserInput`）：表单由 codex-acp 自己发，插件在它和 Coda 之间改写成与上面同样的样子
+  （标题、补充说明声明、按 Codex 问的先后编号的字段 `q{i}` 与 `q{i}_other`、「其他（写在下面）」），去掉 codex-acp 加的 `None of the above` 选项和 `Additional answer or note` 字段；
+  答案再改回 codex-acp 的字段，Codex 收到的和在它自己的终端里答的一样（选自填是 `None of the above` 加 `user_note: <文字>`）。
+  补充说明和不答的原因都作为 `user_note: …` 放在最后一题的答案里。图片先经插话进到这一轮，插话有了结果才放行答案，所以两者在同一次模型请求里；
+  模型不收图片时只少了图片。等卡片时停止，扣着的答案按取消处理。Codex 给 MCP 工具审批用的同名请求不改。
 
 ### Codex 没适配的东西
 

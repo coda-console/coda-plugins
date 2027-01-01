@@ -6,7 +6,6 @@
  "test/plugins/antigravity/entry.test.mjs": 6.9,
  "test/plugins/antigravity/exit.test.mjs": 1.2,
  "test/plugins/antigravity/friend-runtime.test.mjs": 3.4,
- "test/plugins/antigravity/go-on.test.mjs": 10.3,
  "test/plugins/antigravity/packaged-entry.test.mjs": 33.7,
  "test/plugins/antigravity/probe.test.mjs": 15.0,
  "test/plugins/antigravity/resources.test.mjs": 5.1,

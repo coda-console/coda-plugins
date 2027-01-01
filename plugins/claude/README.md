@@ -286,6 +286,15 @@ SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，
 会话已结束后再来的 `session/prompt` 当场拒绝，错误文字是 `Claude 会话未在运行：<原因>`，标 `session_ended`、`input: "not_accepted"`（输入没有进原生会话，Coda 整条重发）。
 换模型服务时重启查询失败、输入还没交给新查询的，同样是 `session_ended` + `not_accepted`；失败本身已带别的类别（如额度、服务）的保留原类别，类别允许 `input` 时补上 `not_accepted`（`auth_required` 不带 `input`，原样保留）。换用另一份登录时令牌读不了，会话并没有结束：输入以 `auth_required`（`login: "Anthropic OAuth"`）拒绝，原来的 CLI 留着，下一条输入再读一次。设置项请求（`session/set_config_option`）只带原因，不带标记。
 
+## 提问的补充说明与附件（1.43.0 起）
+
+提问表单带 `_meta.coda.supplement: { "images": true }`，答案之外还能收一段文字和图片（Coda 放在表单结果的 `_meta.coda.supplement`，ACP 内容块）。本机和出借一样。
+
+- **文字**（含 Coda 列出的文件路径）写进最后一题的 `annotations[题目].notes`，Claude Code 把它和答案一起写进工具结果。一张卡有多题时前面注明「对整张卡的补充（不只这一题）」。
+- **图片**作为一条 `priority: "next"` 的用户消息插进正在进行的这一轮，两者在同一次模型请求里到达。为此有图片时答案要等 Claude Code 报告收到了那条消息（`command_lifecycle`）才交，最多等 2 秒，超时照交；等的时候停止这一轮，按停止处理。没有图片时不等。它和插话一起记账：这一轮的结果认下它之后才结束，停止这一轮时没被取走的一起丢掉。Coda 的时间线里不多出用户消息。Messages API 不收的格式（JPEG、PNG、GIF、WebP 之外）和没有数据的图片块跳过，路径仍在文字里。
+- 子 Agent 的提问只声明 `{}`：用户消息只能进主线程，图片以路径给它。
+- **选项的图片**：选项的 `preview` 里有本机图片（`![说明](/绝对路径)`）、`label` 和 `description` 里没有时，第一张接在这一项的说明后面，卡片把它画成这一项的图片；`preview` 的其它文字和网页图片不显示。交回的值仍是原来的 `label`。
+
 ## 提问被拒绝
 
 Claude 的提问（AskUserQuestion）是一张表单，回包不是 `accept` 就回给 Claude `deny`。宿主当场拒绝表单（回 `decline`，`_meta.coda.reason` 是非空文字，协议「宿主当场拒绝表单」）时，`deny.message` 就是这段文字原文；
