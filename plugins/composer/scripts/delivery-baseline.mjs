@@ -1,4 +1,4 @@
-// 会话的多仓改动清单（session-environment-changes）：校验、认成员、在本机找它的工作树。
+// 会话的多仓改动清单（session-environment-changes）：校验、认成员、在本机找它的工作树。composer 与 canon 两份逐字节相同。
 // 两种会话并存，各收各的清单，不互相换算：v1 是按目录开的多仓工作树（checkoutId，成员按目录与项目认，没有仓实例），v2 是环境的工作区（workspaceId，成员按仓实例认）。
 // 环境的冻结提交属于工作区。交付只在首次扫描时确认哪些差异已经进过目标分支。
 import { execFileSync } from 'node:child_process';
