@@ -4,6 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { BOOK_OPERATIONS } from '../../../plugins/memory/lib/definitions.mjs';
 import { memoryRel } from '../../../plugins/memory/lib/queue.mjs';
 import * as service from '../../../plugins/memory/lib/service.mjs';
@@ -102,6 +103,16 @@ test('没有 principal 的别台调用走通全部操作：结果带 name，next
   await a.host.setSettings({ 'memory.wakeLines': 12 });
   assert.equal((await a.call(target, 'wake', {}, local)).wakeLines, 12);
   await assert.rejects(a.call(target, 'note', { text: 'x', name: 'notes' }), { code: 'invalid_input' });
+});
+
+test('recall 的匹配时限只管别台来的调用，本机会话的不受限', async t => {
+  const a = await machine(t, ['notes']), limited = t.mock.method(vm.Script.prototype, 'runInContext');
+  await a.call(address('notes'), 'note', { text: '一条' }, local);
+  for (const [caller, times] of [[local, 0], [remote, 1]]) {
+    limited.mock.resetCalls();
+    assert.equal((await a.call(address('notes'), 'recall', { pattern: '一条' }, caller)).matches, 1);
+    assert.equal(limited.mock.callCount(), times);
+  }
 });
 
 test('访客和别的插件调两种记录的每个操作都被拒，不碰盘；会话直接调照常放行', async t => {

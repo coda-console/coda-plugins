@@ -17,7 +17,7 @@
 //   memory_dir_outside  记忆目录经符号链接指到了状态目录之外
 //   target_exists       认领旧库时目标记忆本已存在：不覆盖
 //   source_missing      认领旧库时源目录没有 LOG.txt
-//   recall_too_costly   recall 的正则在时限内没匹配完，已中止
+//   recall_too_costly   别台来的 recall，正则在时限内没匹配完，已中止
 //   recall_cancelled    recall 被取消
 //   lock_timeout        等记忆本的锁超时
 

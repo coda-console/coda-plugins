@@ -36,7 +36,7 @@ export async function activate(coda) {
   const handle = (kind, operation, run) => coda.handle(kind, operation, async (input, ctx) => {
     if (ctx.caller?.plugin || ctx.caller?.principal?.owner === false) throw coda.error('forbidden', '研究记忆只给机主的会话直接用，访客和别的插件不能读写', { effects: 'none' });
     if (!machine.id) throw coda.error('service_unavailable', '还没读到本机的机器记录，稍后再试', { effects: 'none' });
-    try { return await run(input, { stateDir, settings: readSettings(await coda.settings.get()), holder: machine.id, signal: ctx.signal }, ctx); } catch (failure) {
+    try { return await run(input, { stateDir, settings: readSettings(await coda.settings.get()), holder: machine.id, remote: ctx.caller?.machine !== machine.id, signal: ctx.signal }, ctx); } catch (failure) {
       // 业务错误码原样交给调用方：改动生效前失败是 none，已写下一部分（消息里说明了）是 some。
       if (failure.effects || !/^[a-z_]+$/.test(failure.code ?? '')) throw failure;
       throw coda.error(failure.code, failure.message, { effects: failure.written ? 'some' : 'none' });

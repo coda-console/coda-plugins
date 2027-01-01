@@ -6,7 +6,8 @@
 //   · create、note、nap（带参数）、forget、claim 是写操作：从打开记忆目录、取条数、算下一个待压缩块、比对，到调用 store.mjs 的写函数，
 //     整体在同一把记忆本锁里，凭证原样传给写函数（I7）。
 //   · 记忆本以 LOG.txt 存在为准：不存在时各操作报 book_not_found，只有 create 会建出它。
-//   · recall 在 vm 里分批匹配，累计匹配时间受 regexMs（单调时钟）限制、每批之间看 signal：灾难性回溯的正则会被中止，不拖住插件宿主。
+//   · 别台来的（ctx.remote）recall 在 vm 里分批匹配，累计匹配时间受 regexMs（单调时钟）限制、每批之间看 signal：
+//     灾难性回溯的正则会被中止，不拖住持有机。本机的没有时限。
 //   · 插件自己从不调用模型，也没有后台任务：摘要由宿主会话里的 Agent 写，这里只把要压缩的原文或两半摘要交出去（NapPrompt）。
 //   · 写操作在磁盘改动已经生效之后才发现的问题（组装下一条压缩提示时读到坏的摘要或坏的日志记录）照常抛出，
 //     但消息必须先说清已经生效的部分（note 以「已记为 #<id>，不要重记」开头），免得调用方把同一件事再做一遍。
@@ -32,9 +33,9 @@ import { checkStore, copyStore, logAppend, logCount, logExists, logPrepare, logS
  *   stateDir  插件状态目录，记忆（memories/<名字>/）与锁（locks/<名字>/）都在它下面
  *   settings  settings.mjs 的 readSettings 的结果；这里用 wakeLines
  *   holder    持有机（本机）的机器 ID：wake 的分页 digest 绑定它，换了持有机的续页会被拒绝
- *   signal    recall 的匹配看它取消；regexMs（毫秒，累计）与 clock（缺省 performance.now）只为测试里改时限
+ *   remote    调用来自别台：recall 的匹配受 regexMs（毫秒，累计）与 signal 约束，clock（缺省 performance.now）测这段时间
  *   now       取日期用的时刻，缺省为调用时的 new Date()；测试用它固定日期
- * @typedef {{name: string, stateDir: string, settings: {wakeLines: number}, holder?: string, now?: Date, regexMs?: number, clock?: () => number, signal?: AbortSignal}} Context
+ * @typedef {{name: string, stateDir: string, settings: {wakeLines: number}, holder?: string, now?: Date, remote?: boolean, regexMs?: number, clock?: () => number, signal?: AbortSignal}} Context
  */
 
 /**
@@ -352,9 +353,13 @@ export async function nap(ctx, { block, summary } = {}) {
   });
 }
 
-// 命中正则的行，旧到新。把行分批交给 vm 匹配：超出总预算（ctx.regexMs）就中止，批与批之间看 ctx.signal，
-// 取消或超时以 recall_cancelled、recall_too_costly 结束，插件宿主里别的调用不受影响。
+// 命中正则的行，旧到新。本机的逐行直接匹配；别台来的把行分批交给 vm 匹配：超出总预算（ctx.regexMs）就中止，
+// 批与批之间看 ctx.signal，取消或超时以 recall_cancelled、recall_too_costly 结束，持有机上别的调用不受影响。
 async function* matchingLines(ctx, regex, entries) {
+  if (!ctx.remote) {
+    for await (const entry of entries) if (regex.test(logLine(entry))) yield logLine(entry);
+    return;
+  }
   const sandbox = vm.createContext({ regex, batch: [], hits: [] }), script = new vm.Script('hits = batch.filter(line => regex.test(line))');
   const clock = ctx.clock ?? (() => performance.now());
   let left = ctx.regexMs ?? RECALL_REGEX_MS; // 累计的匹配时间（单调时钟），读日志的时间不算；用完就停，后面的批不再给时间
@@ -392,8 +397,8 @@ async function* matchingLines(ctx, regex, entries) {
  * @throws invalid_argument  pattern 不是非空字符串、超过 PATTERN_MAX 个字符（按 Unicode 码点计，与清单的 maxLength 同口径）、
  *                           不是合法的正则；limit 不是 1 … RECALL_LIMIT_MAX 的整数
  * @throws book_not_found    没有这本记忆
- * @throws recall_too_costly  正则的累计匹配时间用完
- * @throws recall_cancelled   调用被取消
+ * @throws recall_too_costly  别台来的调用，正则的累计匹配时间用完
+ * @throws recall_cancelled   别台来的调用被取消
  */
 export async function recall(ctx, { pattern, limit } = {}) {
   checkFields(arguments[1], 'pattern', 'limit');

@@ -600,12 +600,15 @@ test('bookNames 列出本机已建的本：跳过没有 LOG.txt 的目录与不�
   await assert.rejects(wake({ ...w.ctx, name: 'broken' }), { code: 'config_invalid' });
 });
 
-test('recall 的灾难性回溯以 recall_too_costly 中止，取消以 recall_cancelled 结束', async t => {
-  const w = workspace(t);
+test('别台来的 recall：灾难性回溯以 recall_too_costly 中止，取消以 recall_cancelled 结束；本机的没有时限', async t => {
+  const w = workspace(t), remote = { ...w.ctx, remote: true };
   seed(w, 40, () => `${'a'.repeat(28)}!`);
-  await assert.rejects(recall({ ...w.ctx, regexMs: 50 }, { pattern: '(a+)+$' }), { code: 'recall_too_costly' });
-  await assert.rejects(recall({ ...w.ctx, signal: AbortSignal.abort() }, { pattern: 'a' }), { code: 'recall_cancelled' });
-  assert.equal((await recall(w.ctx, { pattern: '^#0 ' })).matches, 1);
+  await assert.rejects(recall({ ...remote, regexMs: 50 }, { pattern: '(a+)+$' }), { code: 'recall_too_costly' });
+  await assert.rejects(recall({ ...remote, signal: AbortSignal.abort() }, { pattern: 'a' }), { code: 'recall_cancelled' });
+  assert.equal((await recall(remote, { pattern: '^#0 ' })).matches, 1);
+  // 时限为 0：别台来的一批都不给，本机的照样查完。
+  await assert.rejects(recall({ ...remote, regexMs: 0 }, { pattern: '^#0 ' }), { code: 'recall_too_costly' });
+  assert.equal((await recall({ ...w.ctx, regexMs: 0 }, { pattern: '^#0 ' })).matches, 1);
 });
 
 test('显式 wakeLines 盖过 config；digest 绑定名字、持有机与预算，换了的续页被拒', async t => {
