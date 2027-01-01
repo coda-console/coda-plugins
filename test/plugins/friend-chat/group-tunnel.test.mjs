@@ -3,14 +3,14 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { groupNetwork, invite, until } from './group-network-host.mjs';
+import { groupNetwork, invite, routed, until } from './group-network-host.mjs';
 
 const ENDPOINT = { plugin: 'friend-chat', name: 'attachment' }, POLICY = 'friend-chat';
 
 const pinned = node => ({ author: node.root, machine: node.machine });
 const sorted = (...nodes) => nodes.map(node => node.root).sort();
 
-/** 菱形群：A 建群邀 B、D，B 邀 C；等到 A 看到四人的邻居快照都齐、首选路是 A-B-C。`extra` 给另外几端的名字（不入群）。 */
+/** 菱形群：A 建群邀 B、D，B 邀 C；等到四人都看到彼此的邻居快照、A 的首选路是 A-B-C。`extra` 给另外几端的名字（不入群）。 */
 async function diamond(t, { extra = [] } = {}) {
   const net = groupNetwork(t);
   const [a, c, p, q, ...others] = await Promise.all(['A', 'C', 'P', 'Q', ...extra].map(name => net.node(name)));
@@ -22,7 +22,7 @@ async function diamond(t, { extra = [] } = {}) {
   await invite(b, c, group);
   const expected = { [a.root]: sorted(b, d), [b.root]: sorted(a, c), [c.root]: sorted(b, d), [d.root]: sorted(a, c) };
   const settled = neighbors => Object.keys(expected).every(author => JSON.stringify(neighbors[author]) === JSON.stringify(expected[author]));
-  await until(async () => settled((await a.engine.membership.getGroup(group)).neighbors), 'A 看到四人的双向邻居快照');
+  for (const node of [a, b, c, d]) await until(async () => settled((await node.engine.membership.getGroup(group)).neighbors), `${node.name} 看到四人的双向邻居快照`);
   return { net, a, b, c, d, others, group };
 }
 
@@ -98,8 +98,7 @@ test('供应端退群即中止正在传的附件，重入也不再供应旧任�
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '附件' });
   await invite(a, b, group);
-  const routeReady = async () => (await a.engine.attachments.listGroupRoutes(group, b.root)).routes.some(one => one.route);
-  await until(routeReady, '双方在籍且能取附件');
+  await routed(a, b, group);
   const bytes = randomBytes(512 * 1024);
   const { sha256 } = await b.engine.attachments.registerGroupAttachment({ group, bytes });
   const options = { group, fromAuthor: b.root, sha256 };
@@ -118,7 +117,7 @@ test('供应端退群即中止正在传的附件，重入也不再供应旧任�
   }
   await until(async () => !(await a.engine.membership.getGroup(group)).members.some(one => one.author === b.root), 'A 收到退群');
   await invite(a, b, group);
-  await until(routeReady, '重入后路由已恢复');
+  await routed(a, b, group);
   await assert.rejects(a.engine.attachments.fetchGroupAttachment(options), { code: 'not_found' });
   const replacement = await b.engine.attachments.registerGroupAttachment({ group, bytes });
   assert.deepEqual((await a.engine.attachments.fetchGroupAttachment({ ...options, sha256: replacement.sha256 })).bytes, bytes);
@@ -150,6 +149,7 @@ async function cutHalfway(t) {
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
+  await routed(a, b, group);
   const { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes });
   const fetch = () => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
   const held = async () => (await stat(join(b.dir, 'group-attachments', 'partial', sha256)).catch(() => null))?.size ?? 0;
@@ -189,6 +189,7 @@ test('续传：本机留下的比整份还长，持有的人拒了就删掉，�
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
+  await routed(a, b, group);
   const { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes }), partial = join(b.dir, 'group-attachments', 'partial');
   await mkdir(partial, { recursive: true });
   await writeFile(join(partial, sha256), randomBytes(1500));

@@ -565,6 +565,11 @@ export async function invite(from, to, group) {
   for (const node of [to, from]) await until(async () => (await node.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${node.name} 看到 ${to.name} 入群`);
 }
 
+/** 等两端都看到去对方的可用路由：入群只保证名单一致，取件或拨号前还要等邻居快照互相列出（自动取回头一次没路由就退避，手动时钟不推进就不会再试）。 */
+export async function routed(a, b, group) {
+  for (const [from, to] of [[a, b], [b, a]]) await until(async () => (await from.engine.attachments.listGroupRoutes(group, to.root)).routes.some(one => one.route && one.target.machine === to.machine), `${from.name} 有去 ${to.name} 的路由`);
+}
+
 /** 绕过引擎取时，用指定时间签一条真实的群事件。 */
 export async function signGroupEvent(node, fields, version) {
   const body = { v: 2, ...fields };
