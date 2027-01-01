@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { escapeDetails } from './details.mjs';
-import { clip, fail, json, outputs, ownerContext, parsePrUrl, saveAtomic, summary, viewPr } from './shared.mjs';
+import { clip, fail, json, outputs, ownerContext, parsePrUrl, saveAtomic, summary } from './shared.mjs';
 import { pickReviewer } from './verify-lib.mjs';
 
 const MAX_SAY = 6000;
@@ -80,10 +80,5 @@ async function verify() {
 // 已经有决定，是写输出前中断过，不再问一遍。
 if (!ledger.verdict) await verify();
 const { verdict } = ledger, merge = verdict.merge.map(url => ledger.prs.find(pr => pr.url === url));
-// 保护检查要对着现在的目标分支跑：收下 PR 之后隔着项目检查和核验，目标分支可能已经前进。只重读一次并落盘，重跑结果一样；提交变没变由「汇总合并前检查」判断。
-if (!verdict.tipsRead) {
-  for (const pr of merge) pr.baseTip = viewPr(pr.url).baseTip;
-  save({ verdict: { ...verdict, tipsRead: true } });
-}
 summary(`## 核验者（${ledger.who}）：${verdict.next === 'back' ? '退回' : '交给机主'}\n\n${verdict.say}`);
-outputs({ route: verdict.next === 'back' ? 'back' : 'gates', prs: merge.map(pr => [pr.kind, pr.id, pr.head, pr.baseTip, pr.url].join(' ')).join('\n') });
+outputs({ route: verdict.next === 'back' ? 'back' : 'gates', prs: merge.map(pr => [pr.kind, pr.id, pr.head, pr.url].join(' ')).join('\n') });

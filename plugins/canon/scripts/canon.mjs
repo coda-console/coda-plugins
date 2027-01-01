@@ -67,7 +67,7 @@ function receive(link) {
   const place = placeOf(at.repo), taken = place?.project && followers(place.project, at.url);
   if (!place) return no(`所在的仓 ${at.repo} 不在这个会话里（或没有登记成项目），跑不了它的检查`);
   if (taken) return no(`被进行中的 pull-request 运行接管了：${taken}。先处理它；开 PR 时去掉 CODA_THREAD_ID 就不会被接管`);
-  return { pr: { url: at.url, number: at.number, repo: at.repo, base: live.baseRefName, head: live.headRefOid, baseTip: live.baseTip, ...place } };
+  return { pr: { url: at.url, number: at.number, repo: at.repo, base: live.baseRefName, head: live.headRefOid, ...place } };
 }
 
 // —— 合并 ——
@@ -136,7 +136,7 @@ const actions = {
     // 交的都已经合了：刚补记的去收尾，没有就说明白。
     if (!prs.length) return unsettled().length ? outputs({ route: 'merge' }) : back('交上来的 PR 都已经合并过了，没有新的要看。');
     save({ prs, words, verdict: null, retry: '', stop: '' });
-    outputs({ route: 'checks', prs: rows(prs.map(pr => [pr.kind, pr.id, pr.head, pr.baseTip, pr.url])) });
+    outputs({ route: 'checks', prs: rows(prs.map(pr => [pr.kind, pr.id, pr.head, pr.url])) });
   },
   checked() {
     const broken = ledger.prs.flatMap((pr, i) => results[i]?.passed === true ? [] : `- ${nameOf(pr)}：${failedRuns(failureIn('checks', i, both('check')) ?? {})}`);
@@ -144,6 +144,10 @@ const actions = {
     ledger.prs.forEach((pr, i) => { pr.checks = JSON.parse(results[i].runs); });
     save();
     outputs({ route: 'verify' });
+  },
+  // 保护检查要对着此刻的目标分支跑。几个 PR 同时走到这里，所以只写输出，不写台账。
+  tip() {
+    outputs({ tip: viewPr(env.URL).baseTip });
   },
   gated() {
     const prs = chosen(), broken = prs.flatMap((pr, i) => {
@@ -210,9 +214,9 @@ function begin() {
 }
 // 要机主批的改动：保护检查没成功不算没过，由 ownerDecisions 记成说不清。
 function needsOf(pr, i) {
-  const { premerge, approval } = results[i], lost = approval ? null : failureIn('gates', i, both('approval')) ?? { error: '读不到原因' };
+  const { premerge, approval, tip } = results[i], lost = approval ? null : failureIn('gates', i, both('approval')) ?? { error: '读不到原因' };
   const runs = approval ? JSON.parse(approval) : (lost.called ?? []).map(({ run, workflow, state }) => ({ workflow, runId: run, state }));
-  return ownerDecisions({ base: pr.base, baseSha: pr.baseTip, head: pr.head, approval: runs, check: pr.checks, premerge: JSON.parse(premerge), approvalFailed: Boolean(lost), approvalError: lost?.error ?? '' },
+  return ownerDecisions({ base: pr.base, baseSha: tip, head: pr.head, approval: runs, check: pr.checks, premerge: JSON.parse(premerge), approvalFailed: Boolean(lost), approvalError: lost?.error ?? '' },
     run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, plugin: found.plugin, commit: found.spec.commit, inputs: found.spec.inputs, outputs: found.status.outputs }; });
 }
 // 把同步与各流程的结果记到刚合并的 PR 上，顺序与「合并」给出的两份列表一样。

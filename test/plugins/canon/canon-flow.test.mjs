@@ -1,6 +1,5 @@
 // 流程 canon（试跑）从交上到结束：照流程图走，脚本真跑，coda、gh 与核验会话是替身（engine.mjs）。
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -122,18 +121,18 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
     assert.deepEqual([result.end, result.times('submit')], ['done', 1]);
   });
 
-  test('核验期间目标分支前进了：保护检查对着新的提交跑，批准卡不因此写说不清；这一步重跑结果一样', async t => {
-    const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, answers: [pass(['web', 'api'])] });
-    // 核验的输出写出前中断、目标分支又前进了：重跑仍用已落盘的那个提交，也不再问核验者。
-    const again = () => {
-      f.edit('api', { baseTip: sha('8') });
-      execFileSync(process.execPath, [join(PLUGIN, 'scripts/canon-verify.mjs')], { env: { ...f.w.env, GITHUB_OUTPUT: f.w.at('again') } });
-      assert.match(readFileSync(f.w.at('again'), 'utf8'), new RegExp(`instance i-web ${sha('c')} ${sha('b')} \\S+\ninstance i-api ${sha('a')} ${sha('7')} `));
-    };
-    const result = await f.go({ submit: [hand('api', 'web')], approve: [yes] }, { before: { verify: () => f.edit('api', { baseTip: sha('7') }), gates: again } });
-    assert.deepEqual(f.hooks('approval').map(({ name, commit, inputs }) => [name, commit, inputs]), [['web', sha('b'), { base: sha('b'), head: sha('c') }], ['api', sha('7'), { base: sha('7'), head: sha('a') }]]);
+  test('等 GitHub 检查期间目标分支前进了：保护检查对着前进后的提交跑，两个 PR 各用各的，批准卡不因此写说不清', async t => {
+    const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, answers: [pass(['web', 'api'])] }), moved = [['web', sha('7')], ['api', sha('8')]];
+    const result = await f.go({ submit: [hand('api', 'web')], approve: [yes] }, { before: { 'github-checks': () => { const [name, baseTip] = moved.shift(); f.edit(name, { baseTip }); } } });
+    assert.deepEqual(f.hooks('approval').map(({ name, commit, inputs }) => [name, commit, inputs]), [['web', sha('7'), { base: sha('7'), head: sha('c') }], ['api', sha('8'), { base: sha('8'), head: sha('a') }]]);
     assert.doesNotMatch(result.cards('approve')[0].text, /说不清|须你批准的改动|不是目标分支/);
-    assert.deepEqual([result.end, f.talks(), f.w.artifact('canon').merged.map(pr => pr.needs.base)], ['done', ['new'], [sha('b'), sha('7')]]);
+    assert.deepEqual([result.end, f.w.artifact('canon').merged.map(pr => pr.needs.base)], ['done', [sha('7'), sha('8')]]);
+    // 检查有了结论才读；检查读不到时不再往下读，退回。
+    const reads = w => w.calls().filter(({ tool, args }) => tool === 'gh' && (args[1] === 'checks' || args[1] === 'graphql')).map(({ args }) => args[1]);
+    assert.match(reads(f.w).join(' '), /checks graphql checks graphql/);
+    const g = setup(t), lost = await g.go({ submit: [hand('api'), drop] }, { before: { gates: () => g.w.change(now => { now.checks[url('api')] = {}; }) } });
+    assert.match(backs(lost)[0], /acme\/api 的 \S+：GitHub 检查\n  - 读不到/);
+    assert.deepEqual([reads(g.w).at(-1), g.hooks('approval')], ['checks', []]);
   });
 
   test('核验者退回，再交还是同一个会话，只发新情况；格式不对改正一次', async t => {
