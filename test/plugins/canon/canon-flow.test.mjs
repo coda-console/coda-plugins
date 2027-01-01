@@ -16,7 +16,7 @@ const pass = (names, over = {}) => block({ next: 'owner', say: '意图做到了�
 const hand = (...names) => ({ choice: 'done', note: `${names.map(name => url(name)).join('\n')}\n改了型号列表，没验深色模式` });
 const yes = { choice: 'approve' }, drop = { choice: 'stop', note: '不做了' };
 
-// prs：仓名 → 提交。broken(挂点, 仓名, 参数) 给出原因就失败；joiners：仓名 → 合并后的候选；guard：仓名 → 保护检查给的理由；until：合并策略的到期时间。
+// prs：仓名 → 提交。broken(挂点, 仓名, 参数) 给出原因就失败；joiners：仓名 → 合并后的候选；guard：仓名 → 保护检查给的理由，或 (目标分支的提交) => 理由；until：合并策略的到期时间。
 function setup(t, { prs = { api: sha('a') }, snapshot = workspace(...Object.keys(prs)), answers = [pass(Object.keys(prs))], broken = () => '', joiners = {}, guard = {}, until, ...over } = {}) {
   const w = world(t, { runs: { [RUN]: { found: true, id: RUN, local: true, project: 'p-app', plugin: 'canon', workflow: 'canon', state: 'running' } },
     prs: Object.fromEntries(Object.entries(prs).map(([name, head]) => [url(name), pull(name, head)])), answers, ...over });
@@ -36,7 +36,7 @@ function setup(t, { prs = { api: sha('a') }, snapshot = workspace(...Object.keys
     'run-workflows': params => {
       const { by, name } = placed(params), why = f.broken(params.hook, name, params), id = `run-${++made}`, inputs = typeof params.inputs === 'string' ? JSON.parse(params.inputs) : params.inputs ?? {};
       f.ran.push({ hook: params.hook, name, by, commit: params.commit, inputs, ...params.only && { only: JSON.parse(params.only), digest: params.expectedOptions } });
-      const run = child(w, { id, workflow: `${params.hook}-${name}`, commit: params.commit, inputs, state: why ? 'failed' : 'succeeded', outputs: params.hook === 'approval' ? { approvalReason: f.guard[name] ?? '' } : {} });
+      const run = child(w, { id, workflow: `${params.hook}-${name}`, commit: params.commit, inputs, state: why ? 'failed' : 'succeeded', outputs: params.hook === 'approval' ? { approvalReason: (typeof f.guard[name] === 'function' ? f.guard[name](params.commit) : f.guard[name]) ?? '' } : {} });
       if (why) throw Object.assign(new Error(why), { called: [{ run: id, workflow: run.workflow, state: 'failed' }] });
       return { count: 1, runs: [run] };
     },
@@ -310,18 +310,18 @@ describe('canon', { concurrency: 6 }, () => {
     assert.deepEqual([result.end, f.merges(), result.times('submit')], ['done', ['api'], 1]);
   });
 
-  test('同一个仓两个 PR 一批自动合：自己刚合进去的不算变；别人紧跟着又合了一个，第二个就不合', async t => {
-    const two = [url('api'), url('api', 2)], start = over => {
-      const f = setup(t, { until: later(), answers: [block({ next: 'owner', say: '做到了。', merge: two, ask: false, done: true })], ...over });
+  for (const [what, guard, by] of [['保护规则没变，再交后自动合上', () => '', 'policy'], ['第一个更新了保护规则，第二个按新规则有理由：再交后出批准卡写出来，机主批了才合', commit => commit === sha('1e') ? '改了登录授权' : '', 'owner']])
+    test(`同一个仓两个 PR 一批自动合：第一个合上，第二个退回，再交时保护检查对着新提交跑；${what}`, async t => {
+      const two = [url('api'), url('api', 2)], merge = list => block({ next: 'owner', say: '做到了。', merge: list, ask: false, done: true }), note = list => ({ choice: 'done', note: list.join('\n') });
+      const f = setup(t, { until: later(), guard: { api: guard }, answers: [merge(two), merge([two[1]])] });
       f.w.change(now => { now.prs[two[1]] = pull('api', sha('c'), { number: 2 }); });
-      return f;
-    };
-    const both = { choice: 'done', note: two.join('\n') }, f = start(), result = await f.go({ submit: [both] });
-    assert.deepEqual([result.end, f.merges(), JSON.parse(result.result).prs.map(pr => [pr.url, pr.by])], ['done', ['api', 'api'], two.map(link => [link, 'policy'])]);
-    const g = start({ intruder: sha('9') }), stopped = await g.go({ submit: [both, drop] });
-    assert.match(backs(stopped)[0], /合并停下了：acme\/api 的 \S+pull\/2 保护检查之后，目标分支 main 又变了（查的是 b{12}，现在是 9{12}），没有自动合并[\s\S]*已经合并的\n- \S+pull\/1/);
-    assert.deepEqual(g.merges(), ['api']);
-  });
+      const again = () => { assert.deepEqual(f.merges(), ['api']); return note([two[1]]); };
+      const result = await f.go({ submit: [note(two), again], approve: [yes] });
+      assert.match(backs(result)[0], /合并停下了：acme\/api 的 \S+pull\/2 保护检查之后，目标分支 main 又变了（查的是 b{12}，现在是 (1e){6}），没有自动合并[\s\S]*已经合并的\n- \S+pull\/1/);
+      assert.deepEqual(f.hooks('approval').map(({ inputs }) => [inputs.base, inputs.head]), [[sha('b'), sha('a')], [sha('b'), sha('c')], [sha('1e'), sha('c')]]);
+      assert.deepEqual(result.cards('approve').map(({ text }) => /有 1 项改动须你批准[\s\S]*- 「改了登录授权」/.test(text)), by === 'owner' ? [true] : []);
+      assert.deepEqual([result.end, f.merges(), JSON.parse(result.result).prs.map(pr => [pr.url, pr.by])], ['done', ['api', 'api'], [[two[0], 'policy'], [two[1], by]]]);
+    });
 
   test('自动合到一半退回：没合的那个不会被顺手合上，重新交、重新核验时重新判', async t => {
     const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, until: later(), answers: [pass(['api', 'web']), pass(['web'], { ask: true })] });

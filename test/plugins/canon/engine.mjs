@@ -70,8 +70,8 @@ else if (args[1] === 'merge') {
   if (world.merge === 'fail') no('merge failed');
   if (pr.headRefOid !== value('--match-head-commit')) no('head changed');
   Object.assign(world.prs[url], world.merge === 'queue' ? { mergeQueueEntry: { id: 'q' } } : { state: 'MERGED', mergeCommit: { oid: (pr.number + 'e').repeat(40).slice(0, 40) } });
-  // 合上了，同一个仓、同一个分支的别的 PR 看到的目标分支就是合并提交；world.intruder 是别人紧跟着又合进去的。
-  if (pr.mergeCommit) for (const other of Object.values(world.prs)) if (other.url.startsWith('https://' + value('--repo') + '/pull/') && other.baseRefName === pr.baseRefName) other.baseTip = world.intruder ?? pr.mergeCommit.oid;
+  // 合上了，同一个仓、同一个分支的别的 PR 看到的目标分支就是合并提交。
+  if (pr.mergeCommit) for (const other of Object.values(world.prs)) if (other.url.startsWith('https://' + value('--repo') + '/pull/') && other.baseRefName === pr.baseRefName) other.baseTip = pr.mergeCommit.oid;
   save();
 } else no('替身没有这个命令：' + args.join(' '));`,
 };

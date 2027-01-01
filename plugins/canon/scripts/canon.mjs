@@ -78,11 +78,11 @@ function landed(pr, live) {
   ledger.merged.push({ ...pr, commit: live.mergeCommit.oid });
   save({ started: ledger.started.filter(other => !same(other.url, pr.url)) });
 }
-// 自动合并没有人再看一眼，发起前一刻核对：策略还有效，目标分支还是保护检查看过的那个提交（或这条运行刚合进去的），GitHub 检查还是过的。返回变了什么，没变是空串。
+// 自动合并没有人再看一眼，发起前一刻核对：策略还有效，目标分支还是保护检查看过的那个提交（这条运行自己合进去的也算变：它可能改了保护规则），GitHub 检查还是过的。返回变了什么，没变是空串。
 function changed(pr, live) {
-  const policy = currentPolicy(), own = ledger.merged.findLast(other => same(other.repo, pr.repo) && other.base === pr.base)?.commit;
+  const policy = currentPolicy();
   if (!policy?.until) return `合并策略已经失效（${policy?.problem ?? '设置已清空'}）`;
-  if (!live.baseTip || ![pr.needs.base, own].includes(live.baseTip)) return `保护检查之后，目标分支 ${pr.base} 又变了（查的是 ${short(pr.needs.base)}，现在是 ${short(live.baseTip) || '读不到'}）`;
+  if (live.baseTip !== pr.needs.base) return `保护检查之后，目标分支 ${pr.base} 又变了（查的是 ${short(pr.needs.base)}，现在是 ${short(live.baseTip) || '读不到'}）`;
   return checksProblem(pr.url);
 }
 // 合一个，返回没合成的原因，合成了（含中断前已经合成的）是空串。先看 GitHub 现状；先落盘「发起过」再发起，重跑凭它认出自己合的，不会合第二次。
