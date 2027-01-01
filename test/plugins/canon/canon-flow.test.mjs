@@ -1,5 +1,6 @@
 // 流程 canon（试跑）从交上到结束：照流程图走，脚本真跑，coda、gh 与核验会话是替身（engine.mjs）。
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -119,6 +120,20 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
     const result = await f.go({ submit: [hand('api', 'web')], approve: [yes] }), [card] = result.cards('approve');
     assert.match(card.text, /还没经你确认[\s\S]*\*\*\[1\] github.com\/acme\/api\*\*[\s\S]*改了登录授权[\s\S]*\*\*\[2\] github.com\/acme\/web\*\*[\s\S]*保护检查（approval）没有成功：启动不了/);
     assert.deepEqual([result.end, result.times('submit')], ['done', 1]);
+  });
+
+  test('核验期间目标分支前进了：保护检查对着新的提交跑，批准卡不因此写说不清；这一步重跑结果一样', async t => {
+    const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, answers: [pass(['web', 'api'])] });
+    // 核验的输出写出前中断、目标分支又前进了：重跑仍用已落盘的那个提交，也不再问核验者。
+    const again = () => {
+      f.edit('api', { baseTip: sha('8') });
+      execFileSync(process.execPath, [join(PLUGIN, 'scripts/canon-verify.mjs')], { env: { ...f.w.env, GITHUB_OUTPUT: f.w.at('again') } });
+      assert.match(readFileSync(f.w.at('again'), 'utf8'), new RegExp(`instance i-web ${sha('c')} ${sha('b')} \\S+\ninstance i-api ${sha('a')} ${sha('7')} `));
+    };
+    const result = await f.go({ submit: [hand('api', 'web')], approve: [yes] }, { before: { verify: () => f.edit('api', { baseTip: sha('7') }), gates: again } });
+    assert.deepEqual(f.hooks('approval').map(({ name, commit, inputs }) => [name, commit, inputs]), [['web', sha('b'), { base: sha('b'), head: sha('c') }], ['api', sha('7'), { base: sha('7'), head: sha('a') }]]);
+    assert.doesNotMatch(result.cards('approve')[0].text, /说不清|须你批准的改动|不是目标分支/);
+    assert.deepEqual([result.end, f.talks(), f.w.artifact('canon').merged.map(pr => pr.needs.base)], ['done', ['new'], [sha('b'), sha('7')]]);
   });
 
   test('核验者退回，再交还是同一个会话，只发新情况；格式不对改正一次', async t => {
