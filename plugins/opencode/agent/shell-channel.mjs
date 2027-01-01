@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -73,6 +74,10 @@ export async function shellChannel({ event, register, disconnected, stopTimeout 
       stops.set(id, done);
       source.write(`${JSON.stringify({ type: 'stop-shell', id, shellId })}\n`);
     });
+  }, async drained(limit = 500) {
+    // What an OpenCode that ended had sent is read: its connections close after that.
+    const signal = AbortSignal.timeout(limit);
+    await Promise.all([...connections].map(connection => once(connection, 'close', { signal }).catch(() => {})));
   }, async close() {
     for (const connection of connections) connection.destroy();
     await new Promise(resolve => server.close(resolve));

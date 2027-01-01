@@ -58,7 +58,9 @@ function tokens(turn) {
   writeFileSync(kept, JSON.stringify({ total, turnId: turn.id }));
 }
 let terminals = [], instructions = '', loaded = false;
-let sleeping = null, approving = null, asking = null;
+let sleeping = null, approving = null, asking = null, heardOut = null;
+// Goes on once the test has written the file `name` in the state directory.
+const once = (name, next) => { const wait = setInterval(() => { if (existsSync(join(process.env.FAKE_CODEX_STATE, name))) { clearInterval(wait); next(); } }, 10); };
 const happened = what => appendFileSync(join(process.env.FAKE_CODEX_STATE, 'order.ndjson'), JSON.stringify(what) + '\n');
 let buffer = '';
 process.stdin.on('data', chunk => {
@@ -73,7 +75,9 @@ process.stdin.on('data', chunk => {
       happened('answered');
       send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...asking, status: 'completed' } } }); asking = null;
     }
+    if (heardOut && message.id === 'heard-out' && !message.method) { heardOut(); heardOut = null; }
     if (message.id === undefined || !message.method) continue;
+    if (message.method === 'initialize') writeFileSync(join(process.env.FAKE_CODEX_STATE, 'initialize.json'), JSON.stringify(message.params));
     if (message.method === 'turn/steer') appendFileSync(join(process.env.FAKE_CODEX_STATE, 'steers.ndjson'), JSON.stringify(message.params) + '\n');
     if (sleeping && ['turn/steer', 'turn/interrupt'].includes(message.method)) {
       const { turn, item } = sleeping; sleeping = null;
@@ -252,17 +256,19 @@ process.stdin.on('data', chunk => {
       send(told(3));
       send({ method: 'turn/completed', params: { threadId: child, turn: { ...childTurn, status: 'completed' } } });
     }
-    // A subagent that has another turn after its parent's: it tells its count once that is answered, and then the app-server ends.
+    // A subagent that has another turn after its parent's: it tells its count once the test has the parent's answer (`answered` in the state directory), and the
+    // app-server ends once the test lets it (`end` there) and the entry has read that count: it answers a request sent after it.
     if (input.includes('late children')) {
       const child = 'late-child', childTurn = { id: `child-${turn.id}`, items: [], status: 'inProgress', error: null };
       send({ method: 'item/started', params: { threadId: thread.id, turnId: turn.id, item: { type: 'subAgentActivity', id: 'activity-1', agentThreadId: child, agentPath: '/root/late_check', kind: 'started' } } });
       for (const [method, status] of [['turn/started', 'inProgress'], ['turn/completed', 'completed']]) send({ method, params: { threadId: child, turn: { ...childTurn, status } } });
-      setTimeout(() => {
+      once('answered', () => {
         childTurn.id += '-again';
         send({ method: 'turn/started', params: { threadId: child, turn: childTurn } });
         send({ method: 'thread/tokenUsage/updated', params: { threadId: child, turnId: childTurn.id, tokenUsage: { last: count, total: count, modelContextWindow: 1000 } } });
-        setTimeout(() => process.exit(7), 200);
-      }, 200);
+        heardOut = () => once('end', () => process.exit(7));
+        send({ id: 'heard-out', method: 'item/tool/bar', params: { threadId: child, turnId: childTurn.id } });
+      });
     }
     // The checker's question about the session instructions, answered from the developer instructions as a model would.
     if (input.includes('What is the Coda check word?')) {

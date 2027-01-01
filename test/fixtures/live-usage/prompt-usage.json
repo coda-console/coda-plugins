@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://coda.pub/schemas/agent/v1/prompt-usage.json",
+  "type": "object",
+  "description": "usage 须为对象，并至少带一个非 null 的 inputTokens、outputTokens、cachedReadTokens、cachedWriteTokens 或一份 breakdown；只记本轮增量",
+  "$defs": {
+    "count": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "token 计数须为 0 到 9007199254740991 的整数，或省略、null 表示未报告"
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(?!\\s+$)[^\\u0000]+$",
+      "x-length": 200,
+      "description": "model、asked、served 须为 1 到 200 个 UTF-16 字符、不含 NUL、不全是空白的模型 ID"
+    },
+    "service": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "model-service",
+      "description": "service 须为 coda://<模型接口种类>/<UUID>，种类是 openai-completions、openai-responses、anthropic-messages、openai-speech、gemini-generate 之一；可带查询参数，参数名不能是 id、kind、options"
+    },
+    "counts": {
+      "properties": {
+        "inputTokens": {
+          "$ref": "#/$defs/count"
+        },
+        "outputTokens": {
+          "$ref": "#/$defs/count"
+        },
+        "cachedReadTokens": {
+          "$ref": "#/$defs/count"
+        },
+        "cachedWriteTokens": {
+          "$ref": "#/$defs/count"
+        },
+        "totalTokens": {
+          "$ref": "#/$defs/count"
+        },
+        "thoughtTokens": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "identity": {
+      "description": "breakdown 的每一项要么只写 model（未分层的标签），要么写 service、asked、served 中的至少一样，两种不能混用",
+      "if": {
+        "properties": {
+          "model": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "model"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "type": "null"
+          },
+          "asked": {
+            "type": "null"
+          },
+          "served": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "anyOf": [
+          {
+            "properties": {
+              "service": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "service"
+            ]
+          },
+          {
+            "properties": {
+              "asked": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "asked"
+            ]
+          },
+          {
+            "properties": {
+              "served": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "served"
+            ]
+          }
+        ]
+      }
+    },
+    "entry": {
+      "type": "object",
+      "description": "breakdown 的每一项须为对象，写明身份并带至少一个非 null 的 inputTokens、outputTokens、cachedReadTokens 或 cachedWriteTokens",
+      "allOf": [
+        {
+          "$ref": "#/$defs/counts"
+        },
+        {
+          "$ref": "#/$defs/identity"
+        }
+      ],
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/model"
+        },
+        "service": {
+          "$ref": "#/$defs/service"
+        },
+        "asked": {
+          "$ref": "#/$defs/model"
+        },
+        "served": {
+          "$ref": "#/$defs/model"
+        },
+        "at": {
+          "description": "这些 token 用掉的时刻，如 2026-12-31T23:58:41Z：日期、时间、时区都要写，时区是 Z 或 ±HH:MM（要有冒号）；没带的记在结束时，读不出的当没带，不影响这份 usage，所以这里不校验"
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "inputTokens": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "inputTokens"
+          ]
+        },
+        {
+          "properties": {
+            "outputTokens": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "outputTokens"
+          ]
+        },
+        {
+          "properties": {
+            "cachedReadTokens": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "cachedReadTokens"
+          ]
+        },
+        {
+          "properties": {
+            "cachedWriteTokens": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "cachedWriteTokens"
+          ]
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "$ref": "#/$defs/counts"
+    }
+  ],
+  "properties": {
+    "service": {
+      "$ref": "#/$defs/service"
+    },
+    "asked": {
+      "$ref": "#/$defs/model"
+    },
+    "breakdown": {
+      "type": "array",
+      "minItems": 1,
+      "description": "breakdown 须为至少一项的数组，同一身份的 inputTokens、outputTokens、cachedReadTokens、cachedWriteTokens 各自合计不超过 9007199254740991",
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "x-sum-max": 9007199254740991
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "breakdown"
+      ]
+    },
+    {
+      "properties": {
+        "inputTokens": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "inputTokens"
+      ]
+    },
+    {
+      "properties": {
+        "outputTokens": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "outputTokens"
+      ]
+    },
+    {
+      "properties": {
+        "cachedReadTokens": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "cachedReadTokens"
+      ]
+    },
+    {
+      "properties": {
+        "cachedWriteTokens": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "cachedWriteTokens"
+      ]
+    }
+  ]
+}

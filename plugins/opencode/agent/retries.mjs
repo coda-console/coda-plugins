@@ -8,6 +8,7 @@
 // foreground subagents too) and answers Coda's prompt with the service's reason, whatever OpenCode answers it with once
 // stopped. A shorter wait is OpenCode's to sit out.
 import { CHILD_UPDATE } from './children.mjs';
+import { some, usageOf, withUsage } from './usage.mjs';
 import { capacityRefused, classifyProviderFault } from './errors.mjs';
 export const LONG_WAIT = 60_000;
 const RETRY = 'opencode/retry';
@@ -56,7 +57,9 @@ export class LongRetries {
     if (!this.ending.has(message.id)) return message;
     const error = this.ending.get(message.id);
     this.ending.delete(message.id);
-    return { jsonrpc: '2.0', id: message.id, error };
+    // What OpenCode says the prompt used is told all the same, as it says it (usage.mjs, steps.mjs do the rest).
+    const ended = { jsonrpc: '2.0', id: message.id, error }, usage = usageOf(message);
+    return some(usage) ? withUsage(ended, usage) : ended;
   }
   childStatus(turn, p) {
     if (typeof p.childSessionId !== 'string' || p.childSessionId === p.rootSessionId) return;

@@ -35,6 +35,7 @@ import { elicitationForm, questionForm } from './questions.mjs';
 import { ClaudeWaits } from './waits.mjs';
 import { CacheUse } from './compaction.mjs';
 import { PromptUsage } from './usage.mjs';
+import { LiveUsage, takesLiveUsage } from './live-usage.mjs';
 import { ASSISTANT_BLOCKS, MESSAGES, USER_BLOCKS, Unrecognized, messageName } from './registry.mjs';
 
 // The Claude Agent SDK this entry runs, as the handshake's `agentInfo` names it (Coda's protocol「Agent 版本」).
@@ -230,6 +231,10 @@ export class ClaudeSession {
     // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled; what neither
     // can tell, in a report of its own (tellUsage).
     this.usage = new PromptUsage({ now });
+    // The same told as the turn goes (live-usage.mjs), written beside the batches themselves (`written`, counted).
+    this.live = new LiveUsage({ read: () => this.unhandedUsage(), say: message => this.written?.(message) });
+    // The models of the turn before: what subagents use between turns is told by them.
+    this.lastModels = new Set();
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
   connect(stream) {
@@ -237,6 +242,7 @@ export class ClaudeSession {
       .onRequest('initialize', params => params ?? {}, async ({ params }) => {
         this.offered = params._meta?.coda?.friendMcpNames;
         this.providers = params._meta?.coda?.providerMcpNames;
+        this.live.enabled = this.usage.keeping = takesLiveUsage(params);
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         const workspaceAccess = await this.workspaceAccess();
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
@@ -254,9 +260,33 @@ export class ClaudeSession {
       .onRequest('_coda/wait/stop', params => params, ({ params }) => this.stopWait(params))
       .onRequest('_coda/session/compact', params => params ?? {}, ({ params }) => this.compact(params))
       .onRequest('_coda/session/state', params => params ?? {}, ({ params }) => this.sessionState(params))
-      .connect(stream);
+      .connect(this.counted(stream));
     this.client = this.connection.client;
     return this.connection;
+  }
+  // `stream`, and right after each batch of usage is written to it (a prompt's answer or error, or a wait's report with `usage`), what
+  // is left then: between the two nothing is written.
+  counted({ readable, writable }) {
+    const writer = writable.getWriter(), prompts = new Map();
+    this.written = message => { void writer.write(message).catch(() => {}); };
+    return {
+      readable: readable.pipeThrough(new TransformStream({ transform: (message, controller) => {
+        if (message?.method === 'session/prompt' && message.id !== undefined) prompts.set(message.id, message.params?.sessionId);
+        controller.enqueue(message);
+      } })),
+      writable: new WritableStream({ write: message => {
+        const writing = writer.write(message), answer = message?.method === undefined && prompts.has(message?.id);
+        const usage = answer ? message.result?.usage ?? message.error?.data?._meta?.coda?.usage : message?.method === '_coda/wait' ? message.params?.usage : undefined;
+        this.usage.handed(usage);
+        if (answer || usage) this.live.handed(answer ? prompts.get(message.id) : this.sessionId);
+        if (answer) prompts.delete(message.id);
+        return writing;
+      }, close: () => writer.close(), abort: reason => writer.abort(reason) }),
+    };
+  }
+  // What is used and no batch has said yet; of a compaction Coda asked for nothing, as of its result (result, unsaidUsage).
+  unhandedUsage() {
+    return this.usage.unsaid(this.turnAsked, [...this.turnModels.size ? this.turnModels : this.lastModels], !(this.compacting && !this.waits.handling && !this.waits.unclaimed));
   }
   notify(method, params) { void this.client?.notify(method, params).catch(() => {}); }
   update(sessionId, update) {
@@ -1034,6 +1064,7 @@ export class ClaudeSession {
   startCompaction(answer) {
     this.compacting = { id: randomUUID(), answer, before: this.cacheUse.context ?? undefined };
     this.input.push({ type: 'user', uuid: this.compacting.id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content: '/compact' } });
+    this.live.changed(this.sessionId);
   }
   // Coda checks how the session stands (docs/agent-protocol.md「会话状态对账」): read, and nothing changed or told. A subagent's
   // session's own state the SDK does not say: not known.
@@ -1150,6 +1181,8 @@ export class ClaudeSession {
         try {
           // A resumed CLI can tell what it loaded before it accepts the next input.
           if (this.phase !== 'waking' && !(this.pendingInputs && message.isReplay)) this.receive(message);
+          // What a response says piece by piece counts only as it starts and ends.
+          if (!message.event?.type?.startsWith('content_block')) this.live.changed(this.sessionId);
           if (this.pendingInputs) this.advanceIsolated();
         }
         catch (failed) { process.stderr.write(`Claude 消息处理失败：${failed.message}\n`); }
@@ -1471,6 +1504,7 @@ export class ClaudeSession {
     this.quotaProfile?.flush();
     // What this turn used; the base moves with every result, and the responses heard are taken: a compaction's is told nowhere (below).
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
+    if (this.turnModels.size) this.lastModels = this.turnModels;
     this.turnModels = new Set();
     // modelUsage holds the models of the whole history, a resumed query's earlier ones too, each window worked out anew by this
     // query (Claude's own at 1M on a service's): on a service's model the window is that of the model asked.

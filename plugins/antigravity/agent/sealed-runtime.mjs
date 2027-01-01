@@ -196,10 +196,7 @@ export async function* sealedMessages(run, maxBytes, refusal) {
       }
       yield value;
     }
-  } finally {
-    run.turns.clear();
-    run.flush.length = 0;
-  }
+  } finally { run.flush.length = 0; }
 }
 
 // agy resolves skills within each block, including after whitespace in rejoin context,

@@ -58,6 +58,15 @@ export function removeFilter(cube, filters, dim, currentGroupBy) {
   return { filters: rest, groupBy };
 }
 
+// 接着实时的机器里，满足这些条件的会话按型号各有几个在跑：`Map<型号名, 个数>`；没有一台接着实时，或条件里有会话分不开的维度（应用、构成），就是 null。
+const SESSION_DIMS = ['person', 'model', 'machine'];
+function runningIn(cube, filters) {
+  if (!filters.every(({ dim }) => SESSION_DIMS.includes(dim))) return null;
+  const fits = one => filters.every(({ dim, value }) => dim === 'model' || keyOf(one, dim) === value), live = cube.running.filter(fits), counts = new Map();
+  for (const { models } of live) for (const [model, n] of Object.entries(models)) if (filters.every(({ dim, value }) => dim !== 'model' || value === model)) counts.set(model, (counts.get(model) ?? 0) + n);
+  return live.length ? counts : null;
+}
+
 const valueOf = (row, metric) => metric === 'tokens' ? row.totalTokens : row[metric];
 const compare = (a, b) => b.val - a.val || b.totalTokens - a.totalTokens || b.turns - a.turns || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 // 各桶的结束时刻；最后一个桶止于窗口的末端或此刻（`cube.end`）。
@@ -70,8 +79,11 @@ function untilOf(ends, from, { inc, updatedAt }) {
   return ends[inc.findLastIndex(v => v > 0)] ?? null;
 }
 // 累计曲线的点 `[时刻, 值]`：窗口起点的 0，各桶结束时刻的累计值，最后一点在 `until`、等于这一行的总数。
-export function curvePoints({ starts, ends }, { until, cum, val }) {
-  return until === null ? [] : [[starts[0], 0], ...ends.map((at, i) => [at, cum[i]]).filter(([at]) => at < until), [until, val]];
+// 有会话在跑、最后这个不满的桶里还没有用量（刚跨过半小时）：不画它起点上的那一点，免得末段是平的。
+export function curvePoints({ starts, ends }, { until, inc, cum, val, running }) {
+  if (until === null) return [];
+  const bare = running > 0 && starts.length > 1 && until > starts.at(-1) && !inc.at(-1) ? starts.at(-1) : null;
+  return [[starts[0], 0], ...ends.map((at, i) => [at, cum[i]]).filter(([at]) => at < until && at !== bare), [until, val]];
 }
 const cumulative = inc => { let sum = 0; return inc.map(v => sum += v); };
 
@@ -108,11 +120,14 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
     : new Map(TOKEN_PARTS.map(part => [part, facts.filter(f => f[part]).map(f => partOf(f, part))]));
   // 顶层保留已分享但窗口内为零的成员，空行不参与设备可见性判定。
   if (!filters.length && effGroupBy === 'person') for (const key of cube.members.keys()) if (!groups.has(key)) groups.set(key, []);
+  // 有会话在跑、窗口里还没有用量的型号也列一栏，没有下一层可点。
+  const idle = new Set(effGroupBy === 'model' ? [...runningIn(cube, filters)?.keys() ?? []].filter(name => !groups.has(name)) : []);
+  for (const name of idle) groups.set(name, []);
   const rows = [];
   for (const [key, group] of groups) {
     const member = effGroupBy === 'person' && cube.members.get(key);
     const total = totals(cube, group), inc = starts.map(() => 0);
-    const next = canDrill ? nextDim(cube, group, [...filters, { dim: effGroupBy }]) : null;
+    const next = canDrill && !idle.has(key) ? nextDim(cube, group, [...filters, { dim: effGroupBy }]) : null;
     const sub = new Map();
     for (const f of group) {
       const v = measure(cube, f, metric);
@@ -124,8 +139,9 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
     }
     const first = [...sub].sort((a, b) => b[1] - a[1])[0];
     const updatedAt = !filters.length && member ? member.updatedAt ?? null : freshest(cube, group);
+    const running = runningIn(cube, [...filters, { dim: effGroupBy, value: key }]);
     rows.push({ key, label: dimensionLabel(cube, effGroupBy, key), author: member?.author ?? null, self: member?.self ?? false,
-      updatedAt, until: untilOf(ends, starts[0], { inc, updatedAt }), ...total, val: valueOf(total, metric), inc, cum: cumulative(inc), nextDim: next,
+      updatedAt, until: idle.has(key) ? null : untilOf(ends, starts[0], { inc, updatedAt }), running: running && [...running.values()].reduce((sum, n) => sum + n, 0), ...total, val: valueOf(total, metric), inc, cum: cumulative(inc), nextDim: next,
       topSub: first ? { key: first[0], label: dimensionLabel(cube, next, first[0]), val: first[1] } : null });
   }
   if (canDrill) rows.sort(compare);
@@ -134,7 +150,7 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
   if (tail.length) {
     const inc = starts.map((_, i) => tail.reduce((sum, row) => sum + row.inc[i], 0)), cum = cumulative(inc);
     const untils = tail.map(row => row.until).filter(Boolean);
-    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null });
+    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null, running: tail.reduce((sum, row) => sum + row.running, 0) });
   }
   return { starts, ends, summary: totals(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
 }

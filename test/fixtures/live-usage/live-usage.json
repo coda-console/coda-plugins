@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://coda.pub/schemas/agent/v1/live-usage.json",
+  "description": "session_info_update 的 _meta.coda.liveUsage 的值：还没随批量上报交出的总数，形状见 prompt-usage.json，没有时是 null",
+  "if": {
+    "type": "null"
+  },
+  "else": {
+    "$ref": "prompt-usage.json"
+  }
+}

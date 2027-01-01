@@ -15,17 +15,20 @@ import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { HOUR_MS } from './time-window.mjs';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, readArchiveRecord, readMeteredRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, serviceKey, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
+import { sourceKey } from './live-source.mjs';
+import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, once, readArchiveRecord, readMeteredRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, serviceKey, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
 // 签名记录的写法；本机用量记录没有版本（同一来源只取本机的，不比版本）。
 const asRecord = (spec, author, version) => ({ author, kind: spec.kind, id: spec.id, version, body: spec.body });
 // 撤回留下的空记录体：好友撤回了就是没分享。
-const withdrawn = spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body);
+const withdrawn = once(spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body));
 // 一台设备的稳定标识：目录条目的持有方，没有取来源 ID，再没有取展示名。
 const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
 const tokensOf = row => row.input + row.output + row.cacheRead + row.cacheWrite;
+// 页面「请求来源」按它和接口种类分行。
+const askedOf = row => row.asked ?? row.model ?? row.served ?? null;
 // 对账格：同一提供方、同一人、同一模型身份（不含本机的同型号映射，回执里没有它；服务键两边都过 serviceKey）、同一 30 分钟槽。
 const cellOf = (provider, person, row) => keyOf(provider, person, serviceKey(row.api), row.asked ?? null, row.served ?? null, row.model ?? null, row.start);
 // 每个按应用分的汇总并成一份（多台设备的同一应用相加）。
@@ -115,6 +118,53 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
   });
 }
 
+// 实时的记录体算到此刻为止：钟过了半点、新窗口的那一份还没到，也不当它没更新到现在。
+const upTo = (body, now) => ({ ...body, windowEnd: Math.max(body.windowEnd, (Math.floor(now / body.slotMs) + 1) * body.slotMs) });
+const LEFT_MS = 10 * 60_000;   // 断开这么久以后不再用实时的那份
+// 目录里的这条（写于 `written`）追上断开后手里的记录体 `body` 没有：目录只记已入账的，写得不比 `seen` 早、手里的每一格它都不少才算；撤回立刻算数。
+// 一格是一个槽、Agent、型号名、请求来源的一项计数：只比总数，别处多出来的会盖住还没入账的那点。两份里整份挑一份，不逐格拼：同一笔换了槽或写法会算两遍。
+// 只比两边都有的时段：窗口滑过一格，目录里会少掉最老的那格。
+function caughtUp(spec, written, body, seen) {
+  if (written < seen) return false;
+  if (withdrawn(spec)) return true;
+  const listed = readTodayRecord(spec), kept = readTodayRecord({ id: spec.id, body });
+  if (!listed || !kept) return false;
+  const from = Math.max(listed.windowStart, kept.windowStart), over = new Map();   // 格 → 手里比目录多出的
+  for (const [sign, { slots }] of [[1, kept], [-1, listed]]) for (const { start, rows } of slots) if (start >= from) for (const row of rows) for (const field of FIELDS) {
+    const cell = keyOf(start, row.agent, modelName(row), row.api, askedOf(row), field);
+    over.set(cell, (over.get(cell) ?? 0) + sign * row[field]);
+  }
+  return [...over.values()].every(extra => extra <= 0);
+}
+/**
+ * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成手里这份，算到此刻。目录里那条指写下时刻最晚的一份，页面用的就是它。
+ * 版本：还接着的是此刻，另带 `running`（`{ 型号名: 几个在跑 }`）；断开了的是 `seen` 与目录那条写下时刻中较晚的。
+ * 断开了的，目录那条追上了（caughtUp）就把它的记录体和写下时刻收进手里（改 `live`）；它撤回了，或断开（`at`）超过 10 分钟，从 `live` 删掉、用目录的。
+ * 自己的机器按来源 ID 认，目录里没有记录就不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
+ */
+export function withLive(entries, live, now) {
+  if (!live.size) return entries;
+  const idOf = ({ record, kind, sourceId, author, id }) => (kind !== TODAY_CURVE_KIND ? null : record === 'usage' ? sourceId : record === 'mirror' ? sourceKey({ author, sourceId: id }) : null);
+  const listed = Map.groupBy(entries.filter(({ spec }) => spec && idOf(spec)), ({ spec }) => idOf(spec)), swapped = new Map(), added = [];
+  for (const [key, one] of live) {
+    const { source: { own, author, sourceId, running }, at } = one;
+    const held = listed.get(own ? sourceId : key) ?? [], writtenAt = entry => Number(own ? entry.version : entry.spec.version);
+    const latest = held.toSorted((a, b) => writtenAt(b) - writtenAt(a))[0];
+    if (at !== null) {
+      const caught = latest && latest.spec.body !== one.source.body && caughtUp(latest.spec, writtenAt(latest), one.source.body, one.seen);
+      if (now - at > LEFT_MS || (caught && withdrawn(latest.spec))) { live.delete(key); continue; }
+      if (caught) Object.assign(one, { source: { ...one.source, body: latest.spec.body }, seen: writtenAt(latest) });
+    }
+    if (own && !latest) continue;
+    const version = at === null ? now : Math.max(one.seen, latest ? writtenAt(latest) : 0);
+    const spec = own ? latest.spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
+    const entry = { ...latest, version, spec: { ...spec, body: upTo(one.source.body, now) }, ...(at === null && { running }) };
+    for (const other of held) swapped.set(other, null);
+    if (latest) swapped.set(latest, entry); else added.push(entry);
+  }
+  return [...entries.flatMap(entry => { const swap = swapped.get(entry); return swap === undefined ? [entry] : swap ? [swap] : []; }), ...added];
+}
+
 /**
  * entries：目录里本协议的记录条目 `{ owner, location, local, version, id, spec }`；`[from, to)` 是时间窗。
  * 返回：
@@ -145,6 +195,7 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
  *   每个型号行带计数、`cost`、`unpricedTokens`、`peers`（直接对端分项 `{ peer, ...计数, totalTokens, cost, unpricedTokens }`，按 Token、回合、公钥排序）与 `peerDetail`（窗口内命中的行的对端明细覆盖：full、partial、legacy、budget、unresolved、invalid）；
  *   有逐行记下的没确认出对端的计数时再带 `unresolved`（`{ ...计数, totalTokens, cost, unpricedTokens }`），已确认的 `peers` 照列、不被它波及；
  *   基础行与它的对端明细出自同一块：换拆法时按（作者, 来源, UTC 日）择新块只取胜出的那块的行，绝不跨块拼接。
+ * - `cube.running`：接着实时的各台 `{ person, machine, models: { 型号名: 几个在跑 } }`（条目的 `running`，见 withLive），没有实时的不在里面。
  * - 榜上每个人另有数据最后更新的时刻（`cube.members` 的 `updatedAt`，本机各台在 `cube.updatedAt`）：算进 TA 的用量记录（日归档、曲线、回执、本机记账）里版本最大的那条，版本就是写下它的毫秒时刻；不晚于 `now`。
  */
 export function summarize(entries, { from, to, prices = {}, range, now = to - 1 }) {
@@ -216,7 +267,7 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     if (model === 'unknown' && !(input || output || cacheRead || cacheWrite)) return;
     facts.push({ person, model, machine, agent: app === undefined ? row.agent ?? '' : app && (pluginNames.get(app) ?? app),
       bucket: trend.indexOf(row.start), input, output, cacheRead, cacheWrite, turns,
-      asked: row.asked ?? row.model ?? row.served ?? null, api: row.api ?? null });
+      asked: askedOf(row), api: row.api ?? null });
   }
   for (const { id, machine, group } of machines) {
     for (const { spec } of group) if (selves.has(spec.author)) devicesBySource.set(keyOf(spec.author, spec.sourceId), id);
@@ -255,10 +306,11 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   const outranks = (a, b) => (a.version !== b.version ? a.version > b.version : a.last - a.first !== b.last - b.first ? a.last - a.first < b.last - b.first : a.id < b.id);
   const owner = new Map();
   for (const one of blocks) for (let day = one.first; day <= one.last; day++) if (!owner.has(cover(one, day)) || outranks(one, owner.get(cover(one, day)))) owner.set(cover(one, day), one);
-  const owns = (one, day) => owner.get(cover(one, day)) === one;
+  const owned = new Map(blocks.map(one => [one, new Set()]));
+  for (const [key, one] of owner) owned.get(one).add(JSON.parse(key)[3]);
   const borrowed = new Map([...Map.groupBy(blocks, one => one.author)].map(([author, own]) => [author, borrowedOf(own.map(one => ({
-    rows: one.rows.filter(row => owns(one, new Date(row.start).getUTCDate())),
-    incomplete: one.incomplete && Array.from({ length: one.last - one.first + 1 }, (_, i) => one.first + i).some(day => owns(one, day)),
+    rows: one.rows.filter(row => owned.get(one).has(new Date(row.start).getUTCDate())),
+    incomplete: one.incomplete && owned.get(one).size > 0,
   })), { from, to, prices })]));
   // 消费方签的资源消耗记录（提供机本地回执与好友镜像按 (作者, kind, id) 去重）：签名人上榜，即使不在好友里；不改好友数与未分享数。
   // 本机提供的回执（provider 有本机记账）金额以记账为准，不再相加，只对账；别的提供方的照旧计入。
@@ -308,8 +360,13 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     ? [...(!ranked.some(person => person.self) && mineLine.cumulative.at(-1) > 0 ? [mineLine] : []), ...ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) }))]
     : [mineLine]);
 
+  const running = entries.flatMap(entry => {
+    if (!entry.running) return [];
+    const { record, author } = entry.spec, person = record === 'mirror' || selves.has(author) ? author : selves.size ? null : 'me';
+    return person ? [{ person, machine: record === 'mirror' ? null : String(deviceOf(entry)), models: entry.running }] : [];
+  });
   const members = new Map(ranked.map(({ author, self, displayId }) => [author, { author, self, label: displayId, updatedAt: updatedAt.get(author) }]));
-  if (!selves.size && (mine.totalTokens || mine.turns)) members.set('me', { author: null, self: true, label: '我', updatedAt: updatedAt.get('me') });
-  const cube = trend && { starts: trend.starts, end: Math.min(to, now), updatedAt, facts, members, prices, machines: new Map(machines.map(({ id, machine }) => [id, machine])) };
+  if (!selves.size && (mine.totalTokens || mine.turns || running.some(one => one.person === 'me' && Object.keys(one.models).length))) members.set('me', { author: null, self: true, label: '我', updatedAt: updatedAt.get('me') });
+  const cube = trend && { starts: trend.starts, end: Math.min(to, now), updatedAt, facts, members, running, prices, machines: new Map(machines.map(({ id, machine }) => [id, machine])) };
   return { coverage, granularity, dayOnly, mine, board, borrowed, lending: lendingSummary, titles, selves, ...(trend && { cube, trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }
