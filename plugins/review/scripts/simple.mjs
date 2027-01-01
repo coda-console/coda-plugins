@@ -397,7 +397,7 @@ switch (action) {
       merged(now.mergeCommit.oid); break;
     }
     if (now.state === 'OPEN' && now.mergeable === 'CONFLICTING') {
-      ask(state, `PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合入分支 ${env.BRANCH}，解决冲突、跑相关检查后提交；之后重跑项目检查、合并前检查，再请用户批准。`);
+      ask(state, `PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合入分支 ${env.BRANCH}，解决冲突并提交；之后重跑项目检查、合并前检查，再请用户批准。`);
       output('route', 'conflict');
       break;
     }
@@ -414,7 +414,7 @@ switch (action) {
     if (offTarget(state.pr, now.baseRefName, state.base)) break;
     const moved = [['目标分支的提交', gate.baseRefOid, now.baseRefOid], ['PR 的提交', gate.headRefOid, now.headRefOid]].filter(([, was, is]) => was !== is);
     if (moved.length) {
-      ask(renew(state), `检查、评审期间版本变了，之前的检查和评审不算数：${moved.map(([what, was, is]) => `${what} ${was} → ${is}`).join('；')}。把最新的 ${state.base} 合入分支 ${env.BRANCH}（有冲突就解决）、跑相关检查后提交再答复；流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查。`);
+      ask(renew(state), `检查、评审期间版本变了，之前的检查和评审不算数：${moved.map(([what, was, is]) => `${what} ${was} → ${is}`).join('；')}。把最新的 ${state.base} 合入分支 ${env.BRANCH}（有冲突就解决），提交后再答复；流程重新推送，重跑项目检查、评审、合并前检查和 GitHub 检查。`);
       output('route', 'drift');
       break;
     }

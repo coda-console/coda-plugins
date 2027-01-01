@@ -1,6 +1,8 @@
 # Claude
 
-Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
+Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；在「设置 › 环境」展开 Claude，点「登录与账号管理」登录。资源页的「Claude」显示会话报告的额度。
+
+Coda 启动 Claude Code 时关闭自动记忆与后台记忆整理（`autoMemoryEnabled`、`autoDreamEnabled` 和 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`），并禁用能摘录其他会话的 `SendToProjectContext`。这些限制同样适用于恢复、切换模型、封装与借用。原有会话保存和恢复方式、`CLAUDE.md` 项目指令以及 Coda 研究记忆保持不变。
 
 借用 Claude 时，私有 `CLAUDE_CONFIG_DIR` 下的 `.claude.json` 只同步出借机原生配置中的非凭据身份标识，其他私有配置保持不变。
 
@@ -65,7 +67,7 @@ Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP �
 没有轮次和后台工作时，下列情况会换一个 CLI。新进程用原生历史恢复，沿用会话指令、MCP 定义、模型、强度、审批模式和主控的本会话审批：
 
 - CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话，只有 Coda 请的压缩例外（见「[隔离借用的压缩](#隔离借用的压缩)」）。
-- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#资源页额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。当前沙箱里的 CLI 自己续期并成功写回出借机的凭据已在它手里，不因此换进程。
+- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。当前沙箱里的 CLI 自己续期并成功写回出借机的凭据已在它手里，不因此换进程。
 - Linux 上的 Nocturne 还是要求写时长的旧版本（运行器没有 `timeout-optional`），而这次运行已超过 1 小时。旧运行器给一次运行 4 小时，到时不管是否在用都会停掉，提前换过之后，一轮至少还有 3 小时。新运行器不限时，不因此换；Mac 和内置 MCP 也不。
 - 必选 MCP 服务没连上，见上一节。
 
@@ -77,7 +79,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。下一条输入也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话不再重新生成。
 
-1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
+1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话另算：Linux 出借机上固定为客体的 `/bin/bash`；Mac 出借机上由运行器设成项目机的登录 shell，它不是 bash、zsh、sh 或没给时用 `/bin/sh`。见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.354 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台、shell 和系统版本。其中 Shell 一行跟着 `SHELL` 和 `CLAUDE_CODE_SHELL` 变；Platform 和 OS Version 用自定义系统提示、`--exclude-dynamic-system-prompt-sections`、`CLAUDE_CODE_DISABLE_ATTACHMENTS`、`CLAUDE_CODE_HOST_PLATFORM`、`CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT` 都改不了，也去不掉。改写这段说明的宿主选项 `toolsMachine` 这个名字仍在 CLI 程序里，SDK 类型到 0.3.358 都没有它。唯一能整段关掉它的是 `--bare`，但该模式不读原生登录，借用无法使用。所以拿到项目机信息时，插件在系统提示里另起一行写明：「Claude Code 自己写的环境说明里，Platform、Shell 和 OS Version 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。」不经 Nocturne 且项目机给了登录 shell 时，CLI 的 `SHELL` 就是它，这句不提 Shell；项目机没给时，CLI 报的仍是出借机的 shell，这句照样提到 Shell。官方开放入口后删掉这句。本机原生会话、封装会话和旧好友流借用不受影响。
 
 ### 隔离借用的压缩
 
@@ -116,7 +118,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，以裸名 `zsh` 启动时，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
 
-- 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。
+- 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。以上是 Linux 出借机的情况。Mac 出借机上，运行器把 `SHELL` 换成项目机的登录 shell，没写进规则的程序也默认转到项目机，所以这两次探测在项目机上执行。
 - 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <临时目录里的文件>`，临时目录在客体私有 HOME 里时项目机上没有这个路径，在项目机上时也用不着写。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
@@ -193,7 +195,7 @@ Mac 上只有项目机声明了 `git` 时，预检才会多读一次运行器的
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`，看得到整台项目机时换成 `sessionTmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
-- `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
+- `SHELL` 固定写 `/bin/bash`，Mac 出借机的运行器会换成项目机的登录 shell。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/skills`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
 - `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell；git 由项目机运行时不去掉，见上文「客体的 `git`」）。客体不能访问项目机的钥匙串。
@@ -363,9 +365,9 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 
 `sdk-registry.mjs` 检查无新增消息或内容块类型。真实会话 init 新增原生工具 `SavePlugin`，补进 `known-tools.json`，沿用通用工具调用及结果，不误报未适配；未在 `tools.mjs` 单列归类。
 
-## 资源页：额度与登录
+## 额度与登录
 
-另带资源页上的资源类型「Claude」：会话报告的套餐额度，以及从 Coda 登录。
+环境设置负责登录，资源页的「Claude」显示会话报告的套餐额度。
 
 - **额度从哪来**：只来自这台机器上 Claude SDK 会话自己的报告，不看本机 Claude CLI 的登录（不读 `~/.claude` 的凭据与钥匙串，也不临时启动 CLI 问 `/usage`）。
   Coda 的 Claude 会话常用 setup token，它没有 profile 权限，问不到 `/usage`，也不一定与本机 CLI 是同一个账号；
@@ -380,7 +382,7 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
   使用 setup token 等方式时，SDK 可能给出读数却没有邮箱。这时资源页按上报的机器单独显示额度，标识保存在这台后端的插件状态里，由该后端的 Claude 会话共用。
 - 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
   后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。换了 CLI 后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
-- **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
+- **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；即使还没有额度读数，也可以在环境设置登录。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，用的是插件依赖的 Claude SDK 自带的 CLI（与会话用的是同一个，不用 `PATH` 上另一份 Claude）。
   1.38.0 起先选登录方式（`signIn.methods`，要 API Level 110 的 Coda），所选的 `id` 作操作的输入 `method`，不带时按「用户登录」：
 
@@ -403,10 +405,27 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 ### 用量上报的模型身份
 
 回执 `usage` 的模型身份按 Coda 的 `coda/usage@1` 写（Coda 的 docs/plugins.md「Coda 的用量记录」）。
-- 这一轮用的是 Coda 注入的模型服务时：顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（发给服务的裸模型 ID，不带服务前缀）；地址不是这个形状就两者都不带。SDK 的键只是请求名，不是实际型号，不报 `served`；只用了一个模型就不带分项，用了多个模型时请求的那一项带 `service`、`asked`，其余项按 SDK 的名字作未分层的 `model` 标签。
+- 这一轮用的是 Coda 注入的模型服务时：顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（发给服务的裸模型 ID，不带服务前缀）；地址不是这个形状就不带 `service`，`asked` 写会话所选的型号 ID（Coda 里的那个 ID，带服务前缀）。SDK 的键只是请求名，不是实际型号，不报 `served`；只用了一个模型就不带分项，用了多个模型时请求的那一项写与顶层相同的 `service`、`asked`，其余项按 SDK 的名字作未分层的 `model` 标签。
 - 用 Claude 自己的模型时不带 `service`，分项里 SDK 给了 `canonicalModel` 的报 `served`，只有 SDK 的键的仍是未分层的 `model` 标签。
 
 「模型服务」设置的行为见仓库根 README 的「模型服务」。
+
+### 用量按发生时间上报
+
+SDK 结果里的 `modelUsage` 差值是每个型号的准数，但不说时间。插件另记每次模型响应的用量和收到时刻（主线程与子 Agent），用来把准数分到 UTC 10 分钟时段。
+- 要报的用量全部落在上报所在的时段时，内容不带时间，与以前相同。只要有一笔落在别的时段，`breakdown` 就按型号和时段各列一项，`at` 是该时段最后一次响应的时刻（ISO 8601）。响应盖不住的部分（如 Claude Code 自己的请求）单列一项，不带 `at`，由 Coda 记在结束时。响应合计多于准数时压到准数以内，各项之和始终等于顶层合计。
+- 一次响应跨了时段时，未缓存输入、缓存读和缓存写记在第一次听到它的时段（结束时才给准的也一样）。输出按增加的时刻记：每个时段记这段时间里累计输出多出来的部分，不超过最后一次说的数，中途报过的不再报。
+- 响应按型号名只归对应的型号，超出它的准数就截掉，不分给别的型号；那个型号这次没有用量时整条不用。模型服务上，主线程的响应一律归所选型号，不看它报的名字；子 Agent 的响应照样按名字归，只有这个查询用过的型号才算对得上。名字对不上的响应，逐个时段按各型号还没被响应盖住的量的比例分，四项计数各算各的，不留零头。两个型号只差 `[1m]` 后缀时接口返回的名字分不出是哪个，也按比例分。各型号的总量始终是准数，型号之间的时段分布是近似的。
+- 同一 `message.id` 只算一次。流的 `message_delta` 带最终输出数，优先于完整消息里的数。合成消息不计。
+- 会话恢复后的第一个结果含全部历史，不能取差值；它不带 `modelUsage` 时，下一个带的才当作历史。主线程按结果的 `usage` 记，子 Agent 按它们的响应补上。Claude Code 不转发子 Agent 的流，响应里的输出数只有起始值，所以这一轮子 Agent 的输出会偏少，输入和缓存是准的。
+- 失败的回合把用量写进错误的 `data._meta.coda.usage`，与 `failure` 并列。Claude Code 自己退出时没有结果，按已收到的响应报，只挂在正在跑的那个 prompt 上。没有正在跑的 prompt 时单独报（见下一条），隔离会话空闲时退出也一样。Coda 主动关闭会话时不报。
+- Claude 自主继续的一轮没有回执，用量由让等待项离开 `handling` 的那条 `_coda/wait` 报告带上（`usage`），一轮只带一次。没有报告可带时当场单独报：用一个没用过的 `waitId` 直接报一条 `state: 'done'` 并带上用量。第一次报告就是终态的不登记，Coda 只记用量，正在处理的各项不受影响。
+- `/clear` 会让 `modelUsage` 从零重新累计，并先发 `trigger` 为 `clear` 的 `conversation_reset`，插件据此从零算差值；上一个结果之后、`/clear` 之前听到的响应（如后台子 Agent 的）不会再有结果说到，按响应报。其他 `trigger` 没有确认会清零，不据此归零，以免把历史重报一遍。
+- 结果的用量全为零时（不论成功还是失败），先按响应报，再从下一个带 `modelUsage` 的结果里扣掉，不重复报。先按型号名扣，扣不完的从其余有用量的型号上扣，用量大的先扣。
+- Coda 发起的压缩不报用量，它的响应也不进下一轮。
+- 跨时段而说不出型号的用量（恢复后第一轮没听到主线程的响应、两段不同型号的合在一起报），分项写顶层的 `service`、`asked`；用 Claude 自己的模型时写 `asked`，值是会话所选的型号 ID。Coda 把回合数和不带分项的合计也记在这一行。没跨时段的只报合计。
+- 写出去的型号名都去掉 NUL、截到 200 字（宿主只收这样的，否则整份用量被丢）；收完是空的当作没给，一项一个名字都没有时，跨时段的写会话所选的型号 ID，没跨时段的整份只报合计。
+- 已知的不足：后台子 Agent 的一条响应正好横跨上一轮的结束时，SDK 到下一个结果才计入它，它在上一轮结束前已听到的那部分说不出时间，记在下一次上报时。
 
 ### 模型服务的上下文窗口
 

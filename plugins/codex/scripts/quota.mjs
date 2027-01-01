@@ -37,8 +37,8 @@ export function resource(account, result, workspace) {
   return { name, ...identity(account, workspace), values: values.slice(0, VALUES), buttons };
 }
 
-// The resources: none without a login (the type is then offered under「添加资源」), the login for one. A login Codex says is no
-// longer good is said on its row, which keeps「重新登录」 at hand; one not signed in with ChatGPT has no windows to read. A quota
+// The resources: none without a login (the type is then offered under「设置 › 环境 › Codex」), the login for one. A login Codex says is no
+// longer good is said on its row, with sign-in available in the environment settings; one not signed in with ChatGPT has no windows to read. A quota
 // that cannot be read for any other reason throws.
 export async function resources(server) {
   const { account, workspaceRouting } = await server.request('account/read', { refreshToken: false });
@@ -91,7 +91,7 @@ export function managedResource(account, chosen, { result, error }) {
 }
 
 // The managed accounts' resources, each read by `read` (at most `at` at once). Empty on a new machine: Coda offers the type's
-// signIn under「添加资源」. Existing accounts can be added to or signed in again from a row's「重新登录」. A selection of an account
+// signIn under「设置 › 环境 › Codex」. 「登录或更新账号」adds an account or renews an existing login. A selection of an account
 // not signed in here is a row of its own, saying so. An account whose quota cannot be read for any other reason says so on its
 // row while another account's was read; when none was, the source is what is wrong, and the first of them throws.
 export async function managedResources(accounts, chosen, read, { at = 4 } = {}) {

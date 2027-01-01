@@ -1,6 +1,8 @@
 # Grok
 
-Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的「Grok」显示账号与额度，可从 Coda 安装和登录。
+Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的「Grok」显示账号与额度，可在环境设置中安装和登录。
+
+插件只在会话进程中设置 `GROK_MEMORY=0` 和 `GROK_SESSION_SEARCH=0`，关闭原生跨会话记忆和会话搜索。Grok 仍能按原会话号续聊。未改动运行机的配置、已有历史或 Coda 研究记忆。
 
 清单的 `modes` 是 `manual: null`、`auto: "auto"`、`full: "always-approve"`、`safe: []`、`default: null`（没有人工审批档，新会话未选择时沿用运行机配置）。
 
@@ -12,10 +14,10 @@ Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的�
 
 ## 资源页：账号与额度
 
-资源页的「Grok」显示这台机器上 Grok CLI 的登录与额度，可从 Coda 安装和登录。
+资源页的「Grok」显示这台机器上 Grok CLI 的登录与额度，可在环境设置中安装和登录。
 
 - **CLI**：用 Coda 经 `CODA_TOOLS` 交来的 `grok` 路径（见下面「Grok CLI」），会话、记录、登录、安装用的是同一份；记录和登录不自己找，没有交来时记录写「这台机器上没有 Grok CLI」，登录报「找不到 Grok CLI」。
-- **来源**：有 `$GROK_HOME/auth.json`（默认 `~/.grok`）才算登录了；没有就输出为空，「Grok」出现在「添加资源」里。
+- **来源**：有 `$GROK_HOME/auth.json`（默认 `~/.grok`）才算登录了；没有就输出为空，仍可在「设置 › 环境」选择运行机，展开 Grok，点「登录与账号管理」。
   临时启动一个 `grok agent --no-leader stdio`，经 ACP 依次问 `_x.ai/auth/check_subscription`（顺带续期）、`_x.ai/auth/info`、用量，问完即关，20 秒没答完算失败。
   用量先问 `_x.ai/account/usage`（unified 版 CLI，已移除 `_x.ai/billing`）；只有它回 JSON-RPC `-32601`（方法不存在）时，才在同一个进程里改问 `_x.ai/billing`（1.0.9x 的传统 CLI）。其他错误（如 503、-32603）直接算失败，不回退；报错带上出错的方法名。
   CLI 说没人登录（登录失效或被撤销而文件还在）时输出为空。这些扩展方法是 Grok CLI 的内部接口，升级 CLI 时复核。凭据由 Grok CLI 写入并续期，Coda 不读。

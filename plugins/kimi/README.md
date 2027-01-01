@@ -1,6 +1,6 @@
 # Kimi Code
 
-Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发，读 Kimi 的会话文件报出后台命令与子 Agent；资源页的「Kimi」显示账号与额度，可从 Coda 安装和登录。
+Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发，读 Kimi 的会话文件报出后台命令与子 Agent；资源页的「Kimi」显示账号与额度，可在环境设置中安装和登录。
 
 **审批模式**：ACP 的模式 ID 不变（`default`、`plan`、`auto`、`yolo`），清单 `modes` 是 `manual: "default"`、`auto: "auto"`、`full: "yolo"`、`safe: ["plan"]`、`default: "manual"`。映射按 ACP 的描述修正：`auto` 是「Auto-approve safe operations」（自动批准安全操作），`yolo` 是「Auto-approve everything」（自动批准全部）；短名与之一致（`auto` →「自动审批」，`yolo` →「全部放行」）。这是按 ACP 描述的修正，没有对 Kimi 2.1.1 两种模式的实际工具审批行为做实测，不把它当作已验证的事实。
 
@@ -12,10 +12,10 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 
 ## 资源页：账号与额度
 
-资源页的「Kimi」显示这台机器上 Kimi CLI 的登录与额度，可从 Coda 安装和登录。
+资源页的「Kimi」显示这台机器上 Kimi CLI 的登录与额度，可在环境设置中安装和登录。
 
 - **CLI**：用 Coda 经 `CODA_TOOLS` 交来的 `kimi` 路径（见下面「Kimi CLI」），入口跑会话、记录、登录、安装用的是同一份；记录和登录不自己找，没有交来时记录写「这台机器上找不到 Kimi CLI」，登录报「找不到 Kimi CLI」。
-- **来源**：有 `$KIMI_CODE_HOME/credentials/kimi-code.json`（默认 `~/.kimi-code`）才算登录了；没有就输出为空，「Kimi」出现在「添加资源」里。
+- **来源**：有 `$KIMI_CODE_HOME/credentials/kimi-code.json`（默认 `~/.kimi-code`）才算登录了；没有就输出为空，仍可在「设置 › 环境」选择运行机，展开 Kimi，点「登录与账号管理」。
   账号与额度都问 CLI 自己的本地服务：临时启动 `kimi web --no-open --host 127.0.0.1 --port 0`（临时工作目录，只听回环地址，不开浏览器），
   从启动输出取本次的地址和令牌，账号问 `GET /api/v1/oauth/userinfo`（只取昵称 `nickname` 与会员等级 `userLevelName`，不取手机号、邮箱），
   额度问 `GET /api/v1/oauth/usage`（与终端 `/status` 同用 Kimi 的 `getManagedUsage`），同一次启动问完即关；20 秒没问完算失败，退出宽限 4 秒。

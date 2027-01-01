@@ -28,8 +28,8 @@ export const paths = (env = process.env) => {
 export class StoreError extends Error { code = 'store_unreadable'; }
 // No account is chosen, or the chosen one is not signed in here: the store itself is fine.
 export class NoSelection extends Error { code = 'no_selection'; }
-const unavailable = '账号登录已失效，请在「资源」重新登录该账号';
-const missing = '此账号尚未在插件中登录，请在「资源」重新登录';
+const unavailable = '账号登录已失效，请在「设置 › 环境 › Codex」重新登录该账号';
+const missing = '此账号尚未在插件中登录，请在「设置 › 环境 › Codex」重新登录';
 function privateDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!lstatSync(dir).isDirectory() || lstatSync(dir).isSymbolicLink()) throw new Error('账号目录不可用');
@@ -85,7 +85,7 @@ export async function list(at = paths(), { recoverImport = false } = {}) {
       const auth = readJSON(join(at.native, 'auth.json'));
       if (auth?.tokens?.access_token && auth.tokens.refresh_token) login = readAuth(at.native);
     } catch (error) {
-      if (error.code !== 'ENOENT' && !recoverImport) throw new SignInAgain('无法导入已有 Codex 登录，请从「添加资源」登录 Codex');
+      if (error.code !== 'ENOENT' && !recoverImport) throw new SignInAgain('无法导入已有 Codex 登录，请在「设置 › 环境 › Codex」登录');
     }
     if (login) {
       const id = identity(login.tokens.chatgptAccountId);
@@ -116,9 +116,9 @@ export function selection(at = paths()) {
 // `instanceId`, where the entry has one, tells it from an account of the same identity signed in after it was removed.
 export async function chosen(at = paths()) {
   const accounts = await list(at), account = selection(at);
-  if (account === null) throw new NoSelection('请在「资源」添加或选择一个 Codex 账号');
+  if (account === null) throw new NoSelection('请在「设置 › 环境 › Codex」添加或选择一个 Codex 账号');
   const found = accounts.find(a => a.identity === account);
-  if (!found) throw new NoSelection('所选账号尚未在插件中登录，请在「资源」重新登录该账号');
+  if (!found) throw new NoSelection('所选账号尚未在插件中登录，请在「设置 › 环境 › Codex」重新登录该账号');
   return { id: account, name: found.alias.slice(0, 80), ...(found.instanceId ? { instanceId: found.instanceId } : {}) };
 }
 export async function choose(account, at = paths()) {
@@ -244,10 +244,10 @@ function locate(accounts, found, at) {
   const people = sameWorkspace.map(entry => ({ entry, ...knownUser(entry, at) }));
   const byUser = found.userId && people.find(p => p.userId === found.userId);
   const byEmail = byUser || !found.email ? [] : people.filter(p => p.email === found.email && !(p.userId && found.userId));
-  if (byEmail.length > 1) throw new Error('这个工作区里有多个账号使用同一个邮箱，无法确定是哪一个，请先在「资源」移除多余的账号后再登录');
+  if (byEmail.length > 1) throw new Error('这个工作区里有多个账号使用同一个邮箱，无法确定是哪一个，请先在「设置 › 环境 › Codex」移除多余的账号后再登录');
   const same = byUser || byEmail[0];
   if (same) return { id: same.entry.identity, previous: same.entry };
-  if (people.some(p => !(p.userId && found.userId) && !(p.email && found.email))) throw new Error('这个工作区里已有的账号无法与这次登录的用户区分，请先在「资源」移除该账号后再登录');
+  if (people.some(p => !(p.userId && found.userId) && !(p.email && found.email))) throw new Error('这个工作区里已有的账号无法与这次登录的用户区分，请先在「设置 › 环境 › Codex」移除该账号后再登录');
   return { id: userIdentity(found.userId ?? found.email, found.chatgptAccountId) };
 }
 // Commit a completed device login. Logging in again as the same user replaces their credentials; other accounts (also of the same

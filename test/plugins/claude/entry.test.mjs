@@ -169,8 +169,10 @@ test('session/new lists the concrete models the SDK resolves its rows to, and se
   assert.equal(c.query.options.mcpServers, undefined, 'the servers are not in the SDK\'s options, which would put them in the command line');
   assert.deepEqual(JSON.parse(readFileSync(c.query.options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { coda: { command: 'node', args: ['shim.mjs'] } } });
   assert.equal(c.query.options.sessionId, c.sessionId);
+  assert.deepEqual(c.query.options.disallowedTools, ['SendToProjectContext']);
+  assert.equal(c.query.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
   assert.deepEqual(c.query.options.systemPrompt, { type: 'preset', preset: 'claude_code' });
-  assert.deepEqual(c.query.options.settings, { crossSessionInbound: 'refuse' });
+  assert.deepEqual(c.query.options.settings, { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false });
   assert.equal(c.query.options.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS, '1');
   const set = (configId, value) => c.request('session/set_config_option', { sessionId: c.sessionId, configId, value });
   const changed = (await set('model', 'fixture-model-v1[1m]')).result.configOptions;
@@ -240,13 +242,17 @@ test('session/load resumes the native session it names, and one that is not ther
   const other = await setup(t);
   await other.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal((await other.request('session/load', { sessionId: '00000000-0000-4000-8000-000000000000', cwd: c.cwd, mcpServers: [] })).error.code, -32002);
-  const again = await setup(t, { env: { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' } });
+  const again = await setup(t, { env: { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' } });
   await again.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
   const loaded = (await again.request('session/load', { sessionId: first.sessionId, cwd: c.cwd, mcpServers: [] })).result;
   assert.ok(loaded.configOptions.length);
   assert.equal(queries.get(first.sessionId).options.resume, first.sessionId);
   assert.equal(queries.get(first.sessionId).options.env.CLAUDE_CODE_ENTRYPOINT, 'coda');
   again.sessionId = first.sessionId; again.query = queries.get(first.sessionId);
+  assert.equal(again.query.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  assert.equal(again.query.options.settings.autoMemoryEnabled, false);
+  assert.equal(again.query.options.settings.autoDreamEnabled, false);
+  assert.deepEqual(again.query.options.disallowedTools, ['SendToProjectContext']);
   await again.prompt('history');
   assert.deepEqual(again.said(), ['one|history']);
 });
@@ -1365,7 +1371,7 @@ test('the chosen model service\'s models are listed beside Claude\'s own; a turn
   const second = queries.get(c.sessionId);
   assert.notEqual(second, first); assert.equal(first.closed, true);
   assert.deepEqual([second.options.resume, second.options.model, second.options.permissionMode], [c.sessionId, 'fake/alpha', 'default']);
-  assert.deepEqual(second.options.settings, { crossSessionInbound: 'refuse', ...serviceSettings({ url: service.url }, 'fake/alpha') });
+  assert.deepEqual(second.options.settings, { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false, ...serviceSettings({ url: service.url }, 'fake/alpha') });
   assert.equal(c.said().at(-1), 'hello');
   // Its init names the model as the service does: the session's model stays the service's.
   const model = () => c.updates().findLast(u => u.sessionUpdate === 'config_option_update').configOptions.find(o => o.id === 'model').currentValue;
@@ -1377,7 +1383,7 @@ test('the chosen model service\'s models are listed beside Claude\'s own; a turn
   await set('mode', 'plan'); await set('model', 'other-model'); await set('effort', 'high'); await c.prompt('history');
   const fourth = queries.get(c.sessionId);
   for (const query of [first, second, third, fourth]) assert.equal(query.options.env.CLAUDE_CODE_ENTRYPOINT, 'coda');
-  assert.deepEqual([fourth.options.model, fourth.options.permissionMode, fourth.options.settings], ['other-model', 'plan', { crossSessionInbound: 'refuse', effortLevel: 'high' }]);
+  assert.deepEqual([fourth.options.model, fourth.options.permissionMode, fourth.options.settings], ['other-model', 'plan', { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false, effortLevel: 'high' }]);
   assert.equal(c.said().at(-1), 'hello|again|history', 'one conversation throughout');
   assert.equal(model(), 'other-model');
   // Between Claude's own models the query itself switches, as before.
@@ -1453,15 +1459,23 @@ test('a service that counts a response only at its end has that count told, turn
   assert.equal((await turn({ input_tokens: 100 }, { input_tokens: 900 }))[0], 100);
 });
 
-test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says neither', async t => {
+test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says the session\'s model alone', async t => {
   const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
-  for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', {}]]) {
+  for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', { asked: 'magpie/anthropic/fake/alpha' }]]) {
     const service = await modelService(t, { path });
     const c = await setup(t, { env: service.env });
     await c.open();
     await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
     assert.deepEqual((await c.prompt('hello')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0, ...told } });
   }
+});
+
+test('the session\'s model told as asked is no longer than Coda takes, however long the service names it', async t => {
+  const name = 'x'.repeat(190), service = await modelService(t, { path: '/v1', models: [name] });
+  const c = await setup(t, { env: service.env });
+  await c.open();
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: `magpie/anthropic/${name}` });
+  assert.deepEqual((await c.prompt('hello')).result.usage, { totalTokens: 10, inputTokens: 10, outputTokens: 0, asked: `magpie/anthropic/${name}`.slice(0, 200) });
 });
 
 test('a session with nothing said yet starts afresh on the service\'s model, and no model of another service is chosen while what Claude runs goes on', async t => {
@@ -1498,7 +1512,7 @@ test('a turn stopped while the session moves to the service\'s query ends cancel
   assert.deepEqual((await stopped).result, { stopReason: 'cancelled' });
   assert.equal(c.said().includes('hello'), false, 'the input of a stopped turn is not given');
   // The next turn runs on the service's query, as chosen (its transcript was resumed: the main loop's usage says what it used).
-  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0 } });
+  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0, asked: 'magpie/anthropic/fake/alpha' } });
   assert.equal(queries.get(c.sessionId).options.model, 'fake/alpha');
 });
 
@@ -1518,7 +1532,7 @@ test('without a model service chosen, or with one that cannot list its models, t
   const c = await setup(t, { env: chosen({ 'magpie/anthropic': { plugin: 'magpie', title: 'Magpie · Anthropic', api: 'anthropic-messages', url: 'http://127.0.0.1:1' } }) });
   const models = (await c.open()).configOptions.find(o => o.id === 'model').options.map(o => o.value);
   assert.deepEqual(models, ['fixture-model-v1', 'other-model', 'fixture-model-v1[1m]', 'claude-custom-1']);
-  assert.deepEqual(queries.get(c.sessionId).options.settings, { crossSessionInbound: 'refuse' });
+  assert.deepEqual(queries.get(c.sessionId).options.settings, { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false });
 });
 
 test('a query for the service\'s model that does not start ends the session: the turn fails, and the next is refused rather than left waiting', async t => {

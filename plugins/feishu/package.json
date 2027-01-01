@@ -3,7 +3,7 @@
   "id": "feishu",
   "displayName": "飞书",
   "description": "以飞书 / Lark 用户或自建应用机器人的身份使用飞书，空间里一台常驻机器托管凭据并自动续期",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -30,7 +30,7 @@
           "title": "托管飞书登录",
           "order": 1,
           "default": false,
-          "description": "这台机器保管飞书账号的 refresh_token 并负责续期，资源页的「飞书」账号也只在这里登录。空间里只在一台常驻机器上打开。"
+          "description": "这台机器保管飞书账号的 refresh_token 并负责续期，飞书账号只在这台机器的环境设置中登录。空间里只在一台常驻机器上打开。"
         },
         "feishu.accounts": {
           "type": "object",
@@ -82,7 +82,7 @@
                   "机器人"
                 ],
                 "default": "user",
-                "description": "feishu-cli 默认以谁的身份运行。用户：登录的那个人，须先在「资源」页登录。机器人：应用自己，填好 App ID 与 App Secret 就能用，不用登录。单次切换用命令的 --as 或环境变量 CODA_FEISHU_IDENTITY（user 或 bot）。"
+                "description": "feishu-cli 默认以谁的身份运行。用户：登录的那个人，须先在「设置 › 环境 › 飞书」登录。机器人：应用自己，填好 App ID 与 App Secret 就能用，不用登录。单次切换用命令的 --as 或环境变量 CODA_FEISHU_IDENTITY（user 或 bot）。"
               },
               "ownerEmail": {
                 "type": "string",

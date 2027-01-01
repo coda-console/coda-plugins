@@ -144,7 +144,7 @@ test('执行者从需求分支当前 head 开工；交付推到临时分支，�
   const call = f.calls('agent')[0];
   assert.deepEqual(call.args.slice(0, -2), ['--commit', branchHead, '--title', '输入框可以输入', '--agent', 'codex', '--model', 'cheap', '--effort', 'low', '--mode', 'auto',
     '--option', 'fast-mode=true', '--json']);
-  for (const text of ['执行者', '不再委派', 'AGENTS.md', '不推送', '不写防御性、冗余', '直接运行与本次改动直接相关的测试或构建', '输入框没反应']) assert.ok(call.prompt.includes(text), text);
+  for (const text of ['执行者', '不再委派', 'AGENTS.md', '不推送', '不写防御性、冗余', '自行判断是否需要本地测试或构建', '输入框没反应']) assert.ok(call.prompt.includes(text), text);
   assert.ok(!call.prompt.includes('跟上目标分支'), '普通的块不带跟上目标分支的说明');
   const head = f.run('gate').outputs.head;
   assert.equal(head, f.state().executor.head);
@@ -605,12 +605,12 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.doesNotMatch(workflow, /ultra|codex|claude|kimi|grok|opencode|cursor|gpt|sonnet|opus|haiku|gemini/i);
 });
 
-test('执行者固定说明：直接运行与改动相关的测试或构建，验证命令传出原始退出码，改坏验证只跑命中的用例，结果自己送回、不另起 Monitor', t => {
+test('执行者固定说明：按需选择本地测试或构建，验证命令传出原始退出码，改坏验证只跑命中的用例，结果自己送回、不另起 Monitor', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute');
   const prompt = f.calls('agent')[0].prompt;
   assert.doesNotMatch(prompt, /\bstatus=/);
   assert.doesNotMatch(prompt, /check\.sh backend|完整 workflows 套件|客户端编译/);
-  for (const text of ['直接运行与本次改动直接相关的测试或构建', '与改动无关的全套或界面检查不在这里重复',
+  for (const text of ['自行判断是否需要本地测试或构建', '流程在审查前自动跑项目检查',
     '验证命令必须把原始检查的退出码传出去', 'rc=0; <检查> > "$log" 2>&1 || rc=$?; tail -n 80 "$log"; exit "$rc"',
     '改坏验证（故意改错看测试红）只跑命中的那个用例，沿用默认时限；挂住了先定位原因，不要调大时限重跑',
     '不能只 echo 退出码，不能让最后一条 tail / grep / cmp 决定成败', '流程运行的结果会自己送回，不要另起 Monitor 或后台任务去盯日志']) assert.ok(prompt.includes(text), text);
@@ -771,7 +771,7 @@ const withReport = done => `我先读一下代码。\n\n进度：改好了，跑
 test('执行者交块的格式：固定说明要求最后一条以「交付说明」开头给两段；审查卡只放最后一条回复，没按格式时放全部并说明', t => {
   const f = fixture(t); f.task('one', withReport('能输入：做到了')); f.run('execute'); f.delivered();
   const prompt = f.calls('agent')[0].prompt;
-  for (const text of ['回答的最后一条消息以单独一行「交付说明」开头', '1. 任务书的完成标准逐条：做到了，还是没做到及原因。', '2. 怎么把改动跑起来验的：命令或操作与结果；没跑就写「没跑」和原因。']) assert.ok(prompt.includes(text), text);
+  for (const text of ['回答的最后一条消息以单独一行「交付说明」开头', '1. 任务书的完成标准逐条：做到了，还是没做到及原因。', '2. 验证依据、结果和未验证部分。']) assert.ok(prompt.includes(text), text);
   assert.ok(prompt.indexOf('交付说明') < prompt.indexOf('输入框没反应'), '格式要求在固定说明里，任务书前面');
   assert.equal(f.run('review').outputs.answer, '## 交付说明\n1. 能输入：做到了\n2. node --test one.test.mjs，通过');
   assert.equal(f.decide('revise', '再改'), 'revise');

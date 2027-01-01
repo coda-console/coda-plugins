@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The `coda/resource@1` record of the「Kimi」type, printed once. No login file here shows no resource (the type is then offered under
-// 「添加资源」); a login file that cannot be read, one Kimi refuses, or a login without its CLI is one row saying so. The record always
+// 「设置 › 环境 › Kimi」); a login file that cannot be read, one Kimi refuses, or a login without its CLI is one row saying so. The record always
 // carries the sign-in, which the page offers with an install first when the CLI is not there. A CLI that cannot be asked, or whose
 // answer cannot be understood or has no quota, fails the command (exit 1, the reason on the last line of its standard error), which
 // keeps the record Coda has. Who is signed in is asked once for each

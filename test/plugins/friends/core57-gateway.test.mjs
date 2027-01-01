@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
@@ -1421,9 +1422,11 @@ test(`Core ${level} lends native Codex through the real Friends gateway and forg
     const output = readFrames((await answered(await open('runtime-out', { participant, connection }))).body);
     assert.deepEqual((await output.next()).value, { ready: true });
     assert.ok(delegated.some(call => call.signed && call.path.includes('/streams/runtime-out')));
-    const ledger = JSON.parse(await readFile(join(dir, 'holder', 'plugins', 'friends', 'rpc', 'agent-participants.json'), 'utf8'));
-    assert.ok(Object.values(ledger.entries).some(item => item.participant === participant && item.delegated
-      && item.isolation.rootAuthor === root.author && item.isolation.machine === borrowerIdentity.author));
+    const ledger = new DatabaseSync(join(dir, 'holder', 'plugins', 'friends', 'rpc', 'agent-participants.sqlite'), { readOnly: true });
+    const bound = ledger.prepare('SELECT isolation_json FROM participants WHERE participant = ? AND delegated = 1').all(participant);
+    ledger.close();
+    assert.ok(bound.map(row => JSON.parse(row.isolation_json)).some(isolation =>
+      isolation.rootAuthor === root.author && isolation.machine === borrowerIdentity.author));
     const message = (method, params) => ({ jsonrpc: '2.0', id: randomUUID(), method, params });
     const send = frame => open('runtime-in', { connection }, frame);
     async function reply(id) {

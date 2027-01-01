@@ -23,7 +23,7 @@ import { codexOptionsAsShown } from './options.mjs';
 import { instructedCodexThreads } from './instructions.mjs';
 import { promptRequiredCodexSteering } from './steering.mjs';
 import { servedCodexModels } from './providers.mjs';
-import { countedCodexUsage } from './usage.mjs';
+import { countedCodexUsage, usage } from './usage.mjs';
 import { input, listen, relayedCodexStreams } from './relay.mjs';
 import { CodexWaits } from './waits.mjs';
 import { CodexReviews } from './reviews.mjs';
@@ -33,11 +33,13 @@ import { reportedCodexCompactions } from './compaction.mjs';
 import { codexDisplayNames } from './display.mjs';
 import { trustedCodaMcpRequests } from './mcp-policy.mjs';
 import { writableCodexSessionTmp } from './session-tmp.mjs';
+import { disableCodexMemory, withoutNativeMemory } from './memory.mjs';
 import { refreshOnCodexQuota } from './quota.mjs';
 import { CodexQuestions, shownCodexAsyncMessages } from './questions.mjs';
 import { CodexUnrecognized, listenUnrecognized, reportedCodexUnrecognized } from './unrecognized.mjs';
 
 const env = process.env;
+env.CODEX_CONFIG = JSON.stringify(withoutNativeMemory(JSON.parse(env.CODEX_CONFIG || '{}')));
 // Coda owns the permission boundary. An explicit launch mode or later ACP selection still wins.
 env.INITIAL_AGENT_MODE ??= 'agent-full-access';
 // A consumer of the space's hosting runs no Codex of its own: one given by `CODEX_PATH` would go round the centre's account.
@@ -87,7 +89,7 @@ listenExit(exit => {
   if (waits.stopping) return;
   const message = describeExit(exit);
   process.stderr.write(`${message}\n`);
-  for (const each of waits.fail(message)) say(each);
+  for (const each of waits.fail(message, usage.ended)) say(each);
 }, () => { for (const each of waits.endTasks(waits.stopping ? 'cancelled' : 'failed')) say(each); });
 listenUnrecognized(report => { for (const each of unrecognized.report({ ...report, sessionId: report.sessionId ?? waits.root })) say(each); });
 readLines(process.stdin).on('line', line => {
@@ -105,6 +107,6 @@ registerHooks({ load(url, context, nextLoad) {
   if (url !== adapter.href) return loaded;
   const source = reportedCodexUnrecognized(shownCodexAsyncMessages(reportedCodexCompactions(reportedCodexSleeps(reportedCodexFailures(codexOptionsAsShown(relayedCodexStreams(orderedCodexTitles(followCodexProcessExit(continuedCodexSubagents(
     promptRequiredCodexSteering(instructedCodexThreads(countedCodexUsage(servedCodexModels(networkedCodexDevelopment(manualCodexApproval(writableCodexSessionTmp(trustedCodaMcpRequests(Buffer.from(loaded.source).toString('utf8')))))))))))))))))));
-  return { ...loaded, source: refreshOnCodexQuota(source) };
+  return { ...loaded, source: refreshOnCodexQuota(disableCodexMemory(source)) };
 } });
 await import(adapter.href);

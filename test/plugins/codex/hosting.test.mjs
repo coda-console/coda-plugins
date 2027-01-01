@@ -42,7 +42,7 @@ function accounts({ selection = ACCOUNT, list = [{ identity: ACCOUNT, alias: EMA
     list: async () => state.list, peekAccounts: () => state.list, selection: () => state.selection,
     chosen: async () => {
       const found = state.list.find(a => a.identity === state.selection);
-      if (!found) throw new NoSelection('请在「资源」添加或选择一个 Codex 账号');
+      if (!found) throw new NoSelection('请在「设置 › 环境 › Codex」添加或选择一个 Codex 账号');
       return { id: found.identity, name: found.alias };
     },
     leaseTokens: lease ?? (async (account, at, options) => {

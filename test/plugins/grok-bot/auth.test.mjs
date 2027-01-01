@@ -34,7 +34,7 @@ test('failed refresh asks for login; network failure never retries an ambiguous 
     calls++;
     return new Response('{}', { status: new URL(url).pathname === '/oauth/token' ? 400 : 401 });
   } });
-  await assert.rejects(auth.client.request('ListGrokBotAgents', {}), /资源页/);
+  await assert.rejects(auth.client.request('ListGrokBotAgents', {}), /「设置 › 环境 › Grok Bot」重新登录/);
   assert.equal(calls, 2);
   auth.transport.fetcher = async () => { calls++; throw new Error('connection lost'); };
   await assert.rejects(auth.client.request('SendGrokBotUserMessage', {}), /connection lost/);

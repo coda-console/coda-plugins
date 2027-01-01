@@ -12,12 +12,12 @@ plugins/codex/           Codex：入口在同一进程里运行锁定版本的 c
 plugins/claude/          Claude SDK：基于 Claude Agent SDK 的 ACP 入口（npm 依赖），资源「Claude」
 plugins/kimi/            Kimi Code：在运行机的 kimi acp 与 Coda 之间转发，资源「Kimi」
 plugins/grok/            Grok：转发运行机上 Grok CLI 的 ACP，并适配审批模式，资源「Grok」
-plugins/grok-bot/        Grok Bot：每个云端 Bot 的原生主会话是一条会话 Provider 记录，资源页登录
+plugins/grok-bot/        Grok Bot：每个云端 Bot 的原生主会话是一条会话 Provider 记录，环境设置登录
 plugins/opencode/        OpenCode：在运行机的 opencode acp 与 Coda 之间转发，送入所选模型服务，模型按来源分组
 plugins/cursor/          Cursor：直接启动运行机的 cursor-agent acp
 plugins/pi/              Pi：每个会话起一个运行机的 pi --mode rpc，在 ACP 与 Pi 的 JSONL RPC 之间转换（迁自 sealiu1997/coda_plugins_pi_agent）
-plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，资源页登录
-plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按环境路由账号，用户或机器人身份），资源页登录
+plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，环境设置登录
+plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按环境路由账号，用户或机器人身份），环境设置登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/gemini-bridge/   Gemini Bridge：自动准备并按需托管本机网页桥，也可连接外置网页桥，提供纯文本 OpenAI Chat 模型服务，默认关闭
@@ -68,8 +68,8 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 | `gemini-bridge` | `express` 5.3.0 | 本人授权的 Gemini 临时对话和[配套用户脚本](plugins/gemini-bridge/README.md#首次安装)，外置模式自备网关与上游脚本 |
 | `codex` | `@agentclientprotocol/codex-acp` 1.12.0、`@openai/codex` 0.169.0；`overrides` 让 codex-acp 用同一个 `@openai/codex`；`proper-lockfile` 4.1.2（多账号的凭据锁） | — |
 | `claude` | `@agentclientprotocol/sdk` 1.4.0、`@anthropic-ai/claude-agent-sdk` 0.3.312（平台二进制是 SDK 自己的可选依赖） | — |
-| `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |
-| `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；资源页上可从 Coda 安装、登录） |
+| `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；可在环境设置安装、登录） |
+| `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；可在环境设置安装、登录） |
 | `opencode` | `jsonc-parser` 3.3.1 | 已登录的 OpenCode CLI 2.1.4 及以上（设置动作安装或升级，OpenCode 1 升到 2） |
 | `friends` | `@coda-console/protocol` 6.79.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
 | `friend-chat` | `@coda-console/protocol` 6.29.0（引用片段的格式与会话标题的上限照 `coda/session@1`；`accord` 子路径的展示名、撞号加位与几何纹格子） | — |
@@ -348,7 +348,7 @@ Codex 用普通 ACP 选择型配置项 `service-tier`（「速度」）报告速
 - 首次使用会把运行机 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）里的 ChatGPT 登录导入，作为第一个
   普通受控账号并默认选用。原文件保留；之后的凭据、续期与选择都由插件维护，原登录文件后续变化不会替换受控账号。
   只有系统钥匙串里的凭据无法从文件导入，需要在插件中登录一次。
-- 没有已有登录时，从「资源 › 添加资源 › Codex」完成设备码登录。已有账号后，通过账号那一行「···」里的「重新登录」
+- 没有已有登录时，在「设置 › 环境」选运行机，展开 Codex，点「登录与账号管理」完成设备码登录。已有账号后，用「登录或更新账号」
   添加其他账号；登录同一身份会更新其凭据。添加第二个账号不会改变已选账号。
 - 打开后「Codex」不再显示 Codex 自己的登录，只显示管理的账号（资源类型 `accounts`，标题同为「Codex」，同一账号在几台上合成一行）。原 Codex 登录入口也改为添加账号，
   避免建立另一套登录；没有「使用本机账号」。
@@ -475,7 +475,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 - Coda 关会话是对 Agent 的进程组发 SIGTERM，0.8 秒后 SIGKILL：收到 SIGTERM 要尽快退出。
 - 一轮之外的审批与提问 Coda 一律拒绝，除非正有活动在 `handling`（那是一轮自主轮次）。
 
-**资源**（`coda/resource@1`，例子见 `plugins/claude`）：插件写资源记录，资源页只读记录、调操作。清单里两处：
+**资源**（`coda/resource@1`，例子见 `plugins/claude`）：插件写资源记录，资源页展示状态和用量。登录、安装与资源按钮都在「设置 › 环境」的对应插件中。清单里两处：
 `contributes.records` 里 `{ "kind": "coda/resource@1", "command": "scripts/resource.mjs" }`（可选 `every`，不短于 `PT1M`，按周期重跑），
 `contributes.protocolImplementations` 里 `{ "kind": "coda/resource@1", "commands": { "act": "scripts/act.mjs" } }`（`act`、`sign-in`、`install` 有哪个写哪个）。
 `contributes.resources`、`contributes.panels` 已退役：清单里还写着的插件，Coda 判「需要更新」，`coda plugin check` 报 `manifest.retired`。
@@ -493,7 +493,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 | `error` | 可省：哪里不对，一行不超过 80 字 |
 | `buttons` | 必写，至多 8 个按钮，每个 `label` 和 `action`（调 `act` 操作）、`view`（插件的视图）或 `url`（`https://` 网页）之一，可选 `args`（序列化后不超过 4096 字节）、`disabled`、`confirm` |
 
-`name` 与 `values` 至少有一个。没有副标题、说明行或整段文字：资源页上只有类型名、名字、读数与按钮，要说明的写进插件自己的文档或视图。
+`name` 与 `values` 至少有一个。没有副标题、说明行或整段文字：资源页上只有类型名、名字、读数与状态，要说明的写进插件自己的文档或视图。
 - **`act` 命令**：点按钮（并确认）后 Coda 运行它，`{ action, args }` 在标准输入里，至多 10 分钟；成功就在标准输出写 `{}`，失败退出 1、原因写在标准错误的最后一行；不认识的动作要让调用失败。
 - 命令的环境是后端的环境（不带会话 ID）加上插件进程的那组变量（同上），`PATH` 最前面是 Coda 后端的 `node`；`CODA_GROUPS_STATE` 是这一刻这个后端各并发组的占用与排队（`{now, groups}`）。
 
@@ -625,6 +625,8 @@ node scripts/check-plugins.mjs   # plugins/* 的 package.json 对协议 schema�
 
 ## 开发
 
+本地按需选用以下命令。
+
 ```sh
 npm ci
 node scripts/install-plugins.mjs          # 在每个带 package-lock.json 的插件目录里 npm ci（照 Coda 装版本目录的参数）
@@ -640,7 +642,9 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 本地每轮最多并行跑 3 个测试文件。默认测试、手动全量复跑（`npm run test:all`）、块检查和分组、分片复跑共用当前 Git 工作树的锁。重复启动会报错退出，等前一轮结束再重试。不同工作树可以同时跑。
 
-GitHub PR CI 检查插件版本和所有插件的清单与工作流，同时把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
+GitHub PR CI 始终检查插件版本和所有插件的清单与工作流，结果汇总到 `check`。如果能确认整个 PR 只改了仓库根 `AGENTS.md` 或 `.coda/review.md` 的普通文本（可同时修改），就跳过测试分片。增删、改名、文件模式变化或无法确认范围时照跑全量。发布时始终跑全量。
+
+全量测试把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
 新增的测试文件自动进分片，没有实测数字的先按半秒估；分片之间差得多了，就照日志里的 `[文件耗时]` 行更新 `ci-durations.json`。
 复跑某个分片用 `node scripts/ci-tests.mjs --shard 3/12`。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。

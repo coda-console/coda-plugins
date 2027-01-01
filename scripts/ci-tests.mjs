@@ -2,6 +2,7 @@
 // 新文件自动进来：没有实测数字的按 DEFAULT_SECONDS 估。
 // --changed <base>：块阶段的 Coda 项目检查（.coda/workflows/plugin-check.bpmn）只跑与 <base> 的分叉点相比改动涉及的插件的测试。
 // npm test（--local）用同一套筛选规则，再看暂存、未暂存和未跟踪的文件。
+import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { globSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -14,6 +15,31 @@ import fileDurations from '../test/file-durations.mjs';
 
 const testArgs = ['--import', './test/coda-view-loader.mjs'];
 export const pattern = 'test/**/*.test.mjs';
+
+// 只认事件中这版 PR 从分叉点到 head 的完整差异。改名拆成删、增，普通文件两端都读原始内容。
+export function rulesOnly(pr, cwd = process.cwd()) {
+  const count = pr?.changed_files, base = pr?.base?.sha, head = pr?.head?.sha;
+  if (![1, 2].includes(count) || ![base, head].every(sha => /^[0-9a-f]{40}$/.test(sha))) return false;
+  const git = (...args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  try {
+    if (git('rev-parse', '--is-shallow-repository').toString().trim() !== 'false') return false;
+    const fields = git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--ignore-submodules=none',
+      '--merge-base', base, head, '--').toString().split('\0');
+    if (fields.pop() !== '' || fields.length !== 2 * count) return false;
+    for (let i = 0; i < fields.length; i += 2) {
+      if (!['AGENTS.md', '.coda/review.md'].includes(fields[i + 1])) return false;
+      const match = /^:100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M$/.exec(fields[i]);
+      if (!match) return false;
+      for (const hash of match.slice(1)) {
+        const blob = git('cat-file', 'blob', hash);
+        if (!isUtf8(blob) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(blob.toString())) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false; // 提交、分叉点或文件读不全，照跑全部分片。
+  }
+}
 
 export function testGroups(cwd = process.cwd()) {
   return Object.groupBy(globSync(pattern, { cwd }).sort(), file => {
@@ -115,6 +141,11 @@ async function runFiles(files, { shard = false } = {}) {
 }
 
 async function main([group, base]) {
+  if (group === '--rules-only') {
+    const { pull_request } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+    console.log(`only=${rulesOnly(pull_request)}`);
+    return;
+  }
   if (group === '--matrix') {
     console.log(JSON.stringify(Object.keys(testGroups())));
     return;

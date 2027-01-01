@@ -257,7 +257,7 @@ test('authentication rejected (401/403, or refresh failed) says effects none; ot
   const f=await fixture(t); const original=f.native.handler;
   const reply=status=>(method,params)=>method==='SendGrokBotUserMessage'?new Response('{}',{status}):original(method,params);
   f.native.handler=reply(401);
-  await assert.rejects(f.provider.post({text:'a'},call(f,'a')),{code:'unauthorized',effects:'none',message:/请在资源页重新登录.*HTTP 401/});
+  await assert.rejects(f.provider.post({text:'a'},call(f,'a')),{code:'unauthorized',effects:'none',message:/请在「设置 › 环境 › Grok Bot」重新登录.*HTTP 401/});
   f.native.handler=reply(403);
   await assert.rejects(f.provider.post({text:'b'},call(f,'b')),{code:'unauthorized',effects:'none',message:/^(?!.*重新登录)/s});
   for (const status of [400,429,500]) {
@@ -291,7 +291,7 @@ test('renewal failing after a 401 says effects none whether offline or timed out
   await assert.rejects(f.provider.post({text:'c'},call(f,'lost')),{code:'unknown',effects:'unknown',message:'lost'});
   f.auth.use({accessToken:'fixture',refreshToken:'refresh'});
   f.native.handler=renew(()=>new Response('{}',{status:401}));
-  await assert.rejects(f.provider.post({text:'d'},call(f,'again')),{code:'unauthorized',effects:'none',message:/请在资源页重新登录/});
+  await assert.rejects(f.provider.post({text:'d'},call(f,'again')),{code:'unauthorized',effects:'none',message:/请在「设置 › 环境 › Grok Bot」重新登录/});
 });
 
 test('the Bot list loop shows the original error when renewal fails offline, and asks for login when it is rejected', async t => {
@@ -310,7 +310,7 @@ test('the Bot list loop shows the original error when renewal fails offline, and
     return method==='GetMe'?new Response('{}',{status:401}):original(method,params);
   };
   await f.provider.sync();
-  assert.equal(reason(),'请在资源页重新登录');
+  assert.equal(reason(),'请在「设置 › 环境 › Grok Bot」重新登录');
 });
 
 test('widget answer refused (false) says effects none; a missing field stays unknown', async t => {

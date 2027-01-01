@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { agentValueProblem } from '@coda-console/protocol/agent';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { pluginDir, resolveFrom } from '../plugin.mjs';
-import { CodexLoginError, explainCodexError, codexFailureData, reportedCodexFailures } from '../../../plugins/codex/agent/errors.mjs';
+import { CodexLoginError, explainCodexError, codexFailureData, failedWithUsage, reportedCodexFailures } from '../../../plugins/codex/agent/errors.mjs';
+import { codexUsage } from '../../../plugins/codex/agent/usage.mjs';
 import { SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
 
 const fixture = fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url));
@@ -64,6 +65,16 @@ test('packaged login errors keep the message and classify failed routing, transp
     assert.deepEqual(classified, failure);
     if (classified) assert.equal(agentValueProblem('failure.json', classified), null);
   }
+});
+
+test('a sign-in that failed keeps its code, message and category beside what was used before it', () => {
+  class RequestError extends Error { constructor(code, message, data) { super(message); Object.assign(this, { code, data }); } }
+  const usages = codexUsage(), state = { sessionId: 's', codaModel: 'gpt-5.5', codaRequested: null }, count = { inputTokens: 5, outputTokens: 1 };
+  usages.notice('s', { method: 'turn/started', params: { turn: { id: 't' } } });
+  usages.notice('s', { method: 'thread/tokenUsage/updated', params: { threadId: 's', turnId: 't', tokenUsage: { total: count, last: count } } });
+  const login = new CodexLoginError(Object.assign(new Error('没有选'), { code: 'no_selection' })), failed = failedWithUsage(login, state, RequestError, usages);
+  assert.deepEqual([failed.code, failed.message, failed.data._meta.coda.failure], [login.code, login.message, login.data._meta.coda.failure]);
+  assert.equal(failed.data._meta.coda.usage.totalTokens, 6);
 });
 
 test('native service failures expose facts; quota, authentication and bad requests never inherit Internal error retryability', () => {
@@ -186,6 +197,54 @@ for (const [name, env, input] of [
     { kind: 'quota_exhausted', ...(resetAt ? { resetAt } : {}) } : input === 'login' ? { kind: 'auth_required', login: 'ChatGPT 账号' } : input ? { kind: 'service_unavailable', input } : undefined);
   if (resetAt) assert.match(reply.error.message, /try again at <t:2026-11-11T19:00:00Z>/);
   assert.equal((await readFile(join(root, 'prompts.ndjson'), 'utf8')).trim().split('\n').length, 1);
+});
+
+for (const [name, env, failure] of [
+  ['quota exhausted', { FAKE_CODEX_MODEL_ERROR: 'usageLimitExceeded' }, { kind: 'quota_exhausted' }],
+  ['a service failure', { FAKE_CODEX_MODEL_ERROR: 'internalServerError', FAKE_CODEX_MODEL_MESSAGE: 'Internal error' }, { kind: 'service_unavailable', input: 'accepted' }],
+  ['content blocked', { FAKE_CODEX_MODEL_ERROR: 'cyberPolicy', FAKE_CODEX_MODEL_MESSAGE: 'blocked' }, undefined],
+]) test(`a turn Codex failed with ${name} tells what it used beside its failure, and the next turn only its own`, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-spent-')), codex = join(root, 'codex');
+  await writeFile(codex, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`); await chmod(codex, 0o700);
+  const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} ${quote(join(pluginDir('codex'), 'agent/entry.mjs'))}`, cwd: root,
+    env: { ...process.env, ...env, FAKE_CODEX_TOKENS: '2', FAKE_CODEX_STATE: root, CODEX_PATH: codex, CODEX_HOME: join(root, 'home') } });
+  t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
+  const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const session = await request('session/new', { cwd: root, mcpServers: [] });
+  const ask = () => request('session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'task' }] });
+  const { error } = await ask(), { usage, ...coda } = error.data._meta.coda;
+  assert.deepEqual(coda, failure ? { failure } : {});
+  assert.equal(error.data.codexErrorInfo, env.FAKE_CODEX_MODEL_ERROR);
+  assert.deepEqual([usage.totalTokens, usage.inputTokens, usage.outputTokens, usage.cachedReadTokens], [60, 30, 20, 10]);
+  assert.equal((await ask()).result.usage.totalTokens, 60);
+});
+
+for (const [name, env, lend, failure] of [
+  ['the runner of a lent session ends', { FAKE_CODEX_EXIT: '7' }, {}, { kind: 'session_ended' }],
+  ['the lender could not refresh its login', { FAKE_CODEX_MODEL_ERROR: 'unauthorized' }, { fault: '出借的登录不可用' }, undefined],
+  ['a lent session meets its limit', { FAKE_CODEX_MODEL_ERROR: 'usageLimitExceeded' }, {}, { kind: 'quota_exhausted' }],
+]) test(`the sealed entry tells what a failed turn used: ${name}`, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-lend-spent-'));
+  const script = `
+    import { startIsolatedAcp } from '${new URL('../../../plugins/codex/agent/sealed-entry.mjs', import.meta.url)}';
+    const lend = {};
+    process.on('SIGUSR2', () => Object.assign(lend, ${JSON.stringify(lend)}));
+    await startIsolatedAcp({ root: process.cwd(), workspace: '/workspace/view/ws', mounted: true, lend,
+      launch: { command: process.execPath, args: ['--import', 'data:text/javascript,process.send({})', ${JSON.stringify(fixture)}], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] } });`;
+  const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} --input-type=module -e ${quote(script)}`,
+    cwd: root, env: { ...process.env, ...env, FAKE_CODEX_TOKENS: '2', FAKE_CODEX_THREAD: '01a2cbe8-7dca-7370-b23c-12cc8f3482af', FAKE_CODEX_STATE: root, HOME: root, CODEX_HOME: root } });
+  t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
+  const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const session = await request('session/new', { cwd: root, mcpServers: [] });
+  assert.equal(session.error, undefined, JSON.stringify(session));
+  if (lend.fault) { process.kill(peer.child.pid, 'SIGUSR2'); await new Promise(resolve => setTimeout(resolve, 200)); }
+  const { error } = await request('session/prompt', { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'task' }] });
+  assert.ok(error);
+  if (lend.fault) assert.equal(error.message, lend.fault);
+  assert.deepEqual(error.data?._meta?.coda?.failure, failure);
+  assert.equal(error.data?._meta?.coda?.usage?.totalTokens, 60, JSON.stringify(error));
 });
 
 test('Codex quota reset comes only from the failed request, with no machine-time-zone guesses', () => {

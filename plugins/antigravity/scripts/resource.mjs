@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The `coda/resource@1` record of the「Antigravity」type, printed once. No login here shows no resource (the type is then offered
-// under「添加资源」); a login with no CLI (none in CODA_TOOLS: Coda found none) is one row saying so, and the sign-in stays offered
+// under「设置 › 环境 › Antigravity」); a login with no CLI (none in CODA_TOOLS: Coda found none) is one row saying so, and the sign-in stays offered
 // (it is how a machine without the CLI gets it). Shown with a login: the quota of each model group (the CLI's own read-only usage
 // report, which opens no session and spends nothing) and the CLI's version. There is no cheap, reliable place for the email, so no
 // account is shown. What cannot be read otherwise (a keychain that cannot be asked, a CLI that cannot say its version, a usage

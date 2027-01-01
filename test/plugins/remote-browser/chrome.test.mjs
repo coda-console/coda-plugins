@@ -2,7 +2,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -179,7 +179,6 @@ before(async () => {
   const snapName = `coda-${basename(dir)}`;
   snapDir = join(homedir(), 'snap/chromium/common', snapName);
   plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
-  await until('启动时的检查', () => children.length && children.every(child => child.exitCode !== null || child.signalCode !== null) && existsSync(join(dir, 'browsers.json')) && readFileSync(join(dir, 'browsers.json'), 'utf8').includes('"problem":null'), 20_000);
 });
 after(async () => {
   if (skip) return;

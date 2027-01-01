@@ -1,7 +1,7 @@
 {
   "name": "@coda-console/gemini-bridge",
   "id": "gemini-bridge",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "displayName": "Gemini Bridge",
   "description": "在本机准备并托管 Gemini 网页桥，为 Pi 提供纯文本 OpenAI Chat，也可连接已有的本机网页桥。",
   "icon": {
@@ -40,7 +40,7 @@
           "type": "boolean",
           "order": 0,
           "default": false,
-          "description": "在本机 3182 端口启动网页桥。请到资源页连接本人授权的 Gemini 标签页。选择此来源的会话内容和工具结果将发送给 Gemini。"
+          "description": "在本机 3182 端口启动网页桥。请到「设置 › 环境 › Gemini Bridge › 管理资源」连接本人授权的 Gemini 标签页。选择此来源的会话内容和工具结果将发送给 Gemini。"
         },
         "gemini-bridge.enabled": {
           "title": "使用外置网页桥",

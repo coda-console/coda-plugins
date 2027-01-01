@@ -19,7 +19,7 @@ import { GUEST_HOME, RUN_RENEWED_AFTER_MS } from './layer.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { SandboxHistory, bindingPath } from './linux.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
-import { claudeFailure } from './errors.mjs';
+import { claudeFailure, withUsage } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
@@ -220,8 +220,10 @@ export class ClaudeSession {
     // The native loop's state as the SDK last said it (session_state_changed: running, requires_action, idle), never as the
     // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
     this.execution = null;
-    // What the prompts use, from the SDK's cumulative modelUsage (usage.mjs): told in the prompt's response as `usage`.
-    this.usage = new PromptUsage();
+    // What the prompts use, from the SDK's cumulative modelUsage, and when, from the responses heard (usage.mjs): told in the prompt's
+    // response as `usage`, in its error, or, a turn of Claude's own, in the report that ends what it handled; what neither
+    // can tell, in a report of its own (tellUsage).
+    this.usage = new PromptUsage({ now });
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
   connect(stream) {
@@ -327,6 +329,11 @@ export class ClaudeSession {
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
+      // Claude Code's own environment notes speak of the machine it runs on, and it has no public option to change them. Outside
+      // Nocturne with a login shell from the project machine its `SHELL` is that one (below), so the Shell it names is right. In
+      // Nocturne only a Mac lender's can be (a Linux one's is the guest's), so the Shell is always named there.
+      // Remove this once Claude Code officially lets a host say which machine the notes are of.
+      if (facts) context += `\nClaude Code 自己写的环境说明里，${this.lent || !facts.loginShell ? 'Platform、Shell 和 OS Version' : 'Platform 和 OS Version'} 说的是它自己运行的机器，不是执行命令的机器，写命令时以这里为准。`;
       // The project machine searches the workspace alone (layer.mjs RG); elsewhere on its tree Grep and Glob go over the mount.
       if (this.layer?.tmp) context += '\n文件工具可以直接读写这台机器上的其他目录。搜索工作区以外的目录请在 Bash 里用 rg、grep 或 find，Grep 和 Glob 在那里很慢。';
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
@@ -373,14 +380,16 @@ export class ClaudeSession {
         systemPrompt: { type: 'preset', preset: 'claude_code', ...(append ? { append } : {}) },
         // Sessions reach each other through Coda's send, which the user approves and both threads show. A native peer
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
-        settings: { crossSessionInbound: 'refuse' },
+        settings: { crossSessionInbound: 'refuse', autoMemoryEnabled: false, autoDreamEnabled: false },
+        // The native project context tool can quote past sessions. Keep the current transcript for resume.
+        disallowedTools: ['SendToProjectContext'],
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
         // A packaged session always has its own list, empty or not, so that Claude Code never looks for another.
         ...(Object.keys(servers).length || this.packaged || this.borrowed ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
-        env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+        env: { ...environment, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
           ...(shell ? { CLAUDE_CODE_SHELL: shell } : {}),
           ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}), ...this.layout?.env },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
@@ -407,11 +416,11 @@ export class ClaudeSession {
           allowedTools: [...(this.lent ? READING_TOOLS : []), ...Object.keys(servers).flatMap(name => name === 'controller'
             ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`])], permissionMode: this.nativeMode(),
         });
-        // Claude Code's own notes are of the lender: its memory folder, and the date by its clock's zone (also when the day changes).
+        // Use the project machine's time zone for Claude Code's date, including at day changes.
         if (this.borrowed.initializeProvider) {
-          this.launch.settings = { ...this.launch.settings, autoMemoryEnabled: false };
           this.launch.env.TZ = facts?.timeZone ?? 'UTC';
-          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs).
+          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs), until a
+          // Mac lender's runner puts the project machine's in its place.
           if (this.lent) this.launch.env.SHELL = '/bin/bash';
           else if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
           // A recorded prompt would keep telling a resumed session the facts and date it was first opened with.
@@ -519,10 +528,11 @@ export class ClaudeSession {
     // The window of a service's model, which Claude Code would else take to be 1M. In the environment, not the flag settings:
     // one the user set there, or in the `env` of their settings, stands over it.
     const env = entry?.contextWindow ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(entry.contextWindow), ...this.launch.env } : this.launch.env;
-    // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
+    // On a service its usage says the service and the model asked of it, when its address gives a reference (providers.mjs); else the model as Coda has it.
     const reference = service && serviceReference(service.url);
     this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
-    this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
+    this.unsaidUsage(this.compacting);
+    this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : { asked: model } : null, entry?.model);
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.freshProfileDir = this.borrowed && newProfileDirectory(this.layout.env.CLAUDE_CONFIG_DIR);
@@ -944,10 +954,10 @@ export class ClaudeSession {
   settle(id, { stopReason, failure: error }) {
     const prompt = this.prompts.get(id);
     this.prompts.delete(id); this.held = null; this.ending = null; this.steering.clear();
-    if (!prompt) { this.usage.drop(); return; }
+    if (!prompt) { this.usage.release(); return; }
     // What ended before this turn ended was taken in by it.
     this.waits.settled();
-    if (error) { this.usage.drop(); prompt.reject(error); } else prompt.resolve({ stopReason, ...this.usage.take() });
+    if (error) prompt.reject(withUsage(error, this.usage.take().usage)); else prompt.resolve({ stopReason, ...this.usage.take() });
   }
   // Coda asks the session compacted (its session plugin's process decides when, compaction.mjs): it compacts as /compact
   // would, in a turn that is neither Coda's nor Claude's own (result), and answers with the context before and after. One not
@@ -1093,6 +1103,7 @@ export class ClaudeSession {
     const { compacting } = this, compactingOnly = compacting && !this.prompts.size && !this.waits.pending && !this.waits.handling && !this.waits.unclaimed;
     if (!this.pendingInputs || !this.resting && !compactingOnly) return this.end(query, error);
     process.stderr.write(`Claude 进程在${compacting ? '压缩' : '空闲'}时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
+    this.unsaidUsage(compacting); this.tellUsage();
     this.phase = 'sleeping';
     for (const wait of this.titleWaits) wait.abort();
     if (!compacting) return;
@@ -1122,18 +1133,35 @@ export class ClaudeSession {
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
     // that waits (compact), and the turn going is its: those prompts have not run.
     const running = !compacting && this.turning && !this.opening && !this.waits.handling && !this.waits.unclaimed;
-    let first = true;
+    // What was used and not told yet is told on the prompt it was running alone; with none, on its own, unless Coda closed the session.
+    this.unsaidUsage(compacting); this.usage.release();
+    let first = true, used;
+    if (this.prompts.has(held) || running && this.prompts.size) used = this.usage.take().usage; else if (!intended) this.tellUsage();
     for (const [id, { reject }] of this.prompts) {
       const input = id === held || running && first ? 'accepted' : running || held || compacting ? 'not_accepted' : undefined;
       first = false;
-      reject(new RequestError(-32603, `Claude 会话已结束：${this.endReason}`, { _meta: { coda: { failure: { kind: 'session_ended', ...(input && { input }) } } } }));
+      reject(withUsage(new RequestError(-32603, `Claude 会话已结束：${this.endReason}`, { _meta: { coda: { failure: { kind: 'session_ended', ...(input && { input }) } } } }), input === 'accepted' ? used : undefined));
+      if (input === 'accepted') used = undefined;
     }
-    this.prompts.clear(); this.usage.drop();
+    this.prompts.clear();
     try { query?.close(); } catch {}
     if (!this.pendingInputs) this.dropMcpConfig();
     if (!intended) this.onEnded(error);
   }
-  receive(m) {
+  // What the query's responses said after its last result, which none will say as it ends; a compaction's (`compacting`) is let go.
+  unsaidUsage(compacting) {
+    if (compacting && !this.waits.handling && !this.waits.unclaimed) this.usage.forget();
+    else this.usage.defer(this.usage.known(this.turnAsked, [...this.turnModels]));
+  }
+  // What was used that no prompt or wait is there to tell: in a report first told ended, which Coda counts and begins no wait of
+  // (docs/agent-protocol.md「_coda/wait」).
+  tellUsage() {
+    const usage = this.usage.takeLate();
+    if (usage) this.notify('_coda/wait', { sessionId: this.sessionId, waitId: `usage-${randomUUID()}`, state: 'done', usage });
+  }
+  // `again`: a message kept aside until its turn was known (begin), heard already.
+  receive(m, again = false) {
+    if (!again) this.usage.heard(m);
     const parent = m.parent_tool_use_id ?? null;
     // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, asks (permission,
     // elicitation) or ends with a result not the compaction's; the compaction's once its result names the compaction's input
@@ -1266,7 +1294,7 @@ export class ClaudeSession {
     // What it said while it could have been a compaction's.
     const aside = this.aside;
     this.aside = [];
-    for (const m of aside) this.receive(m);
+    for (const m of aside) this.receive(m, true);
   }
   // The native loop idle, which the SDK says once it has wholly exited: what ended since the last turn is not to wake Claude.
   // With no turn of Coda's, no compaction and nothing asked in the main session going (a subagent's asking is its own), no
@@ -1380,7 +1408,7 @@ export class ClaudeSession {
   }
   result(m) {
     this.quotaProfile?.flush();
-    // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
+    // What this turn used; the base moves with every result, and the responses heard are taken: a compaction's is told nowhere (below).
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
     this.turnModels = new Set();
     // modelUsage holds the models of the whole history, a resumed query's earlier ones too, each window worked out anew by this
@@ -1429,7 +1457,8 @@ export class ClaudeSession {
     // saying the error as an answer and marking the work complete. The task that woke it retains its own outcome.
     // It ends before a prompt it took in is answered: Coda opens a turn of Claude's own for what still handles then.
     const own = this.waits.handling || this.waits.unclaimed;
-    if (own) this.waits.finished(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {});
+    if (!id) this.usage.defer(spent);
+    if (own) this.waits.finished({ usage: () => this.usage.takeLate(), ...(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {}) });
     if (id) {
       this.usage.hold(spent);
       const outcome = this.ending ?? (failed ? { failure: error } : { stopReason: cancelled ? 'cancelled' : 'end_turn' });
@@ -1442,9 +1471,11 @@ export class ClaudeSession {
       const failure = error.data?._meta?.coda?.failure;
       const unsent = failure?.kind === 'service_unavailable' ? new RequestError(error.code, error.message,
         { _meta: { coda: { failure: { ...failure, input: 'not_accepted' } } } }) : error;
-      for (const prompt of this.prompts.values()) prompt.reject(unsent);
-      this.prompts.clear(); this.usage.drop();
+      // What was used before it is told once, on the first.
+      for (const prompt of this.prompts.values()) prompt.reject(withUsage(unsent, this.usage.take().usage));
+      this.prompts.clear();
     }
+    this.tellUsage();
     if (!failed && !cancelled) this.sandbox?.recorded(this.sessionId);
     const titled = this.title?.refresh(!failed && !cancelled);
     // A borrowed session holds the prompt just answered (runIsolatedInput) and the next input (advanceIsolated) until the title

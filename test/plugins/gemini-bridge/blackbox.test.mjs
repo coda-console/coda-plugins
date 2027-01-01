@@ -629,7 +629,7 @@ test('插件运行期间定时按期限淘汰，关闭托管后照做', async t 
   assert.equal(folders(root).length, 0);
 });
 
-test('资源页显示条数和清除按钮，清除只删黑匣子，正在写的旧记录不会复活', async t => {
+test('资源记录提供条数和环境设置中的清除按钮，清除只删黑匣子，正在写的旧记录不会复活', async t => {
   const root = await state(t);
   writeFileSync(join(root, 'auto-connect-id'), 'keep');
   const box = blackbox(root);

@@ -8,7 +8,12 @@
 // without the capability they reach it as the session's own, and with it they are held back until their session is made and handled again).
 // Per thread the increase is the total against the total last seen of it, so a notification seen twice, or the one
 // codex-acp's `thread/resume` replays (below), adds nothing twice. What is counted is held until a prompt is answered and told then,
-// so a subagent still running when its parent's turn is answered is told by the answer that comes after it.
+// so a subagent still running when its parent's turn is answered is told by the answer that comes after it. An answer that is an error
+// (`failed`, and `ended` as the Codex process ends) tells it too, in its data's `_meta.coda.usage`: what cannot be told so is held on.
+// As the process ends with no prompt waiting, it is told in a report of its own (waits.mjs fail).
+// Each increase is of the ten minutes (UTC) it was told in. Where all of an answer's is of the ten minutes it is answered in, it is told
+// as one count; else the breakdown tells each model's of each ten minutes, with the time (`at`) and the model as the one asked for: the
+// session's as Coda has it where its service is not known, the row Coda counts a total alone on.
 //   - Codex may start a subagent's turn before the parent tells of the subagent (its thread ID), when the subagent has no handler yet and
 //     the client drops what it says. The turn's start and its count are kept (the first and the latest of them, which is all the increase
 //     needs) until the parent tells of the thread, and counted then, in the session that tells of it; one never told of is never counted
@@ -20,7 +25,7 @@
 //     never a negative increase.
 // A prompt that sent no model request (`/status`) has no increase and no usage. Cache writes are part of `input` in Codex's count as
 // cache reads are: the uncached input leaves out both.
-import { services } from './providers.mjs';
+import { services, tellable } from './providers.mjs';
 
 const FIELDS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const counts = value => Object.fromEntries(FIELDS.map(field => [field, Number.isSafeInteger(value?.[field]) && value[field] > 0 ? value[field] : 0]));
@@ -28,78 +33,121 @@ const sum = (a, b) => Object.fromEntries(FIELDS.map(field => [field, a[field] + 
 const none = value => FIELDS.every(field => value[field] === 0);
 const bare = modelId => modelId?.replace(/\[[^\]]*\]$/, '');
 
+const input = value => value.inputTokens - value.cachedInputTokens - value.cacheWriteInputTokens;
 // Codex's counts as Coda's four (thinking is in the output; `thoughtTokens` is only its part).
-function told(value) {
-  const input = Math.max(0, value.inputTokens - value.cachedInputTokens - value.cacheWriteInputTokens);
-  return { inputTokens: input, outputTokens: value.outputTokens, cachedReadTokens: value.cachedInputTokens, cachedWriteTokens: value.cacheWriteInputTokens };
-}
+const told = value => ({ inputTokens: Math.max(0, input(value)), outputTokens: value.outputTokens, cachedReadTokens: value.cachedInputTokens, cachedWriteTokens: value.cacheWriteInputTokens });
+const SLOT_MS = 600_000;
+const slotOf = time => Math.floor(time / SLOT_MS);
 
 export class SessionUsage {
+  // `spent`: what is not told yet, by thread and by the ten minutes it was used in: `{ at, value }`, `at` the last of it.
   seen = new Map(); started = new Set(); spent = new Map(); models = new Map();
-  // What Codex tells of the session's threads, as codex-acp's event handler is given it.
-  notice({ method, params }) {
+  constructor({ now = Date.now } = {}) { this.now = now; }
+  // What Codex tells of the session's threads, as codex-acp's event handler is given it; `at`: when it came.
+  notice({ method, params }, at = this.now()) {
     if (method === 'turn/started') this.started.add(params.turn.id);
-    else if (method === 'thread/tokenUsage/updated') this.count(params);
+    else if (method === 'thread/tokenUsage/updated') this.count(params, at);
     else if (method === 'item/started' || method === 'item/completed') {
       // The model a subagent was spawned on, when the spawn says one; else it runs on its parent's.
       const { item } = params, spawned = item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds : item.type === 'subAgentActivity' ? [item.agentThreadId] : [];
       if (typeof item.model === 'string' && item.model) for (const threadId of spawned) this.models.set(threadId, item.model);
     }
   }
-  count({ threadId, turnId, tokenUsage }) {
+  count({ threadId, turnId, tokenUsage }, at) {
     const total = counts(tokenUsage.total), last = counts(tokenUsage.last), before = this.seen.get(threadId);
     this.seen.set(threadId, total);
     if (!this.started.has(turnId)) return;
     const grown = before && FIELDS.every(field => total[field] >= before[field]);
     const increase = !before ? last : grown ? Object.fromEntries(FIELDS.map(field => [field, total[field] - before[field]])) : last;
-    this.spent.set(threadId, sum(this.spent.get(threadId) ?? counts(), increase));
+    if (none(increase)) return;
+    const slots = this.spent.get(threadId) ?? this.spent.set(threadId, new Map()).get(threadId), slot = slotOf(at);
+    slots.set(slot, { at, value: sum(slots.get(slot)?.value ?? counts(), increase) });
   }
   // The usage of what was counted since the last answer, or null where nothing was. `rootThreadId`: the session's own thread. `own`: its
-  // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known.
-  take(rootThreadId, own) {
-    const spent = [...this.spent].filter(([, value]) => !none(value));
-    this.spent = new Map();
+  // model as `{ model }` (Codex's) or `{ service, asked }` (a service's), null where that is not known: then told as `chosen`, the session's
+  // model as Coda has it, with times alone; so is a part with no name to be told by.
+  take(rootThreadId, own, chosen) {
+    const spent = [...this.spent].flatMap(([threadId, slots]) => [...slots].map(([slot, each]) => ({ threadId, slot, ...each })));
     if (!spent.length) return null;
-    const all = spent.map(([, value]) => value).reduce(sum), four = told(all);
-    const ownModel = own?.asked ?? own?.model, buckets = new Map();
+    const now = slotOf(this.now()), timed = spent.some(({ slot }) => slot !== now);
+    const all = spent.map(({ value }) => value).reduce(sum), four = told(all);
+    const ownModel = own?.asked ?? own?.model, turn = tellable(own).asked ?? tellable({ asked: chosen }).asked, buckets = new Map();
     // Usage by model, where a subagent runs on another model than its parent: each bucket needs a name to be told, as the parent's
-    // is known, and a subagent's is on the parent's service when the parent is on one (a thread runs on one provider).
-    for (const [threadId, value] of spent) {
+    // is known, and a subagent's is on the parent's service when the parent is on one (a thread runs on one provider). With times,
+    // Codex's own models are told as asked: the row Coda counts the turn on (its `countUsage`), so that its tokens and turns stay one row.
+    for (const { threadId, slot, at, value } of spent) {
       const asked = threadId === rootThreadId ? ownModel : this.models.get(threadId) ?? ownModel;
-      const label = !own ? null : asked === ownModel ? own : own.service ? { service: own.service, asked } : { model: asked };
-      const key = JSON.stringify(label), before = buckets.get(key);
-      buckets.set(key, { label, value: before ? sum(before.value, value) : value });
+      let label = tellable(own?.service ? { service: own.service, asked } : timed ? { asked } : own && { model: asked });
+      if (!label.asked && !label.model) label = timed && turn ? { ...label, asked: turn } : null;
+      const key = JSON.stringify([label, timed ? slot : null]), before = buckets.get(key);
+      buckets.set(key, { label, at: Math.max(at, before?.at ?? at), value: before ? sum(before.value, value) : value });
     }
-    const named = [...buckets.values()];
+    const named = [...buckets.values()], parts = named.map(({ value }) => told(value));
+    // Where Codex tells more cached than input, a part would be below 0 and is told as 0: what it lacks is taken off the others, for
+    // the parts to be the total.
+    let lack = named.reduce((sum, { value }) => sum + Math.max(0, -input(value)), 0);
+    for (const part of parts) { const less = Math.min(lack, part.inputTokens); part.inputTokens -= less; lack -= less; }
+    const breakdown = (timed || named.length > 1) && named.every(({ label }) => label)
+      ? named.map(({ label, at }, i) => ({ ...label, ...(timed ? { at: new Date(at).toISOString() } : {}), ...parts[i] })).filter(part => !timed || Object.keys(four).some(field => part[field] > 0)) : [];
+    this.spent = new Map();
     return { totalTokens: four.inputTokens + four.outputTokens + four.cachedReadTokens + four.cachedWriteTokens, ...four, thoughtTokens: all.reasoningOutputTokens,
-      ...(named.length > 1 && named.every(({ label }) => label) ? { breakdown: named.map(({ label, value }) => ({ ...label, ...told(value) })) } : {}) };
+      ...(breakdown.length ? { breakdown } : {}) };
   }
 }
 
-const sessions = new Map(), held = new Map();
-const of = rootThreadId => sessions.get(rootThreadId) ?? sessions.set(rootThreadId, new SessionUsage()).get(rootThreadId);
-export const usage = {
-  notice: (rootThreadId, notification) => of(rootThreadId).notice(notification),
-  // What a thread with no handler says that counts: the start of a turn, and its count (the first and the latest).
-  held({ method, params }) {
-    if (method !== 'turn/started' && method !== 'thread/tokenUsage/updated') return;
-    const each = held.get(params.threadId) ?? held.set(params.threadId, { starts: [], first: null, last: null }).get(params.threadId);
-    if (method === 'turn/started') each.starts.push({ method, params });
-    else { each.first ??= { method, params }; each.last = { method, params }; }
-  },
-  // The session tells of the thread as its subagent: what was kept of it is counted as the thread's own events are.
-  claim(rootThreadId, threadId) {
-    const each = held.get(threadId);
-    held.delete(threadId);
-    if (each) for (const kept of new Set([...each.starts, each.first, each.last])) if (kept) of(rootThreadId).notice(kept);
-  },
-  // The usage a prompt of the session answers with. Its own model as it is told: the service and model asked of it when this prompt was
-  // bound to them (providers.mjs), else Codex's own model's name (none for a service's model that was not bound: unknown).
-  take(sessionState) {
+// The usage of the sessions of this process. Whatever goes wrong with it is logged and stays here: a turn ends, fails and is tried
+// again as it would without.
+export function codexUsage({ now = Date.now } = {}) {
+  const sessions = new Map(), held = new Map(), states = new Map();
+  const of = rootThreadId => sessions.get(rootThreadId) ?? sessions.set(rootThreadId, new SessionUsage({ now })).get(rootThreadId);
+  const safely = (work, fallback = null) => { try { return work(); } catch (error) { process.stderr.write(`Codex 用量统计出错：${error.message}\n`); return fallback; } };
+  const take = sessionState => {
     const model = bare(sessionState.codaModel), requested = sessionState.codaRequested;
-    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null));
-  },
-};
+    return of(sessionState.sessionId).take(sessionState.sessionId, requested ?? (model && !services.served(model) ? { model } : null), model);
+  };
+  return {
+    notice: (rootThreadId, notification) => safely(() => of(rootThreadId).notice(notification)),
+    // What a thread with no handler says that counts: the start of a turn, and its count, the first and the latest of each ten minutes,
+    // with when each came.
+    held({ method, params }) {
+      if (method !== 'turn/started' && method !== 'thread/tokenUsage/updated') return;
+      safely(() => {
+        const at = now(), kept = { notification: { method, params }, at };
+        const each = held.get(params.threadId) ?? held.set(params.threadId, { starts: [], first: null, last: new Map() }).get(params.threadId);
+        if (method === 'turn/started') each.starts.push(kept);
+        else { each.first ??= kept; each.last.set(slotOf(at), kept); }
+      });
+    },
+    // The session tells of the thread as its subagent: what was kept of it is counted as the thread's own events are.
+    claim(rootThreadId, threadId) {
+      const each = held.get(threadId);
+      held.delete(threadId);
+      if (each) for (const kept of new Set([...each.starts, each.first, ...each.last.values()])) if (kept) safely(() => of(rootThreadId).notice(kept.notification, kept.at));
+    },
+    // A prompt of the session begins: its state is what the usage told as the process ends (`ended`) is named by.
+    began(sessionState) { states.set(sessionState.sessionId, sessionState); },
+    // The usage a prompt of the session answers with. Its own model as it is told: the service and model asked of it when this prompt was
+    // bound to them (providers.mjs), else Codex's own model's name (none for a service's model that was not bound: unknown).
+    take: sessionState => safely(() => take(sessionState)),
+    // The error `error` a prompt ends with (`RequestError`, codex-acp's), with what was used in its data's `_meta.coda.usage`, all else
+    // of it as it was; itself where nothing was used, or its data is no object to add to (what was used is then the next answer's).
+    failed: (error, sessionState, RequestError) => safely(() => {
+      let { code, message, data } = error;
+      if (!(error instanceof RequestError)) {
+        // As the ACP library answers an error that is not its own.
+        if (['ZodError', 'AbortError'].includes(error?.name)) return error;
+        code = -32603; message = 'Internal error';
+        try { data = error.message ? JSON.parse(error.message) : {}; } catch { data = { details: error.message }; }
+      }
+      if (data != null && (typeof data !== 'object' || Array.isArray(data))) return error;
+      const used = services.usage(sessionState, take(sessionState));
+      return used ? new RequestError(code, message, { ...data, _meta: { ...data?._meta, coda: { ...data?._meta?.coda, usage: used } } }) : error;
+    }, error),
+    // What the session used that no answer told, as its Codex process ended.
+    ended: sessionId => safely(() => { const state = states.get(sessionId); return state ? services.usage(state, take(state)) : null; }),
+  };
+}
+export const usage = codexUsage();
 
 const patches = [
   // ChatGPT groups usage by thread source and turn trigger. ACP has no trigger information here, so default its
@@ -115,6 +163,7 @@ const patches = [
   // A thread's notification with no handler is kept, not dropped, and counted once the session tells of the thread (a subagent's first turn may begin before that).
   ['      if (handler) {\n        handler(notification);\n      }\n      return;', '      if (handler) {\n        handler(notification);\n      } else {\n        codaUsage.held(notification);\n      }\n      return;', 1],
   ['      session.children.add(childSessionId);\n      this.client.onServerNotification(childSessionId,', '      session.children.add(childSessionId);\n      codaUsage.claim(session.current.rootSessionId, childSessionId);\n      this.client.onServerNotification(childSessionId,', 1],
+  ['    let recoverableSessionFailure = sessionState.sessionFailure;\n    sessionState.currentTurnId = null;', '$&\n    codaUsage.began(sessionState);', 1],
   // A prompt is answered with what its turn used, whichever way it ends (a command, a turn, a stop, a failure the session records).
   // Applies to the source providers.mjs patched: its answers are the ones that say the service and model.
   ['this.buildPromptUsage(sessionState.lastTokenUsage)', 'codaUsage.take(sessionState)', 4],

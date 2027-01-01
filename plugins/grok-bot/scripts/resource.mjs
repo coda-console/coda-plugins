@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The `coda/resource@1` record of the「Grok Bot」type, printed once: a row for each Bot of the login, none without one (the type is
-// then offered under「添加资源」). A login that cannot be read, or that Grok refuses (its renewal refused too), is one row saying
+// then offered under「设置 › 环境 › Grok Bot」). A login that cannot be read, or that Grok refuses (its renewal refused too), is one row saying
 // so; the sign-in is in the record either way. Any other failure (the time running out, the network, a server's error, a renewal
 // the server could not give or whose answer is not understood) fails the command (exit 1, the reason on the last line of its
 // standard error), which keeps the record Coda has.

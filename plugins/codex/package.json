@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.12.13",
+  "version": "2.13.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -79,7 +79,7 @@
           "title": "多账号",
           "order": 2,
           "default": false,
-          "description": "在 Coda 里管理多个 Codex 账号：资源页的「Codex」改为每个账号一行（首次打开时导入这台机器已有的 Codex 登录），可添加、切换、移除账号和使用完全重置；会话在开始和两轮之间换到所选的账号，令牌由插件续期。关着时用这台机器上 Codex 自己的登录。"
+          "description": "在环境设置中添加、切换、移除 Codex 账号和使用完全重置。首次打开时会导入这台机器已有的登录。资源页按账号显示额度。会话在开始和两轮之间换到所选的账号，令牌由插件续期。关着时用这台机器上 Codex 自己的登录。"
         },
         "codex.accountHosting": {
           "type": "string",

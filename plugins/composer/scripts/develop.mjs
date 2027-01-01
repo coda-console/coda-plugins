@@ -297,7 +297,7 @@ const mergeText = ({ base, files }) => `把目标分支 ${state.base} 合并进�
 ${files.map(file => `- ${file}`).join('\n')}
 先 git fetch origin ${state.base}，再 git merge ${base} 合并（merge）进当前分支，不要变基、不要压成一个提交：变基会改写已经审查过的需求分支提交，合并才保住需求分支与目标分支的祖先关系。
 解决冲突；数据库迁移等版本号和目标分支撞号时，顺延需求分支这边的。
-跑和冲突相关的测试后提交合并提交。回报冲突了哪些文件、各自怎么解决的、跑了什么。`;
+提交合并结果。回报冲突了哪些文件、各自怎么解决的。`;
 
 // 整体评审（README.md「整体评审」）：state.overall 是这次运行最近一次评完的结果（有它就是评过了），state.outcome 是这次提交验收的评审结果（没评就没有），
 // 非契约模式用 state.overallMust 记这次运行的整体评审出没出过必须修；state.landed 是合进的块，state.reviewedPieces 是最后一次交付评成了的块（这两样和 overall 在非契约模式定评不评、能不能自动合并）。
@@ -422,7 +422,7 @@ const pieceOf = (choice, note) => {
   if (error) return { error };
   if (!(roles.executor ?? env.FIXER === 'true')) return { error: '开工没填执行者：在备注最前面写「执行者：<Agent 实例引用>」，这一块才派得出去。' };
   if (choice === 'sync') {
-    const task = `把目标分支 ${state.base} 最新的提交合并进需求分支 ${state.branch}，让需求分支跟上它：解冲突，数据库迁移等版本号和目标分支撞号时顺延需求分支这边的，跑和冲突相关的测试。`;
+    const task = `把目标分支 ${state.base} 最新的提交合并进需求分支 ${state.branch}，让需求分支跟上它：解冲突，数据库迁移等版本号和目标分支撞号时顺延需求分支这边的。`;
     return { roles, title: `跟上 ${state.base}`, task: rest ? `${task}\n\n${rest}` : task, sync: true };
   }
   const [first = '', ...body] = rest.split(/\r?\n/), title = first.trim(), task = body.join('\n').trim();

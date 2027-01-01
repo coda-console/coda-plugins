@@ -57,11 +57,11 @@ test('干净的核验零返工：汇报缺自报一节先退回，按合并策�
   // 核验提示词带机主确认过的意图、要回答的条目与原样的自报；只留档的进 PR 正文的折叠块与产物。
   const [{ prompt, args }] = f.w.read().prompts;
   for (const text of ['五种型号都要支持', '1. 五种型号都要支持', '型号 E 没有实机验过', '这份意图全由这次改动做完', '三类高发扰动']) assert.ok(prompt.includes(text), text);
-  assert.doesNotMatch(prompt, /\{\{|分工|还没确认过|coda:\/\/threads/);
+  assert.doesNotMatch(prompt, /\{\{|分工|还没确认过|coda:\/\/threads|parentRunId =/);
   assert.equal(args[args.indexOf('--agent') + 1], 'checker');
   assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
   assert.match(f.pr().body, /^1 条都做到了。\n\n### 做成什么样\n1\. \*\*做到\*\*：五种型号都要支持\n/);
-  assert.match(f.pr().body, /<summary>怎么验的<\/summary>[\s\S]*跑了：打开 app 数型号；看到：五种都有（提交 `[0-9a-f]{12}`）/);
+  assert.match(f.pr().body, /<summary>怎么验的<\/summary>[\s\S]*依据：打开 app 数型号；看到：五种都有（提交 `[0-9a-f]{12}`）/);
   assert.equal(f.w.artifact('verify').recordOnly.length, 1);
   hidden(result);
   // 流程自己管的 PR 不带会话，不会另起 pull-request 运行。
@@ -99,9 +99,11 @@ test('有没做到的条目时「不改反例」被拦下；改一轮后只做�
 // 两条的意图：窄复核、没验到与不在范围的用例用它。
 const TWO = '**为什么**\n型号会越来越多。\n\n**做成什么样**\n1. 设置页列出五种型号\n2. 首页能切换型号\n\n**不做、不动**：不改后端', two = { message: TWO };
 
-test('没验到的不返工，也不自动签署：处理卡不出现，批准卡写明差哪一步', async t => {
+test('项目检查成功也不覆盖没验到的结论：不返工、不自动签署，批准卡写明差哪一步', async t => {
   const f = setup(t, { policy: true, answers: [block({ items: [done(1), { id: 2, result: 'unverified', ran: '只读了代码', saw: '这里不能运行 App，差在真机上看一眼' }] })] });
-  const result = await f.go({ approve: [{ choice: 'merge' }] }, two);
+  const actions = { checks: ({ commit }) => ({ runs: [child(f.w, { id: 'run-1', workflow: 'app-test', commit })] }) };
+  const result = await f.go({ approve: [{ choice: 'merge' }] }, { ...two, actions });
+  assert.match(f.w.read().prompts[0].prompt, /app-test run-1 succeeded/);
   assert.deepEqual([result.end, result.times('triage'), result.times('fix'), result.times('verify'), result.times('approve'), f.w.artifact('develop').approval.by], ['done', 0, 0, 1, 1, 'user']);
   assert.match(result.cards('approve')[0].text, /^2 条里 1 条做到，第 2 条没验到。\n\n### 做成什么样\n1\. \*\*做到\*\*：设置页列出五种型号\n2\. \*\*没验到\*\*：首页能切换型号\n   - 这里不能运行 App，差在真机上看一眼/);
   assert.match(result.cards('approve')[0].text, /有条目不是「做到」/);
@@ -127,7 +129,7 @@ test('不是机主本人开工的意图：核验者与批准卡都写明还没�
   f.w.change(now => { now.runs[RUN].spec.origin.by = 'agent'; });
   const result = await f.go({ approve: [{ choice: 'stop' }] });
   assert.equal(result.times('approve'), 1);
-  assert.match(f.w.read().prompts[0].prompt, /## 机主确认过的意图\n\n这份意图是 Agent 写的，机主还没确认过/);
+  assert.match(f.w.read().prompts[0].prompt, /## 意图\n\n这份意图是 Agent 写的，机主还没确认过/);
   assert.match(result.cards('approve')[0].text, /^这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*没有自动签署：意图还没经你确认/);
 });
 
@@ -204,12 +206,13 @@ test('核验结果格式不对时在同一会话里请它改正一次；仍不�
   await assert.rejects(g.go({}), /改正一次后仍读不出来/);
 });
 
-test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重推', async t => {
+test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重推，核验只拿本轮检查索引', async t => {
   const f = setup(t, { answers: [block(), block()] });
   let failed = 0, checks = 0;
-  const result = await f.go({ fix: [{ choice: 'done', note: '还没提交' }, f.work(), f.work()], approve: [{ choice: 'merge' }] }, { actions: {
-    'run-workflows': ({ hook }) => {
+  const result = await f.go({ fix: [{ choice: 'done', note: '还没提交' }, f.work({ note: '改了检查' }), f.work({ note: '修了 CI' })], approve: [{ choice: 'merge' }] }, { actions: {
+    'run-workflows': ({ hook, commit }) => {
       if (hook === 'check' && !failed++) throw new Error('测试没过');
+      if (hook === 'check') return { runs: [child(f.w, { id: `run-${commit}`, workflow: 'plugin-check', commit, outputs: { log: '不抄进提示词' } })] };
       if (hook === 'premerge') f.w.change(now => { now.checks = Object.fromEntries(Object.keys(now.prs).map(url => [url, [{ name: 'CI', bucket: checks++ ? 'pass' : 'fail' }]])); });
     } } });
   assert.equal(result.end, 'done');
@@ -217,6 +220,13 @@ test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重
   assert.match(result.cards('fix')[1].text, /没有新的提交/);
   assert.match(result.cards('fix')[2].text, /GitHub 检查没通过[\s\S]*CI：没通过/);
   assert.equal(f.w.artifact('develop').reworks, 0, '检查失败不算因核验返工');
+  const { head, since } = f.w.artifact('verify'), [first, narrow] = f.w.read().prompts;
+  for (const [{ prompt }, current, other] of [[first, since, head], [narrow, head, since]]) {
+    for (const clue of [RUN, `plugin-check run-${current} succeeded`, 'workflow_status', 'gh pr view', f.pr().url]) assert.ok(prompt.includes(clue), clue);
+    assert.ok(!prompt.includes(`run-${other}`));
+    assert.doesNotMatch(prompt, /不抄进提示词|支持了五种型号/);
+  }
+  assert.deepEqual(result.path.filter(id => ['verify', 'github-checks'].includes(id)), ['verify', 'github-checks', 'verify', 'github-checks']);
 });
 
 test('自动签署的边界：非本人开工、策略写错、检查报出要本人批准的、挂点要填字，都出批准卡', async t => {
@@ -295,7 +305,7 @@ test('多棒意图：同一根会话里机主本人确认过的才用，对着�
   assert.deepEqual([result.end, result.times('approve'), result.context.sign.route, f.w.artifact('develop').approval.by], ['done', 1, 'card', 'user']);
   assert.match(result.cards('approve')[0].text, /合并策略这次没有自动签署：这次不是你本人开工的/);
   const [{ prompt }] = f.w.read().prompts;
-  assert.match(prompt, /## 机主确认过的意图\n\n意图全文[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*## 这一次核验的范围\n\n意图由几个仓或几棒一起做[\s\S]*不产生新条目[\s\S]*这次的分工，主 Agent 写的[\s\S]*这一棒只改 app[\s\S]*`elsewhere` 不在这次范围：它归别的仓或后面的棒次/);
+  assert.match(prompt, /## 意图\n\n意图全文[\s\S]*先发布协议，再改 app，最后改官网[\s\S]*## 这一次核验的范围\n\n意图由几个仓或几棒一起做[\s\S]*不产生新条目[\s\S]*这次的分工，主 Agent 写的[\s\S]*这一棒只改 app[\s\S]*`elsewhere` 不在这次范围：它归别的仓或后面的棒次/);
   assert.doesNotMatch(prompt, /还没确认过/, '意图是机主确认过的，这一棒由谁发起不影响');
 
   await Promise.all(Object.entries({
@@ -493,7 +503,7 @@ test('交付成员：从交接提交开自己的本地分支、推到远端 cano
   assert.deepEqual([result.outcome, result.commit, JSON.parse(result.result)], ['ready', '', ready]);
   // 机主确认过的意图与 Agent 写的本仓分工分在两节；复核时也一样。
   for (const { prompt } of f.w.read().prompts) {
-    assert.match(prompt, /## 机主确认过的意图\n\n意图全文[\s\S]*api 加字段，app 支持五种型号[\s\S]*## 这一次核验的范围\n\n[\s\S]*确认它与别的仓接得上[\s\S]*这个仓：\n只做 app 里的五种型号/);
+    assert.match(prompt, /## 意图\n\n意图全文[\s\S]*api 加字段，app 支持五种型号[\s\S]*## 这一次核验的范围\n\n[\s\S]*确认它与别的仓接得上[\s\S]*这个仓：\n只做 app 里的五种型号/);
     assert.doesNotMatch(prompt, /这次交付：/, '交付的需求就是意图本身时不再重复一遍');
   }
   assert.deepEqual([ready.v, ready.source, ready.delivery, ready.runId, ready.projectId, ready.repo, ready.pr.number, ready.base, ready.method], [3, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', 'squash']);

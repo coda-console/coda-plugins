@@ -35,7 +35,12 @@ async function bridgeFixture(t, chosen = null) {
       return {};
     },
     exited: new Promise(resolve => { closeServer = resolve; }), close: async () => { closed = true; closeServer(); } };
-  const bridge = startAccountBridge({ source, input, output: value => outputs.push(value), makeServer: ({ onMessage }) => { incoming = onMessage; return fake; } });
+  const bridge = startAccountBridge({ source, input, output: value => outputs.push(value), makeServer: ({ onMessage, args }) => {
+    assert.ok(args.includes('features.memories=false'));
+    assert.ok(args.includes('memories.generate_memories=false'));
+    assert.ok(args.includes('memories.use_memories=false'));
+    incoming = onMessage; return fake;
+  } });
   t.after(() => bridge.close());
   const send = async (method, params = {}, id = method) => { input.write(JSON.stringify({ id, method, params }) + '\n'); await bridge.settled(); };
   await send('initialize'); incoming({ id: 'initialize', result: {} }); await bridge.settled();
@@ -72,7 +77,7 @@ test('the bridge switches within the same process and thread, defers busy turns,
   f.hooks.login = async () => { throw Error('private failure'); };
   f.choose('a'); await f.send('account/read');
   await f.send('turn/start', { threadId: 'same-thread' }, 'blocked');
-  assert.match(error(f, 'blocked').message, /^没能换到所选的 Codex 账号 a：private failure。去「资源」重新选择或登录$/);
+  assert.match(error(f, 'blocked').message, /^没能换到所选的 Codex 账号 a：private failure。去「设置 › 环境 › Codex」重新选择或登录$/);
   assert.ok(!f.sent.some(m => m.id === 'blocked'), 'never sent on the account before');
   assert.ok(!JSON.stringify(f.outputs).includes('SECRET'));
   f.hooks.login = async () => {};
@@ -122,7 +127,7 @@ test('legacy null leaves auth alone; every selected identity is explicitly hande
   f.choose('a'); await f.send('account/read');
   assert.deepEqual(f.logins, ['native', 'a']);
   await f.send('account/logout', {}, 'logout');
-  assert.match(error(f, 'logout').message, /在「资源」里切换/, 'nor may ACP sign out what Coda handed in');
+  assert.match(error(f, 'logout').message, /在「设置 › 环境 › Codex」里切换/, 'nor may ACP sign out what Coda handed in');
   // Once another was used, this machine's own login is handed in as the others are, by the source.
   f.choose('native'); await f.send('account/read');
   assert.deepEqual(f.logins, ['native', 'a', 'native']);

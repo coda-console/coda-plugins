@@ -34,6 +34,7 @@ export function describeExit({ code, signal, stderr }) {
 
 // The error that ends a prompt as the process ends (docs/agent-protocol.md「原生会话已结束」): the category tells Coda the native
 // session is over, not that the service failed. `input` is not written: nothing the
-// process said proves this prompt was read, and Coda then resumes by checking first, with the whole original input.
-export const endedError = message => ({ code: -32603, message,
-  data: { _meta: { coda: { failure: { kind: 'session_ended' } } } } });
+// process said proves this prompt was read, and Coda then resumes by checking first, with the whole original input. `usage`: what
+// the session used that no answer told (usage.mjs), null for none.
+export const endedError = (message, usage = null) => ({ code: -32603, message,
+  data: { _meta: { coda: { failure: { kind: 'session_ended' }, ...(usage && { usage }) } } } });

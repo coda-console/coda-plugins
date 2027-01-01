@@ -30,7 +30,7 @@
 //    answered (turns.mjs).
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
-import { agyTool } from '../scripts/agy.mjs';
+import { acpArgs, agyTool } from '../scripts/agy.mjs';
 import { createCatalog } from './catalog.mjs';
 import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { describeExit, endedError } from './exit.mjs';
@@ -47,7 +47,7 @@ if (!binary) {
   writeSync(2, 'Coda 没有交来 Antigravity CLI 的路径：环境变量 CODA_TOOLS 缺失、不是 JSON，或没有 agy 这一项\n');
   process.exit(1);
 }
-const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
+const agy = spawn(binary, acpArgs(binary), { stdio: ['pipe', 'pipe', 'pipe'] });
 let stderr = '';
 agy.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });
 const initializing = new Set();

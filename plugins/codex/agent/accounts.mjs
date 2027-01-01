@@ -13,6 +13,7 @@ import { chmodSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppServer } from '../scripts/app-server.mjs';
+import { memoryArgs } from './memory.mjs';
 import { accountEnv, fileCredentials } from '../scripts/codex.mjs';
 import { chosen, credentialState, leaseTokens, rpcTokens } from '../scripts/manager.mjs';
 import { isHostMode, isRemoteMode } from '../lib/config.mjs';
@@ -81,7 +82,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
   const home = strict ? remoteHome(env) : null;
   const failed = (account, error) => new AccountError(strict
     ? `没能从托管机取得所选的 Codex 账号${account ? ` ${account.name}` : ''}：${error?.message || '凭据不可用'}`
-    : `没能换到所选的 Codex 账号${account ? ` ${account.name}` : ''}：${error?.message || '凭据不可用'}。去「资源」重新选择或登录`);
+    : `没能换到所选的 Codex 账号${account ? ` ${account.name}` : ''}：${error?.message || '凭据不可用'}。去「设置 › 环境 › Codex」重新选择或登录`);
   // A limit or an exhausted quota that Codex said of the account in use, told to the source without a word of what was said.
   function reportLimit(message) {
     if (!applied || !source.reportFault) return;
@@ -99,7 +100,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
     let selected;
     try {
       selected = await source.selected();
-      if (strict && !selected) throw new Error('托管机还没有选定可用的账号：请在托管机的「资源」添加或选择一个账号');
+      if (strict && !selected) throw new Error('托管机还没有选定可用的账号：请在托管机的「设置 › 环境 › Codex」添加或选择一个账号');
     } catch (error) { problem = failed(null, error); throw problem; }
     if (!selected || same(selected, applied)) { problem = null; return selected; }
     if (active.size || starting.size) return selected;
@@ -151,7 +152,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
     }
     reportLimit(message);
     output(message);
-  }, ...(home ? { env: accountEnv(home, env), cwd: home, args: fileCredentials } : {}) });
+  }, args: home ? [...fileCredentials, ...memoryArgs] : memoryArgs, ...(home ? { env: accountEnv(home, env), cwd: home } : {}) });
   const reader = readLines(input);
   reader.on('line', line => {
     let message; try { message = JSON.parse(line); } catch { return; }
@@ -175,7 +176,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
       }
       // ACP's own login and logout would overwrite what the source gave, or this machine's login under it.
       if ((applied || strict) && ['account/login/start', 'account/logout'].includes(message.method))
-        throw new AccountError(strict ? 'Coda 已启用 Codex 空间集中托管，登录、退出和切换账号都在托管机的「资源」里管理' : 'Coda 正在为 Codex 选用账号，在「资源」里切换');
+        throw new AccountError(strict ? 'Coda 已启用 Codex 空间集中托管，登录、退出和切换账号都在托管机的「设置 › 环境 › Codex」里管理' : 'Coda 正在为 Codex 选用账号，在「设置 › 环境 › Codex」里切换');
       server.send(message);
     }).catch(error => {
       if (message.id != null) output({ id: message.id, error: { code: -32000, message: error instanceof AccountError ? error.message : failed(null, error).message } });

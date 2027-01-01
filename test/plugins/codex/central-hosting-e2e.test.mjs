@@ -28,6 +28,7 @@ import { ADDRESS, AccountIpcServer, createIpcAccountSource, ipcRequest, isDown }
 import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { KIND } from '../../../plugins/codex/lib/wire.mjs';
 import { fileCredentials } from '../../../plugins/codex/scripts/codex.mjs';
+import { memoryArgs } from '../../../plugins/codex/agent/memory.mjs';
 import { identity, remove, saveLogin } from '../../../plugins/codex/scripts/manager.mjs';
 
 const protocols = manifest('codex').contributes.protocols;
@@ -104,13 +105,15 @@ test('a consumer\'s Codex starts in a private home of its own, with no login of 
   mkdirSync(home, { mode: 0o755 }); writeFileSync(join(home, 'auth.json'), '{"tokens":{}}');
   const f = bridgeFixture(t, { state });
   const { env, cwd, args } = f.launch();
-  assert.equal(env.CODEX_HOME, home); assert.equal(cwd, home); assert.deepEqual(args, fileCredentials);
+  assert.equal(env.CODEX_HOME, home); assert.equal(cwd, home);
+  assert.deepEqual(args, [...fileCredentials, ...memoryArgs]);
   for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']) assert.equal(env[key], undefined, key);
   assert.equal(statSync(home).mode & 0o777, 0o700);
   assert.equal(existsSync(join(home, 'auth.json')), false, 'what was left of a login is gone before Codex starts');
-  // Elsewhere nothing of this is asked for: Codex starts as it did.
+  // A local bridge applies the same memory policy without redirecting the account home.
   const local = bridgeFixture(t, { env: { CODA_PLUGIN_SETTINGS: '{}' } });
-  assert.deepEqual(Object.keys(local.launch()), ['onMessage']);
+  assert.deepEqual(Object.keys(local.launch()), ['onMessage', 'args']);
+  assert.deepEqual(local.launch().args, memoryArgs);
   // A path that is not a directory of its own is no place for it.
   const bad = temp('coda-bridge-'), elsewhere = temp('coda-elsewhere-');
   symlinkSync(elsewhere, join(bad, 'remote-home'));
@@ -556,7 +559,7 @@ test('as a centre, the resources page reads quota through the service of its mac
   assert.equal((await failing.login('only')).code, 0);
   await failing.serve(async () => { throw new SignInAgain(); });
   const [row] = (await failing.records()).find(one => one.key === 'accounts').spec.resources;
-  assert.equal(row.error, '账号登录已失效，请在「资源」重新登录该账号');
+  assert.equal(row.error, '账号登录已失效，请在「设置 › 环境 › Codex」重新登录该账号');
 });
 
 test('as a centre whose service is not running, a change is made all the same', async t => {

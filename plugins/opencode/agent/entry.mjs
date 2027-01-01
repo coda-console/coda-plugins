@@ -17,7 +17,7 @@ import { OpenCodeChildren } from './children.mjs';
 import { OpenCodeShells } from './shells.mjs';
 import { RequestedModels, foldThoughtIntoOutput } from './usage.mjs';
 import { describeExit, endedError } from './exit.mjs';
-import { compactionJobsEnvironment, shellChannel, shellEnvironment } from './shell-channel.mjs';
+import { sessionFlagsEnvironment, shellChannel, shellEnvironment } from './shell-channel.mjs';
 import { modeEnvironment } from './mode-config.mjs';
 import { opencodeDisplayNames } from './display.mjs';
 import { ModeSessions } from './mode-sessions.mjs';
@@ -59,7 +59,7 @@ const channel = await shellChannel({
   disconnected: source => shells.disconnected(source),
 });
 const cli = spawn(opencode, ['acp'], {
-  env: shellEnvironment(compactionJobsEnvironment(modeEnvironment(await providerEnvironment(process.env, fetch, services))), channel.socket), stdio: ['pipe', 'pipe', 'pipe'],
+  env: shellEnvironment(sessionFlagsEnvironment(modeEnvironment(await providerEnvironment(process.env, fetch, services))), channel.socket), stdio: ['pipe', 'pipe', 'pipe'],
 });
 let stderr = '';
 cli.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });

@@ -332,7 +332,7 @@ test('what only signing in again cures is on the account\'s row, with the sign-i
   const credentials = join(f.home('first'), 'auth.json'), good = await readFile(credentials, 'utf8');
   await writeFile(credentials, '{broken');
   const unreadable = (await f.record()).spec;
-  assert.match(unreadable.resources[0].error, /账号登录已失效，请在「资源」重新登录该账号/);
+  assert.match(unreadable.resources[0].error, /账号登录已失效，请在「设置 › 环境 › Codex」重新登录该账号/);
   assert.equal(unreadable.signIn.installed, true);
   await writeFile(credentials, good);
   // Anything else: the network, a server's error, a store that cannot be read.

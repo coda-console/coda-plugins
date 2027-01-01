@@ -7,7 +7,7 @@
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "4.1.0",
+  "version": "4.1.4",
   "type": "module",
   "categories": [
     "工作流程"
@@ -65,7 +65,7 @@
           "title": "角色模板",
           "type": "array",
           "order": 0,
-          "description": "进入 /canon 模式时可选的角色名单，同一模板名的几行组成一套模板，排第一的模板是默认。角色只有两类：「写代码」按范围实现改动并跑相关单测；「调研／核验」平时做只读调研与查证，进入 develop 后由流程用作取证核验者。",
+          "description": "进入 /canon 模式时可选的角色名单，同一模板名的几行组成一套模板，排第一的模板是默认。角色只有两类：「写代码」按范围实现改动；「调研／核验」平时做只读调研与查证，进入 develop 后由流程用作取证核验者。",
           "items": {
             "type": "object",
             "properties": {
@@ -86,7 +86,7 @@
                   "调研／核验"
                 ],
                 "enumDescriptions": [
-                  "按范围实现改动并跑相关单测",
+                  "按范围实现改动",
                   "平时做只读调研与查证，进入 develop 后由流程用作取证核验者"
                 ],
                 "default": "code",
@@ -197,7 +197,7 @@
                       "调研／核验"
                     ],
                     "enumDescriptions": [
-                      "按范围实现改动并跑相关单测",
+                      "按范围实现改动",
                       "平时做只读调研与查证，进入 develop 后由流程用作取证核验者"
                     ],
                     "default": "code",

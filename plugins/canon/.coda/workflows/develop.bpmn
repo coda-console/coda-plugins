@@ -51,7 +51,7 @@
 ### 需要你知道
 …（风险、顺带改的；没有写「无」）
 ### 自报未做与未验
-…（必填。如实列出意图里还没做到的条目、你在本地验不了的；确实全做完且全验过才写「无」。这一节原样交给核验者，瞒报会被查出来）
+…（必填。如实列出还没做到或缺少验证的条目，没有就写「无」。这一节原样交给核验者）
 {{if push.feedback != null then "\n" + push.feedback else if lane.feedback != null then "\n" + lane.feedback else ""}}</documentation>
       <extensionElements>
         <coda:choice id="done" name="已提交" primary="true" note="required" />
@@ -98,9 +98,10 @@
     <sequenceFlow id="pr-verify" sourceRef="after-pr" targetRef="verify"><conditionExpression xsi:type="tFormalExpression">=pr.route = "verify"</conditionExpression></sequenceFlow>
     <sequenceFlow id="pr-gates" sourceRef="after-pr" targetRef="premerge" />
 
-    <!-- 取证核验：首次全量，之后每个新提交只做窄复核；机主改过意图的，对现在的提交只核验改过的条目。结果写进产物 verify.json，这一步的详情只给用户看。 -->
+    <!-- 取证核验：首次逐条核验，之后每个新提交只做窄复核；机主改过意图的，对现在的提交只核验改过的条目。结果写进产物 verify.json，这一步的详情只给用户看。 -->
     <scriptTask id="verify" name="取证核验" scriptFormat="bash" coda:timeout="120" coda:audience="user" coda:status="取证核验中">
       <extensionElements>
+        <coda:env name="CHECK_RUNS" value="=checks.runs" />
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="REVIEWERS" value="=vars.canon.reviewers" />
         <coda:env name="TEMPLATES" value="=vars.canon.templates" />
@@ -126,7 +127,7 @@
     <!-- 没有要处理的，或已经处理过一次：更新 PR 正文后往下走，不再回到处理卡。 -->
     <sequenceFlow id="verdict-pr" sourceRef="verdict" targetRef="pr" />
     <userTask id="triage" name="单轮聚焦处理" coda:noteLabel="逐条怎么改的，或理由；改意图写「第 N 条改成：…」">
-      <documentation>核验者对着机主确认过的意图去跑了一遍，下面这些要处理：
+      <documentation>核验者对照机主确认过的意图，提出了以下问题。
 
 {{verified.text}}
 
