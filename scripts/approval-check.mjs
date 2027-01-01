@@ -33,7 +33,7 @@ const EXTERNAL_AUTH = [
   /^plugins\/[^/]+\/agent\/(lend|isolated|core-isolated)[\w-]*\.mjs$/i,
 ];
 const MERGE_GATE = [
-  /^plugins\/canon\/(\.coda\/|main\.mjs$|scripts\/(intent|policy|owner-decisions|canon|canon-verify|develop|deliver|deliver-lib|verify|verify-lib|github-checks)\.mjs$)/i,
+  /^plugins\/canon\/(\.coda\/|main\.mjs$|scripts\/(canon|canon-verify|reviewer|policy|owner-decisions|github-checks)\.mjs$)/i,
   /^plugins\/composer\/(\.coda\/|scripts\/(develop|deliver|deliver-lib|owner-decisions|github-checks)\.mjs$)/i,
   /^plugins\/review\/(\.coda\/|scripts\/(approval|checks|merge|release|owner-decisions)\.mjs$)/i,
 ];

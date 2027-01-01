@@ -6,25 +6,22 @@ import { appendFileSync, closeSync, fsyncSync, openSync, renameSync, writeFileSy
 export const fail = text => { console.error(text); process.exit(1); };
 // 流程以 JSON 传来的值（对象，或一个节点的输出）；没有或读不出是 fallback。
 export const json = (name, fallback = null) => { try { return JSON.parse(process.env[name] || 'null') ?? fallback; } catch { return fallback; } };
-export const output = (name, value) => {
+const output = (name, value) => {
   const end = randomUUID();
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}<<${end}\n${value ?? ''}\n${end}\n`);
 };
 export const outputs = values => { for (const [name, value] of Object.entries(values)) output(name, value); };
 export const summary = text => { if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`); };
 export const settings = () => json('CODA_PLUGIN_SETTINGS', {});
-export const now = () => new Date().toISOString();
 export const short = sha => sha?.slice(0, 12) ?? '';
-export const isSha = value => /^[0-9a-f]{40}$/.test(value ?? '');
 export const mergeMethod = () => ['squash', 'merge', 'rebase'].includes(settings()['canon.mergeMethod']) ? settings()['canon.mergeMethod'] : 'squash';
 
-export const command = (bin, args, env = process.env) => {
+const command = (bin, args, env = process.env) => {
   const done = spawnSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], env, maxBuffer: 64 * 1024 * 1024 });
   if (done.error) throw done.error;
   if (done.status !== 0) process.exit(done.status ?? 1);
   return done.stdout.trim();
 };
-export const git = (...args) => command('git', args);
 export const tryGit = (...args) => { const done = spawnSync('git', args, { encoding: 'utf8' }); return done.status === 0 ? done.stdout.trim() : null; };
 
 // 写状态：同目录临时文件落盘后改名，中断后要么是旧的、要么是新的。
@@ -36,39 +33,17 @@ export function saveAtomic(path, value) {
   renameSync(temporary, path);
 }
 
-// 插件模块（main.mjs）回答的；问不到时 trySelf 给 null，由调用方当作没能确认，要写明原因的传 failed。
+// 插件模块（main.mjs）回答的；问不到时 trySelf 给 null，由调用方当作没能确认。
 export const self = (name, input) => JSON.parse(command('coda', ['self', name, JSON.stringify(input)]));
-export const trySelf = (name, input, failed) => {
+export const trySelf = (name, input) => {
   const done = spawnSync('coda', ['self', name, JSON.stringify(input)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (done.status === 0) try { return JSON.parse(done.stdout); } catch { /* 下面按失败报 */ }
-  failed?.(done.error?.message || (done.status === 0 ? '返回的不是 JSON' : done.stderr?.trim().split('\n').at(-1) || `退出码 ${done.status ?? done.signal}`));
-  return null;
+  try { return done.status === 0 ? JSON.parse(done.stdout) : null; } catch { return null; }
 };
-// 这次运行的意图、分工与 /canon 角色名单（main.mjs 的 owner-context）。带的多棒意图不能用、读不到所属交付的意图时这一步失败，原因由只读桥写明。
-export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent, start: process.env.CODA_RUN_START ?? '' });
-// 所属交付（self run 读到的）能不能收这条 develop：本机进行中的 canon/deliver，且与现在这一代相符（看它「准备交付」输出的 v）。说得过去是空串，否则是原因。
-export function parentProblem(found, delivery) {
-  if (!found?.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) return `交付 ${delivery} 不是本机进行中的 canon/deliver 运行`;
-  const jobs = found.status?.jobs ?? [], init = Array.isArray(jobs) ? jobs.findLast(({ job }) => job === 'init') : jobs.init, made = String(init?.outputs?.v ?? '');
-  return made === '3' ? '' : `交付 ${delivery} 与现在的 canon/develop 不是同一代（它${made ? `是第 ${made} 代` : '由旧版 canon 发起'}，这里要第 3 代），没有开分支：放弃那次交付，用现在的版本重新发起 canon/deliver，再从它开各仓的 develop`;
-}
-// 本运行一个节点最新实例的失败原因与它调用的子运行；读不到时 error 为空。
-export const lastFailure = node => {
-  const last = trySelf('node-history', { run: process.env.GITHUB_RUN_ID, node })?.instances?.at(-1);
-  return { executionId: last?.executionId ?? null, error: last?.error ?? '', called: last?.called ?? [] };
-};
+// 这次运行的意图、是不是机主确认过，与 /canon 角色名单（main.mjs 的 owner-context）。
+export const ownerContext = () => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, start: process.env.CODA_RUN_START ?? '' });
 
 // 流程自己开、自己管的 PR：动它的 gh 不带会话，「PR 观察」就不会另起 pull-request 运行来接管。
 export const ownEnv = () => { const { CODA_THREAD_ID: _thread, ...env } = process.env; return env; };
-export const gh = (...args) => command('gh', args, ownEnv());
-// 开 PR、查 PR 固定在 origin 的仓库：gh 有多个远端时会取 upstream 或 gh repo set-default 选过的。只在这次进程的环境里记
-// remote.origin.gh-resolved=base、用空值盖掉别的远端（origin 写在最后：gh 读远端名只到第一个点），接在已有的 GIT_CONFIG_* 之后，不写仓库配置。
-export function ghOrigin(...args) {
-  const { GH_REPO: _repo, GH_HOST: _host, ...env } = ownEnv(), count = Number(env.GIT_CONFIG_COUNT) || 0;
-  const remotes = [...git('remote').split('\n').filter(name => name !== 'origin'), 'origin'];
-  remotes.forEach((name, i) => Object.assign(env, { [`GIT_CONFIG_KEY_${count + i}`]: `remote.${name}.gh-resolved`, [`GIT_CONFIG_VALUE_${count + i}`]: name === 'origin' ? 'base' : '' }));
-  return command('gh', args, { ...env, GIT_CONFIG_COUNT: String(count + remotes.length) });
-}
 
 // 合并目标分支：设置 canon.targetBranch，没填问 Git origin 的默认分支。
 export function targetBranch() {
@@ -88,7 +63,7 @@ export function parsePrUrl(url) {
 }
 // 实时 PR：gh pr view --json 没有合并队列字段，用 GraphQL 一次查全。owner、name 用 -f 原样传字符串，只有 number 用 -F 传整数；GH_REPO 让 gh 按仓库的 owner 选账号。
 // baseTip 是目标分支此刻的提交；PR 自己的 baseRefOid 不行：目标分支前进后它停在旧提交上，PR 有新推送才更新。
-export const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRef { target { oid } } headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
+const PR_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state number url baseRefName baseRef { target { oid } } headRefOid mergeCommit { oid } mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }';
 export function viewPr(url) {
   const { host, owner, name, number, repo } = parsePrUrl(url) ?? fail(`不是标准的 GitHub PR 地址：${url}`);
   const pr = JSON.parse(command('gh', ['api', 'graphql', '--hostname', host, '-f', `query=${PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${number}`,

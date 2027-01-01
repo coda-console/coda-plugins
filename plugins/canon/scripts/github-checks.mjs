@@ -1,4 +1,4 @@
-// 等 PR 的 GitHub 检查跑完（scripts/github-checks.mjs 直接运行，develop.bpmn「等 GitHub 检查」），以及不等待地读一次（deliver.mjs 自动签署前，以及两条流程自动签署后、合并前）。
+// 等 PR 的 GitHub 检查跑完（canon.bpmn「等 GitHub 检查」直接运行）。
 // 一项检查都没有时，能确认这个提交不会有检查就立刻通过；说不准（有相关工作流、或查询出错）就等 120 秒登记，仍没有才按没有 CI 通过。
 // 只归 canon 自己维护：与 composer、review 的同名文件写法不同，不在 check-plugins.mjs 的逐字核对清单里。
 import { spawnSync } from 'node:child_process';
@@ -8,21 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { fail, outputs, ownEnv, parsePrUrl, summary } from './shared.mjs';
 
 const VERDICT = { pass: '通过', fail: '没通过', cancel: '取消了', skipping: '跳过', pending: '还在跑' };
-export const checkLine = check => `- ${check.name}：${VERDICT[check.bucket] ?? check.state}${check.description ? `，${check.description}` : ''}`;
+const checkLine = check => `- ${check.name}：${VERDICT[check.bucket] ?? check.state}${check.description ? `，${check.description}` : ''}`;
 const gh = (args, env = ownEnv()) => spawnSync('gh', args, { encoding: 'utf8', env, timeout: 20_000 });
 // 现在的检查：gh 有没跑完的退出 8、有没通过的退出 1，输出照样是列表；一项都没有是 []，读不到是 null。
 function read(url) {
   const done = gh(['pr', 'checks', url, '--json', 'name,state,bucket,description,link']);
   try { const list = JSON.parse(done.stdout); if (Array.isArray(list)) return list; } catch { /* 往下看是不是没有检查 */ }
   return /no checks reported/i.test(done.stderr ?? '') ? [] : null;
-}
-
-// 不等待：这个 PR 现在的检查为什么不算全部通过，通过是空串。
-export function checksProblem(url) {
-  const list = read(url);
-  if (!list) return 'GitHub 检查读不到';
-  const bad = list.filter(check => !['pass', 'skipping'].includes(check.bucket));
-  return bad.length ? `GitHub 检查没有全部通过：${bad.map(check => check.name).join('、')}` : '';
 }
 
 // 确认这个 PR 不会有检查才是 true：提交上没有检查运行与外部状态，PR 分支与目标分支上都没有提到 pull_request 或 push 的工作流。

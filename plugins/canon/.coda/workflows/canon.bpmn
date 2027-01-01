@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Canon（试跑，README「canon」）：一个意图从开工到结束只用这一条。主 Agent 交 PR 链接，流程跑各仓自己规定的检查，核验者看全部 PR 并决定退回还是交给机主，
-     机主批准后按顺序合并，跑所选的合并后流程；意图没做完就接着交下一批。
+<!-- Canon（README）：一个意图从开工到结束只用这一条。主 Agent 交 PR 链接，流程跑各仓自己规定的检查，核验者看全部 PR 并决定退回还是交给机主，
+     机主批准或按合并策略自动批准后按顺序合并，跑所选的合并后流程；意图没做完就接着交下一批。
      判断都交给核验者，流程只搬运。出问题只有一条路：写明原因，回到「交上改动」（各处的 back 都连到 ask）。
      台账是产物 canon.json。一份 PR 或流程在脚本输出里占一行、各项以空格隔开，多实例从这些行造列表。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="canon-definitions" targetNamespace="https://coda.pub/plugins/canon">
-  <process id="canon" name="Canon（试跑）" isExecutable="true" coda:title='{{if inputs.title = "" then "Canon（试跑）" else "Canon：" + inputs.title}}'>
+  <process id="canon" name="Canon" isExecutable="true" coda:title='{{if inputs.title = "" then "Canon" else "Canon：" + inputs.title}}'>
     <extensionElements>
       <coda:input name="title" label="需求名" default="" description="留空用意图的第一行" />
       <coda:input name="reviewer" label="核验者" type="agent" description="不选就依次用 /canon 模式的「调研／核验」角色、设置「核验组合」、「角色模板」；都没有适用的就停下" />
@@ -17,7 +17,7 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" ask</script>
     </scriptTask>
     <sequenceFlow id="ask-submit" sourceRef="ask" targetRef="submit" />
-    <userTask id="submit" name="交上改动" coda:noteLabel="每行一个 PR 链接，再写做了什么、哪些没验">
+    <userTask id="submit" name="交上改动" coda:noteLabel="每行一个 PR 链接">
       <documentation>{{ask.body}}</documentation>
       <extensionElements>
         <coda:choice id="done" name="交上" note="required" primary="true" />
@@ -171,11 +171,15 @@
       <endEvent id="offered" name="列好了"><extensionElements><coda:output name="list" value="=if offer-instance != null then offer-instance.list else offer-project.list" /><coda:output name="digest" value="=if offer-instance != null then offer-instance.optionsDigest else offer-project.optionsDigest" /></extensionElements></endEvent>
     </subProcess>
     <sequenceFlow id="offers-card" sourceRef="offers" targetRef="card" />
+    <!-- 合并策略管得着、又没有要机主定的，在这里就记下批准，不出卡。 -->
     <scriptTask id="card" name="整理批准卡" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESULTS" value="=offers" /><coda:output name="body" /><coda:output name="options" /></extensionElements>
+      <extensionElements><coda:env name="RESULTS" value="=offers" /><coda:output name="route" /><coda:output name="body" /><coda:output name="options" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" card</script>
     </scriptTask>
-    <sequenceFlow id="card-approve" sourceRef="card" targetRef="approve" />
+    <sequenceFlow id="card-next" sourceRef="card" targetRef="card-how" />
+    <exclusiveGateway id="card-how" name="要机主点吗" default="card-approve" />
+    <sequenceFlow id="card-merge" sourceRef="card-how" targetRef="merge"><conditionExpression xsi:type="tFormalExpression">=card.route = "merge"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="card-approve" sourceRef="card-how" targetRef="approve" />
     <userTask id="approve" name="批准合并" coda:assignee="user" coda:noteLabel="想说的话" coda:status="等你批准合并">
       <documentation>{{card.body}}</documentation>
       <extensionElements>

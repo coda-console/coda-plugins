@@ -1,4 +1,4 @@
-// canon 的清单、流程定义、只读桥、核验结果的解析与硬过滤、要不要本人批准的汇总、合并策略、目标分支命令与开场说明。
+// canon 的清单、流程定义、只读桥、选核验者、要不要本人批准的汇总、合并策略、GitHub 检查与目标分支命令。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -10,203 +10,75 @@ import { activate, deactivate } from '../../../plugins/canon/main.mjs';
 import { neverChecked, waitForChecks } from '../../../plugins/canon/scripts/github-checks.mjs';
 import { ownerDecisions } from '../../../plugins/canon/scripts/owner-decisions.mjs';
 import { currentPolicy, mergePolicy } from '../../../plugins/canon/scripts/policy.mjs';
-import { parentProblem } from '../../../plugins/canon/scripts/shared.mjs';
-import { isClean, needsWork, pickReviewer, readBlock, recordText, selfReported, settle, usedIds, workText } from '../../../plugins/canon/scripts/verify-lib.mjs';
-import { later, PLUGIN, repository, RUN, sha, walk, world } from './engine.mjs';
+import { pickReviewer } from '../../../plugins/canon/scripts/reviewer.mjs';
+import { later, PLUGIN, repository, sha, world } from './engine.mjs';
 
-const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8')), lock = JSON.parse(readFileSync(join(PLUGIN, 'package-lock.json'), 'utf8'));
+const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8'));
 // activate 里模式那部分要的宿主接口：只读桥的用例不看它们。
 const quiet = { protocols: { register: () => ({ dispose() {} }) }, watch: async () => ({ dispose() {} }), tell: async () => {} };
-const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8');
+const bpmn = readFileSync(join(PLUGIN, '.coda/workflows/canon.bpmn'), 'utf8');
 
-test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明三条流程怎么开', () => {
+test('清单合乎协议，没有依赖与多要的权限，开场说明不超过 200 字并写明怎么开', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '4.2.0', 114, '6.110.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['4.2.0', '4.2.0', '6.110.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies], ['@coda-console/canon', 'canon', '5.0.0', 114, undefined]);
+  assert.deepEqual([manifest.uses, manifest.optionalUses], [{ 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@2': ['read'] }, undefined]);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
-  for (const part of ['合入目标分支', 'report', 'confirm: true', 'message', '为什么', '做成什么样（编号，写在哪、看到什么）', '不做不动', '怎么做不写', 'deliver', 'develop', 'title', 'expected', 'intent']) assert.ok(instructions.includes(part), part);
+  for (const part of ['合入目标分支', ' canon ', 'confirm: true', 'message', '为什么', '做成什么样（编号，写在哪、看到什么）', '不做不动', '怎么做不写', '意图变了重新出卡', '一个意图一条', '分几次交', '另写 project']) assert.ok(instructions.includes(part), part);
+  assert.doesNotMatch(JSON.stringify(manifest), /develop|deliver|试跑|多棒/);
   assert.deepEqual(Object.keys(configuration.properties), ['canon.templates', 'canon.reviewers', 'canon.targetBranch', 'canon.mergeMethod', 'canon.mergePolicy']);
   assert.deepEqual(configuration.properties['canon.reviewers'].default, {}, '核验者由用户自己配，不替他选');
   const { items } = configuration.properties['canon.mergePolicy'];
   assert.deepEqual([Object.keys(items.properties), items.required], [['until'], ['until']]);
 });
 
-test('三条流程合乎方言，结束输出照约定，挂点与输入照约定；只有本人能答的卡都带空的 coda:fields', async () => {
-  const expected = {
-    develop: [['develop'], ['title', 'delivery', 'intent', 'handoffRef', 'handoffHead', 'base', 'reviewer', 'report'], ['reword', 'configure', 'approve'], ['outcome', 'commit', 'result'], ['delivered', 'done', 'stopped']],
-    deliver: [['environment-develop'], ['expected', 'reviewer', 'title', 'intent'], ['reword', 'configure', 'approve', 'reconfirm'], ['outcome', 'result'], ['done', 'nothing', 'stopped']],
-    intent: [[], ['title'], [], ['outcome', 'intentId', 'startedBy'], ['done']],
-  };
-  for (const [name, [hooks, inputs, cards, outputs, ends]] of Object.entries(expected)) {
-    assert.equal(await workflowProblem(bpmn(name), name), null, name);
-    const { root } = await readWorkflow(bpmn(name), name), [process] = root.rootElements.filter(e => e.$type === 'bpmn:Process');
-    const values = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`), all = list => list.flatMap(e => [e, ...all(e.flowElements ?? [])]);
-    assert.deepEqual([process.id, values(process, 'Join').map(join => join.hook), values(process, 'Input').map(input => input.name)], [name, hooks, inputs]);
-    const owned = all(process.flowElements).filter(node => node.assignee === 'user');
-    assert.deepEqual(owned.map(node => node.id).sort(), cards.toSorted());
-    for (const node of owned) assert.deepEqual(values(node, 'Fields').map(field => field.value), ['="[]"'], node.id);
-    const ending = process.flowElements.filter(node => node.$type === 'bpmn:EndEvent');
-    assert.deepEqual(ending.map(node => node.id).sort(), ends);
-    for (const node of ending) assert.deepEqual(values(node, 'Output').map(output => output.name), outputs, `${name}/${node.id}`);
-  }
+test('只有 canon 一条流程，合乎方言；输入、结束输出照约定，只有本人能答的卡带空的 coda:fields，只用宿主提供的动作', async () => {
+  assert.deepEqual(readdirSync(join(PLUGIN, '.coda/workflows')), ['canon.bpmn']);
+  assert.equal(await workflowProblem(bpmn, 'canon'), null);
+  const { root } = await readWorkflow(bpmn, 'canon'), [process] = root.rootElements.filter(e => e.$type === 'bpmn:Process');
+  const values = (node, type) => (node.extensionElements?.values ?? []).filter(v => v.$type === `coda:${type}`), all = list => list.flatMap(e => [e, ...all(e.flowElements ?? [])]), nodes = all(process.flowElements);
+  assert.deepEqual([process.id, process.name, values(process, 'Join').length, values(process, 'Input').map(input => input.name)], ['canon', 'Canon', 0, ['title', 'reviewer']]);
+  assert.deepEqual(nodes.filter(node => node.assignee === 'user').map(node => [node.id, values(node, 'Fields').map(field => field.value)]), [['approve', ['="[]"']]]);
+  assert.deepEqual(nodes.filter(node => node.$type === 'bpmn:EndEvent' && ['done', 'dropped'].includes(node.id)).map(node => [node.id, values(node, 'Output').map(output => output.name)]), [['done', ['outcome', 'result']], ['dropped', ['outcome']]]);
+  assert.deepEqual([...new Set(nodes.flatMap(node => node.action ?? []))].sort(), ['fast-forward-repo', 'hook-joiners', 'run-workflows', 'session-environment-changes']);
 });
 
-test('只读桥：run 只取一次运行记录；owner-context 按所属交付、多棒确认、自己的需求原文取意图，保留分工和确认状态', async t => {
-  const threads = {}, runs = {}, composers = {}, requirements = {}, handlers = new Map(), reads = [];
+test('只读桥：run 只取一次运行记录；owner-context 给这次运行自己的需求原文，是不是机主确认的只看开工来历', async t => {
+  const runs = {}, requirements = {}, handlers = new Map(), reads = [];
+  const listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
   await activate({
     self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose: () => handlers.delete(name) }; } },
     ...quiet,
-    get: async ({ kind, id }) => { reads.push(['get', kind, id]); const found = ({ 'coda/thread@1': threads, 'coda/composer@1': composers }[kind] ?? runs)[id]; if (found instanceof Error) throw found; return found ?? null; },
-    query: async ({ kind, id }, name) => { reads.push(['query', kind, id, name]); if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
+    get: async ({ kind, id }) => { reads.push(['get', kind, id]); if (runs[id] instanceof Error) throw runs[id]; return runs[id] ?? null; },
+    query: async ({ id }, name) => { if (name === 'history') return { instances: [{ executionId: 'e' }], more: 1 }; if (!requirements[id]) throw new Error('读不到'); return requirements[id]; },
     list: async (kind, filter) => { assert.deepEqual([kind, filter], ['coda/workflow-run@2', { scope: 'local' }]); return listed; },
   });
-  const listed = [{ id: 'a', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'running' } }, { id: 'b', spec: { project: 'p', workflow: 'pull-request', key: 'https://github.com/a/b/pull/1' }, status: { state: 'succeeded' } }];
   t.after(deactivate);
-  const context = input => handlers.get('owner-context')({ run: 'run', ...input });
-  const make = (id, spec = {}, status = {}) => { runs[id] = { id, local: true, spec: { project: 'p', plugin: 'canon', workflow: 'develop', origin: { by: 'agent', session: 'b' }, ...spec }, status: { state: 'running', ...status } }; };
-  Object.assign(threads, { a: { spec: { parentThreadId: 'top' } }, b: { spec: { parent: { id: 'middle' } } }, middle: { spec: { handoffSource: 'top' } }, top: { spec: {} }, elsewhere: { spec: {} } });
-
-  // 单独开工：自己的需求原文，是不是机主确认的只看步骤带来的开工来历。
-  make('run', { message: '记录里的' });
-  assert.deepEqual(await context({ start: 'user' }), { intent: { text: '记录里的', confirmed: true, shared: false, items: null }, division: '', partial: false, modeRoles: [] });
+  // 4.2.0 起跑的 canon 还会来问，多带两个空串；名字与它用到的返回形状不能变。
+  const context = input => handlers.get('owner-context')({ run: 'run', thread: 't', intent: '', delivery: '', ...input });
+  const make = (spec = {}) => { runs.run = { id: 'run', local: true, spec: { project: 'p', plugin: 'canon', workflow: 'canon', message: '记录里的', ...spec }, status: { state: 'running' } }; };
   // origin.by 说的是谁提议的：记成哪个都不改结果。
   for (const by of ['agent', 'user']) {
-    make('run', { message: '记录里的', origin: { by, session: 'b' } });
-    for (const [start, confirmed] of [['user', true], ['other', false], ['', false], [undefined, false]]) assert.equal((await context({ start })).intent.confirmed, confirmed, `${by}/${start}`);
+    make({ origin: { by, session: 'b' } });
+    for (const [start, confirmed] of [['user', true], ['other', false], ['', false], [undefined, false]]) assert.deepEqual(await context({ start }), { intent: { text: '记录里的', confirmed }, modeRoles: [] }, `${by}/${start}`);
   }
   requirements.run = { message: ' 五种都要 ', truncated: { message: true } };
-  assert.deepEqual((await context({ start: 'other' })).intent, { text: '五种都要\n…（需求原文过长，已截断）', confirmed: false, shared: false, items: null });
-  requirements.run = { message: '本仓只做 app' };
-
-  // 所属交付：用它此刻公开的意图，最后完成的一份作数；没有完成时间的按步骤先后，读不出来的那份不算。
-  const intent = (text, was) => ({ text: '整单', confirmed: true, items: [{ id: 1, text, ...was && { was } }] }), job = (name, value, minute) => ({ job: name, ...minute && { finishedAt: `2026-01-01T00:0${minute}:00.000Z` }, outputs: { intent: value && JSON.stringify(value) } });
-  requirements.delivery = { message: '整单' };
-  for (const [name, jobs, expected] of [
-    ['只开了工', [job('init', intent('一'), 1)], '一'],
-    ['机主改过', [job('init', intent('一'), 1), job('reworded', intent('二', '一'), 3), job('register', intent('一'), 2)], '二'],
-    ['之后登记又带进来', [job('reworded', intent('二', '一'), 3), job('register', intent('三', '一'), 4), job('init', intent('一'), 1)], '三'],
-    ['「核对登记」正在重跑', [job('init', intent('一'), 1), job('register'), job('context', intent('二', '一'), 3)], '二'],
-    ['没有完成时间', { reworded: job('reworded', intent('二', '一')), init: job('init', intent('一')) }, '二'],
-  ]) {
-    make('delivery', { workflow: 'deliver' }, { jobs });
-    const found = await context({ delivery: 'delivery' });
-    assert.deepEqual([found.intent.items[0].text, found.division, found.partial], [expected, '这个仓：\n本仓只做 app', true], name);
-  }
-  requirements.delivery = { message: '这一棒改两个仓' };
-  assert.equal((await context({ delivery: 'delivery' })).division, '这次交付：\n这一棒改两个仓\n\n这个仓：\n本仓只做 app', '交付自己只是一棒时，发起它的文字也是分工');
-  delete requirements.delivery;
-  make('delivery', { workflow: 'deliver' }, { jobs: [job('init', intent('一')), { job: 'brief-result', outputs: { goal: '卡上补的分工' } }] });
-  assert.match((await context({ delivery: 'delivery' })).division, /^这次交付：\n卡上补的分工/);
-  for (const jobs of [undefined, [], [job('init')], [{ job: 'init', outputs: { intent: '{' } }], [job('init', { text: 'x', items: [] })]]) { make('delivery', {}, { jobs }); await assert.rejects(context({ delivery: 'delivery' }), /读不到交付 delivery 的意图/); }
-  await assert.rejects(context({ delivery: 'gone' }), /读不到交付 gone 的意图/);
-
-  // 多棒意图：须是同一根会话里机主本人确认过的；原文过长照样写明截断，读不到 requirement 时用记录里的 message。
-  make('intent', { workflow: 'intent', message: '整单', origin: { session: 'a' } }, { state: 'succeeded', outputs: { outcome: 'confirmed', startedBy: 'user' } });
-  assert.deepEqual(await context({ intent: 'intent' }), { intent: { text: '整单', confirmed: true, shared: true, items: null }, division: '本仓只做 app', partial: true, modeRoles: [] });
-  requirements.intent = { message: '整单原文', truncated: { message: true } };
-  assert.equal((await context({ intent: 'intent' })).intent.text, '整单原文\n…（需求原文过长，已截断）');
-  // 以运行记录里的会话为准，记录里没有才用步骤给的 thread。走不到没有上级的那个会话：两边走到同一个也不算同根。
-  const from = (session, thread) => { make('run', { origin: { session } }); return context({ thread, intent: 'intent' }); };
-  assert.equal((await from(undefined, 'b')).partial, true);
-  await assert.rejects(from('elsewhere', 'b'), /意图确认 intent 不能用：它与这次运行不在同一根会话/);
-  Object.assign(threads, { loop: { spec: { parent: { id: 'loop' } } }, lost: new Error('没有权限') });
-  for (let i = 0; i < 30; i++) threads[`t${i}`] = { spec: { parent: { id: `t${i + 1}` } } };
-  for (const session of ['nowhere', undefined, 'loop', 't0', 'lost']) await assert.rejects(from(session), /会话的上级没有读全/, String(session));
-  reads.length = 0;
-  await assert.rejects(from('t0'), /没有读全/);
-  assert.equal(reads.filter(([op, kind, id]) => op === 'get' && kind === 'coda/thread@1' && /^t\d/.test(id)).length, 16);
-  // 恰好 16 层、最上面的确实没有上级：算读全了。
-  for (let i = 0; i < 16; i++) threads[`d${i}`] = { spec: i < 15 ? { parent: { id: `d${i + 1}` } } : {} };
-  runs.intent.spec.origin = { session: 'd15' };
-  assert.equal((await from('d0')).partial, true);
+  assert.equal((await context({})).intent.text, '五种都要\n…（需求原文过长，已截断）');
+  for (const old of [{ delivery: 'd' }, { intent: 'i' }]) await assert.rejects(context(old), /这条旧运行接不下去/, '旧的交付成员与多棒：不拿自己的文字充当整单的意图');
   runs.torn = new Error('断网');
   await assert.rejects(context({ run: 'torn' }), /断网/);
   await assert.rejects(context({ run: 'none' }), /读不到运行 none/);
   await assert.rejects(context({ run: '' }), /需要 run/);
 
-  make('run', { origin: {} });
   reads.length = 0;
-  const record = await handlers.get('run')({ run: 'run' });
-  assert.deepEqual(reads, [['get', 'coda/workflow-run@2', 'run']]);
-  assert.deepEqual(record, { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'develop', state: 'running', spec: runs.run.spec, status: runs.run.status });
-  reads.length = 0;
+  assert.deepEqual(await handlers.get('run')({ run: 'run' }), { found: true, id: 'run', local: true, project: 'p', plugin: 'canon', workflow: 'canon', state: 'running', spec: runs.run.spec, status: runs.run.status });
   assert.deepEqual(await handlers.get('run')({ run: 'gone' }), { found: false });
-  assert.deepEqual(reads, [['get', 'coda/workflow-run@2', 'gone']]);
+  assert.deepEqual(reads, [['get', 'coda/workflow-run@2', 'run'], ['get', 'coda/workflow-run@2', 'gone']]);
   assert.deepEqual((await handlers.get('pull-request-runs')({ project: 'p', url: 'https://github.com/A/b/pull/1' })).runs.map(run => run.id), ['a']);
   assert.deepEqual(await handlers.get('node-history')({ run: 'run', node: 'x' }), { instances: [{ executionId: 'e' }] });
   await deactivate();
   assert.equal(handlers.size, 0);
-});
-
-const block = value => `正文\n\`\`\`canon-verify\n${JSON.stringify(value)}\n\`\`\`\n`;
-const items = [{ id: 1, text: '列表有五种' }, { id: 2, text: '首页能切换' }], did = (id, over = {}) => ({ id, result: 'done', ran: '打开 app', saw: '看到了', ...over });
-const found = (over = {}) => ({ items: [did(1), did(2)], counterexamples: [], recordOnly: [], ...over });
-const counter = { title: '丢数据', location: 'a.js:1', trigger: '断网重连', consequence: '草稿没了', baseline: 'base 上还在' };
-const read = (value, over = {}) => readBlock(block(value), { items, required: [1, 2], ...over }), close = (value, previous = null, head = sha('a')) => settle(value, { items, head, previous });
-
-test('核验结果：取最后一个代码块，逐项报格式错误；缺触发、后果、基线任何一样都降级为只留档', () => {
-  const all = { items, required: [1, 2] };
-  assert.equal(readBlock(`${block({ bad: 1 })}${block(found())}`, all).errors.length, 0);
-  assert.match(readBlock('没有', all).errors[0], /没有 canon-verify 代码块/);
-  assert.match(readBlock('```canon-verify\n{\n```', all).errors[0], /不是合法的 JSON/);
-  assert.equal(read({ counterexamples: [{}], recordOnly: null }).errors.length, 4);
-  for (const [given, over, why] of [
-    [[did(1)], {}, /items 缺第 2 条/], [[did(1), did(2), did(2)], {}, /items\[2\]\.id 的编号 2 重复了/], [[did(1), did(2), did(3)], {}, /items\[2\]\.id 须是意图里的编号，1 到 2/], [[did(1), did('2')], {}, /items\[1\]\.id 须是意图里的编号/],
-    [[did(1), did(2, { result: 'pass' })], {}, /items\[1\]\.result 须是 done、missing、unverified、elsewhere 之一/], [[did(1), did(2, { ran: ' ' })], {}, /items\[1\]\.ran 须写/], [[did(1), did(2, { saw: '' })], {}, /items\[1\]\.saw 须写看到什么/],
-    [[did(1), did(2, { screenshots: 'a.png' })], {}, /screenshots 须是路径数组/], [[did(1), did(2, { result: 'elsewhere' })], {}, /result 不能是 elsewhere/], [[did(1), { id: 2, result: 'elsewhere' }], { partial: true }, /saw 须写它归哪个仓或哪一棒/],
-  ]) assert.match(read(found({ items: given }), over).errors.join(), why, JSON.stringify(given));
-  assert.deepEqual(read(found({ items: [did(1), { id: 2, result: 'elsewhere', saw: '归 web 仓' }] }), { partial: true }).errors, []);
-  assert.deepEqual(read(found({ items: [did(2)] }), { required: [2] }).errors, [], '不是必答的可以不写');
-  for (const key of ['trigger', 'consequence', 'baseline']) for (const value of [undefined, '', '  ']) {
-    const { counterexamples, recordOnly } = close(read(found({ counterexamples: [{ ...counter, [key]: value }, counter] })).value);
-    assert.deepEqual([counterexamples.map(c => c.id), recordOnly.length], [['C1'], 1], key);
-    assert.match(recordOnly[0].note, new RegExp(`缺少 ${key}`));
-  }
-  const verify = close(found({ counterexamples: [counter], recordOnly: [{ title: '</details> 注入', note: 'x' }] }));
-  assert.doesNotMatch(workText({ intent: { items }, verify }), /注入/, '只留档的不进给主 Agent 的文字');
-  assert.equal(recordText(verify.recordOnly).match(/<\/details>/g).length, 1, '核验者写的标签不能提前结束折叠块');
-});
-
-test('窄复核：没重新回答的条目保留原来的结论与提交；上次没解的反例逐条判，漏判按格式错误，编号接着往下排', () => {
-  const first = close(found({ items: [did(1), did(2, { result: 'missing', saw: '不能切换' })], counterexamples: [counter, { ...counter, title: '第二个' }] }));
-  assert.deepEqual([first.counterexamples.map(c => c.id), first.numbered], [['C1', 'C2'], { C: 2 }]);
-  assert.match(read(found({ resolutions: [{ id: 'C1', status: 'maybe', evidence: 'x' }] }), { earlier: first.counterexamples }).errors.join(), /C1[\s\S]*C2/);
-  // 没判 resolved 的留着；新列的每一条都算新的，撞了旧编号也不会被丢掉。
-  const second = close(found({ items: [did(2)], counterexamples: [{ ...counter, id: 'C1', title: '新的' }], resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }, { id: 'C2', status: 'open', evidence: '还在' }] }), first, sha('b'));
-  assert.deepEqual(second.results.map(({ id, result, at }) => [id, result, at]), [[1, 'done', sha('a')], [2, 'done', sha('b')]]);
-  assert.deepEqual([second.counterexamples.map(c => [c.id, c.title]), second.numbered], [[['C2', '第二个'], ['C3', '新的']], { C: 3 }]);
-  // 一次只回答了一部分、别的从没答过的：不补结论，算过时。
-  assert.deepEqual(close(found({ items: [did(1)] })).results.map(({ id }) => id), [1]);
-});
-
-test('两个判断：没做到或有反例才要处理；每条都做到或不在范围、没有反例、核验的就是现在的提交才算干净', () => {
-  const intent = { items }, of = (second, over = {}) => ({ head: 'a', ...close(found({ items: [did(1), did(2, second)] })), ...over });
-  for (const [name, verify, work, clean] of [
-    ['都做到', of({}), false, true], ['不在范围', of({ result: 'elsewhere' }), false, true], ['没验到', of({ result: 'unverified' }), false, false], ['没做到', of({ result: 'missing' }), true, false],
-    ['有反例', of({}, { counterexamples: [{ id: 'C1', ...counter }] }), true, false], ['说法改过', { ...of({}), results: [{ ...of({}).results[0], text: '旧的' }, of({}).results[1]] }, false, false],
-  ]) assert.deepEqual([needsWork({ intent, verify }), isClean({ intent, verify, head: 'a' })], [work, clean], name);
-  assert.deepEqual([isClean({ intent, verify: of({}), head: 'b' }), isClean({ intent, verify: null, head: 'a' })], [false, false]);
-});
-
-test('新反例不能用以前的编号：没解的、已经解决的都算占用，同一数组里也不能重复', () => {
-  assert.deepEqual([usedIds(null), usedIds({ numbered: { C: 2 } })], [[], ['C1', 'C2']]);
-  const earlier = [{ id: 'C2' }], resolutions = [{ id: 'C2', status: 'resolved', evidence: '好了' }];
-  const errors = (...ids) => read(found({ resolutions, counterexamples: ids.map(id => ({ ...counter, id })) }), { earlier, reservedIds: ['C1', 'C2'] }).errors;
-  for (const id of ['C1', 'C2', ' C1 ']) assert.match(errors(id).join(), /counterexamples\[0\]\.id 的编号 C\d 已经被以前的反例占用/, id);
-  assert.match(errors('C3', 'C3').join(), /counterexamples\[1\]\.id 的编号 C3 在这个数组里重复了/);
-  assert.deepEqual(errors('C3', '', undefined), []);
-  assert.deepEqual(read(found({ counterexamples: [{ ...counter, id: 'C1' }] })).errors, [], '首次核验没有占用的编号');
-});
-
-test('父交付的代际：第 3 代的收；旧的、不在进行中的、别的流程都说明原因', () => {
-  const parent = (outputs, over = {}) => ({ local: true, plugin: 'canon', workflow: 'deliver', state: 'waiting', spec: { inputs: {} }, status: { jobs: [{ job: 'init', outputs: { title: 'x' } }, { job: 'init', outputs }] }, ...over });
-  for (const [found, fits] of [
-    [parent({ v: '3' }), true], [parent({ v: 3 }, { state: 'running' }), true], [parent({ v: '3' }, { status: { jobs: { init: { outputs: { v: '3' } } } } }), true],
-    [parent({ v: '2' }), false], [parent({ v: '' }), false], [parent({ title: 'x' }), false], [parent(undefined, { status: {} }), false],
-  ]) assert.match(parentProblem(found, 'd'), fits ? /^$/ : /^交付 d 与现在的 canon\/develop 不是同一代[\s\S]*没有开分支/, JSON.stringify(found));
-  for (const found of [null, { found: false }, ...[{ local: false }, { plugin: 'other' }, { workflow: 'develop' }, { state: 'succeeded' }].map(over => parent({ v: '3' }, over))]) assert.match(parentProblem(found, 'd'), /不是本机进行中的 canon\/deliver 运行/);
 });
 
 test('只读桥：owner-context 带上会话链上最近一个开着 /canon 模式的角色名单', async t => {
@@ -227,72 +99,7 @@ test('只读桥：owner-context 带上会话链上最近一个开着 /canon 模�
   assert.deepEqual((await ask({})).modeRoles, [], '开着但没有名单');
 });
 
-test('只读桥：prior-develop 只按给的运行 ID 读，什么都不列；只认同一交付与项目的 develop；开过处理卡就算，核验取最近一条，只认第 3 代', async t => {
-  const runs = {}, handlers = {}, read = [];
-  await activate({ ...quiet, self: { handle: (name, handler) => { handlers[name] = handler; return { dispose() {} }; } }, query: async () => null,
-    get: async ({ id }) => { read.push(id); if (runs[id] instanceof Error) throw runs[id]; return runs[id] ?? null; },
-    list: async () => { throw new Error('不该列任何东西'); } });
-  t.after(deactivate);
-  const make = (id, day, status = {}, spec = {}) => { runs[id] = { id, spec: { project: 'p', plugin: 'canon', workflow: 'develop', inputs: { delivery: 'd' }, origin: { session: 'member' }, ...spec }, status: { state: 'failed', createdAt: `2026-01-0${day}T00:00:00.000Z`, jobs: [], tasks: [{ step: 'triage', state: 'skipped' }], ...status } }; };
-  // 不给运行 ID 就把造过的全给进去。
-  const prior = (ids = Object.keys(runs)) => { read.length = 0; return handlers['prior-develop']({ delivery: 'd', excludeRun: 'now', runs: ids }); }, none = { verify: null, reworded: [], triaged: false, reworks: 0 };
-  const verify = (head, over = {}) => ({ head, results: [], counterexamples: [], recordOnly: [], numbered: { C: 0 }, ...over });
-  const verified = state => ({ jobs: [{ job: 'verified', outputs: { route: 'pr', state: JSON.stringify(state) } }] });
-  make('now', 9, { state: 'running', ...verified({ verify: verify('x'), triaged: true }) });
-  make('elsewhere', 1, verified({ verify: verify('x'), triaged: true }), { inputs: { delivery: 'other' } });
-  make('sibling', 1, verified({ verify: verify('x'), triaged: true }), { project: 'q' });
-  make('another-flow', 1, verified({ verify: verify('x'), triaged: true }), { workflow: 'pull-request' });
-  make('another-plugin', 1, verified({ verify: verify('x'), triaged: true }), { plugin: 'other' });
-  make('lane-only', 1);
-  assert.deepEqual(await prior(), none, '自己、别的交付、别的项目、别的流程、还没核验的都不算');
-  assert.deepEqual(read.toSorted(), Object.keys(runs).toSorted(), '自己只为项目读一次');
-  assert.deepEqual(await prior([null, '', 'lane-only', 'lane-only', 'now']), none);
-  assert.deepEqual(read, ['now', 'lane-only']);
-
-  // 记下核验的输出：时间上最近的一条作数，不看给的先后，别的会话发起的也一样。
-  make('second', 3, verified({ verify: verify('b', { counterexamples: [{ id: 'C2' }], numbered: { C: 2 } }), triaged: false, reworks: 1 }), { origin: { session: 'far' } });
-  make('first', 2, verified({ verify: verify('a'), triaged: false, reworks: 0 }));
-  let found = await prior(['second', 'first']);
-  assert.deepEqual([found.verify.head, found.verify.numbered, found.triaged, found.reworks], ['b', { C: 2 }, false, 1]);
-  // 任何一条开过处理卡都算，不必是最近那条。
-  for (const [name, status] of Object.entries({
-    '状态里写着': verified({ verify: verify('a'), triaged: true }), '卡片开过': { ...verified({ verify: verify('a') }), tasks: [{ step: 'triage', state: 'cancelled', startedAt: '2026-01-02T00:00:00.000Z' }] },
-    '凭据写着': { outputs: { result: JSON.stringify({ v: 3, results: [], triaged: true }) } }, '旧代的凭据': { outputs: { result: JSON.stringify({ v: 2, triaged: true, head: 'a', mainPath: {} }) } },
-  })) { make('first', 2, status); found = await prior(); assert.deepEqual([found.triaged, found.verify.head], [name !== '旧代的凭据', 'b'], name); }
-
-  // 没有重新核验过的运行只有凭据：从凭据还原，改过的条目也带上。
-  const reworded = [{ id: 1, from: '旧的', text: '新的' }], results = [{ id: 1, text: '新的', result: 'done' }];
-  make('last', 4, { outputs: { outcome: 'ready', result: JSON.stringify({ v: 3, head: 'c', results, openCounterexamples: [{ id: 'C3' }], numbered: { C: 3 }, reworded, triaged: true, reworks: 1 }) } });
-  assert.deepEqual(await prior(), { verify: { head: 'c', results, counterexamples: [{ id: 'C3' }], recordOnly: [], numbered: { C: 3 }, who: '以前的运行' }, reworded, triaged: true, reworks: 1 });
-
-  // 处理与改意图也写下状态：最后完成的作数，没有完成时间或时间一样的按流程先后；任何一份写着开过处理卡就算开过。
-  const job = (name, state, finishedAt) => ({ job: name, finishedAt, outputs: { route: 'pr', state: state && JSON.stringify(state) } }), at = minute => `2026-01-05T00:0${minute}:00.000Z`;
-  const before = { verify: verify('e'), reworded: [], triaged: true, reworks: 0 }, agreed = { ...before, reworded }, later = { verify: verify('f'), reworded, triaged: false, reworks: 1 };
-  for (const [name, jobs, head, changed] of [
-    ['改完意图就取消', [job('reworded', agreed, at(3)), job('triaged', '', at(2)), job('verified', before, at(1))], 'e', 1],
-    ['没有完成时间', [job('reworded', agreed), job('verified', before)], 'e', 1],
-    ['改意图之后又核验了一轮', [job('verified', later, at(4)), job('reworded', agreed, at(3))], 'f', 1],
-    ['改意图的输出读不出来', [job('verified', before, at(1)), job('reworded', { verify: {} }, at(3))], 'e', 0],
-  ]) {
-    make('last', 5, { state: 'cancelled', jobs });
-    found = await prior();
-    assert.deepEqual([found.verify.head, found.reworded.length, found.triaged], [head, changed, true], name);
-  }
-  for (const id of ['first', 'second']) delete runs[id];
-  make('last', 5, { jobs: [job('verified', { ...later, reworks: 0 }, at(1))], tasks: [{ step: 'triage', state: 'skipped' }] });
-  assert.equal((await prior()).triaged, false, '没走到的处理卡不算开过');
-  // 哪一条读不到都让整个查询失败、写明是哪条，不拿读到的那几条凑数。
-  runs.broken = new Error('读坏了');
-  await assert.rejects(prior(['last', 'broken']), /读不到以前的运行 broken：读坏了/);
-  await assert.rejects(prior(['last', 'gone']), /读不到以前的运行 gone：没有这条记录/);
-  delete runs.now;
-  await assert.rejects(prior(['last']), /读不到运行 now/);
-  await assert.rejects(handlers['prior-develop']({ delivery: 'd' }), /需要 delivery 与 excludeRun/);
-});
-
-test('自报一节的读取与核验者的选择', () => {
-  assert.equal(selfReported('### 做了什么\nx\n### 自报未做与未验\n- 没验 iPad\n#### 细节\n更多\n'), '- 没验 iPad\n#### 细节\n更多');
-  for (const report of ['', '### 自报未做与未验\n\n### 别的\nx', undefined]) assert.equal(selfReported(report), '');
+test('核验者的选择', () => {
   const reviewers = { '*': { agent: 'x' }, writer: { agent: 'y' }, 'writer|m1|high': { agent: 'z' } };
   assert.deepEqual([{ impl: 'writer', session: { model: 'm1', effort: 'high' } }, { impl: 'writer', session: { model: 'm1', effort: 'low' } }, { impl: 'other' }, { impl: 'other', picked: { agent: 'p' } }].map(input => pickReviewer({ reviewers, ...input }).agent), ['z', 'y', 'x', 'p']);
   assert.equal(pickReviewer({ impl: 'other' }), null);
@@ -398,7 +205,7 @@ test('合并策略：至多一行、只认 until、带时区、最长 7 天；�
 });
 
 test('canon-target-branch：设置优先，没填问 origin 的默认分支，都没有就失败', t => {
-  const w = world(t), { git } = repository(w), run = settings => spawnSync(process.execPath, [join(PLUGIN, 'scripts/target-branch.mjs')], { cwd: w.at('repo'), env: { ...w.env, CODA_PLUGIN_SETTINGS: settings }, encoding: 'utf8' });
+  const w = world(t), git = repository(w), run = settings => spawnSync(process.execPath, [join(PLUGIN, 'scripts/target-branch.mjs')], { cwd: w.at('repo'), env: { ...w.env, CODA_PLUGIN_SETTINGS: settings }, encoding: 'utf8' });
   assert.equal(run('{"canon.targetBranch":" dev "}').stdout.trim(), 'dev');
   assert.equal(run('{}').stdout.trim(), 'main');
   git('remote', 'remove', 'origin');
@@ -408,27 +215,15 @@ test('canon-target-branch：设置优先，没填问 origin 的默认分支，�
   assert.equal(manifest.contributes.commands[0].name, 'canon-target-branch');
 });
 
-test('意图确认：立即结束，交出运行 ID 与开工来历；没有来历的不算本人', async t => {
-  for (const [start, startedBy] of [['user', 'user'], ['other', 'other'], ['', 'other']]) {
-    const w = world(t);
-    w.env.CODA_RUN_START = start;
-    const { end, outcome, intentId, startedBy: by, path } = await walk(w, 'intent', { inputs: { title: '三棒的需求' }, message: '整单' });
-    assert.deepEqual([end, outcome, intentId, by, path], ['done', 'confirmed', RUN, startedBy, ['start', 'confirm', 'done']]);
-  }
-});
-
 test('插件里不写任何一家 Agent 或厂商的名字，也没有发包等待、设备与真实环境验证的残留', () => {
   const files = readdirSync(PLUGIN, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => join(e.parentPath, e.name)).filter(path => !path.includes('node_modules') && !/LICENSE$/.test(path));
-  assert.ok(files.length > 15);
+  assert.ok(files.length > 12);
   for (const path of files) assert.doesNotMatch(readFileSync(path, 'utf8'), /异厂|同厂|claude|codex|kimi|grok|opencode|npm-published|publish-runs|memberReady|release-auto|live-record/i, path);
 });
 
-test('脚本不引入宿主没有的东西：流程只用宿主提供的动作，提示词的占位都由脚本填', () => {
-  const actions = [...`${bpmn('develop')}${bpmn('deliver')}${bpmn('intent')}`.matchAll(/coda:action="([^"]+)"/g)].map(([, action]) => action);
-  assert.deepEqual([...new Set(actions)].sort(), ['fast-forward-repo', 'hook-joiners', 'run-workflows', 'session-environment-changes', 'tell-session']);
-  const source = readFileSync(join(PLUGIN, 'scripts/verify.mjs'), 'utf8');
-  for (const file of ['verify', 'scope-full', 'scope-narrow', 'scope-reworded']) for (const [, name] of readFileSync(join(PLUGIN, `prompts/${file}.md`), 'utf8').replace(/^<!--[\s\S]*?-->/, '').matchAll(/\{\{(\w+)\}\}/g)) assert.match(source, new RegExp(`\\b${name}(?::|,| })`), name);
-
+test('提示词的占位都由脚本填', () => {
+  const source = readFileSync(join(PLUGIN, 'scripts/canon-verify.mjs'), 'utf8');
+  for (const [, name] of readFileSync(join(PLUGIN, 'prompts/canon-verify.md'), 'utf8').replace(/^<!--[\s\S]*?-->/, '').matchAll(/\{\{(\w+)\}\}/g)) assert.match(source, new RegExp(`\\b${name}(?::|,| })`), name);
 });
 
 test('等 GitHub 检查：确认不会有检查就零等待放行；说不准照旧等 120 秒登记，期间登记了就等它跑完；读不到不算通过', async () => {
