@@ -295,6 +295,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** 带附件的消息，见 createGroupState 的 attached。 */
     attached: (group, options) => serial(group, ({ state }) => state.attached(options)),
 
+    /** 看得见、没撤回的普通消息，见 createGroupState 的 current。 */
+    current: (group, options) => serial(group, ({ state }) => state.current(options)),
+
     /** 已生效的撤回收回了哪些附件，见 createGroupState 的 withdrawn。 */
     withdrawn: group => serial(group, ({ state }) => state.withdrawn(selfRoot)),
 

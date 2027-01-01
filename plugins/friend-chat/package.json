@@ -4,7 +4,7 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.13.1",
+  "version": "0.14.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -139,11 +139,45 @@
             }
           }
         }
+      },
+      {
+        "name": "friend-chat/shared@1",
+        "title": "群的共用清单",
+        "description": "群里发过的引用与回复快照，从群消息现推，每台一条（key 为 local）。只给机主自己的客户端读。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {},
+        "streams": {
+          "list": {
+            "description": "这台发布的会话 session（coda/session@1 记录 ID）那个群的清单，新的在前：JSON { items: [{ author, at, message, reference | file }] }。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "session"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
       }
     ],
     "protocolImplementations": [
       "coda/session@1",
-      "friend-chat/group-sync@1"
+      "friend-chat/group-sync@1",
+      "friend-chat/shared@1"
     ],
     "friendStreams": [
       {

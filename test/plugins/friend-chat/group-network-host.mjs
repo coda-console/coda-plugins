@@ -67,9 +67,9 @@ function derivedId(...parts) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-/** 等待条件，3 秒只作为测试失败的期限。 */
+/** 等待条件，15 秒只作为测试失败的期限：别的用例同时把大文件刷进磁盘时，macOS 上一次普通的落盘能卡三秒多。 */
 export async function until(check, what = '条件成立') {
-  const deadline = performance.now() + 3000;
+  const deadline = performance.now() + 15_000;
   do {
     if (await check()) return;
     await nextTurn();

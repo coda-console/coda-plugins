@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字、图片、视频、文件与语音，好友发来的附件自动取回。所有对话都是群，消息是 `coda/accord@1` 签名的群事件，插件把群投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.13.1`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.14.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/group-carry`（群事件在本人各台机器之间的搬运记录）、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -45,6 +45,38 @@
 - **留着的**：收回的只是「这段对话里的这一种用途」（我发的、我收的分开算），没有任何用途了才删正文。同一份内容在别的有效消息、别的对话里用着，对方也发过，或正在作为新附件发出，都留着、照常能取。没有消息写着的附件（群聊页面分享的、以前留下的）不动；但同一份内容若又写在被撤回的消息里，就一起收回。
 - **断在半路**：每次入库后、启动时、取件结束时、对外给之前都会核对一遍，中途退出或删除出错，下次接着做，重复做无害。没收回成之前也不对外给；一份删不掉不影响别的断开和删除，出错的一分钟后再试。
 - **收不回的**：对方另存到别处的；已经给出去的 @ 分享授权（在原来的地方管理）。对方离线时，等它下次收到撤回才删。
+
+## 群的共用清单：`friend-chat/shared@1`（`lib/group-shared.mjs`）
+
+群里发过的引用与回复快照列成一份，所有人看到同样的条目与顺序。每次读都从群消息现推，不落盘、不缓存。
+
+每台机器一条记录（key `local`，`spec`、`status` 为空对象），没有操作，只有一个只读流 `list`：
+
+```
+GET records/friend-chat/shared@1/<记录 ID>/streams/list?session=<会话记录 ID>
+```
+
+`session` 必填，是这台发布的 `coda/session@1` 记录的 ID，不收别的参数。应答是 JSON，新的在前：
+
+```json
+{ "items": [
+  { "author": "ed25519:…", "at": 1767254400000, "message": "<消息 ID>",
+    "reference": { "type": "reference", "kindTitle": "…", "symbol": "…", "title": "…", "machine": "…", "target": { "kind": "…", "id": "…", "holder": "…" } } },
+  { "author": "ed25519:…", "at": 1767254300000, "message": "<消息 ID>",
+    "file": { "type": "file", "name": "….md", "size": 1, "mime": "text/markdown; profile=coda-reply", "blob": {} } }
+] }
+```
+
+- **字段**：`author` 是作者的个人公钥，`at` 是签名时间（毫秒），`message` 与 `read` 里那条消息的 `id` 一致。每项只有 `reference`、`file` 之一，与 `read`（`accept` 含 `reference`）给的片段完全一样。`file.blob` 指向这台的附件服务，两台各不相同；取内容、还没取到时的回答见「收到的附件」。
+- **看哪些消息**：此刻看得见、没撤回的普通消息，与消息页同一套（拉黑的、签于退群之后而作废的不算）。
+- **收什么**：带 `target` 的引用（没有 `target` 的只是提到，不收），与 `type` 是 `file` 且 `mime` 恰为 `text/markdown; profile=coda-reply` 的附件（别的文件不收，图片、视频、语音写了这个 `mime` 也不收）。
+- **谁发的**：作者此刻须在群里，含本人。退群后不列，重新入群后以前发的重新列出。本人已不在群里时给空清单。
+- **重复**：同一作者的同一个 `target`（`kind`、`id`、`holder` 都相同）只留最近一条，那条撤回了就由更早的一条顶上。不同作者分享同一样东西各算一项。快照每个附件各算一项。同一条消息里的几项按书写先后排。
+- **上限**：整份与消息页一样至多 768 KiB，放不下时丢最旧的。
+- **不给权限**：列在这里不代表能用，与消息里的引用一样由持有那样东西的机器现查授权。
+- **错误**：不是这台此刻发布的会话、认不出的 ID、关了「在这台上显示好友对话」，都答 `not_found`。只答机主自己的客户端直接来问，好友（直接的、经委托的）、插件、访客、别的机器转来的都答 `forbidden`。
+
+各人的拉黑名单、还没同步到的消息不同，清单随之不同，与消息页一致。
 
 ## 本机开关：`friend-chat.provideSessions`
 

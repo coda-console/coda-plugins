@@ -1,5 +1,5 @@
 // 好友对话的运行时：把群引擎（group-engine.mjs）里的群投影成 coda/session@1 记录，
-// 实现 read、post，并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
+// 实现 read、post，以 friend-chat/shared@1 的 list 流给出群的共用清单（收哪些见 group-shared.mjs），并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
 // 引用、提及随消息一起签，撤回、回应各签一条，读出来的样子与发之前的核对都在 interactions.mjs。
 // 发附件时先把上传收进自己的存储再签名发布，没发成就撤回登记（sendAttached）。
 // 好友发来的附件自动取回：要取哪些由已存的消息与附件存储现推（wanted），什么时候取由 fetcher.mjs 管。
@@ -11,6 +11,7 @@ import { parseAddress, recordOf } from '@coda-console/protocol/address';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
 import { accordView } from './group-accord.mjs';
+import { sharedItems } from './group-shared.mjs';
 import { groupTitle } from './group-title.mjs';
 import { renderIdenticonPng } from './identity.mjs';
 import { accepted, checkInput, present } from './interactions.mjs';
@@ -19,6 +20,7 @@ import { fitting } from './page-size.mjs';
 import { runAll } from './teardown.mjs';
 
 export const SESSION = 'coda/session@1';
+const SHARED = 'friend-chat/shared@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const AVATAR = 'avatar', ATTACHMENT = 'attachment';
 const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
@@ -57,7 +59,9 @@ function callOf(callId) {
 /** `coda`：插件宿主；`groups`：群引擎（group-engine.mjs）；`now`、`setTimer`、`clearTimer`：时钟，测试注入。 */
 export async function startService(coda, { groups, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const avatars = new Map();
+  // published：会话 key → 写过的内容，null 表示下次整份对齐；sessionKeys：宿主里那些会话的记录 ID → key，只随写成的变，写失败时原来的记录还在。
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
+  let sessionKeys = new Map();
   let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null;
 
   // 同步与 post 写会话记录一个接一个。
@@ -114,10 +118,14 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     const next = new Map([...entries].map(([key, value]) => [key, JSON.stringify(value)]));
     try {
       if (published === null) {
-        await coda.replace(SESSION, [...entries].map(([key, value]) => ({ key, ...value })));
+        const written = await coda.replace(SESSION, [...entries].map(([key, value]) => ({ key, ...value })));
+        sessionKeys = new Map(written.map(({ id, key }) => [id, key]));
       } else {
-        for (const [key, json] of next) if (published.get(key) !== json) await coda.put({ kind: SESSION, key }, entries.get(key));
-        for (const key of published.keys()) if (!next.has(key)) await coda.delete({ kind: SESSION, key });
+        for (const [key, json] of next) if (published.get(key) !== json) sessionKeys.set((await coda.put({ kind: SESSION, key }, entries.get(key))).id, key);
+        for (const key of published.keys()) if (!next.has(key)) {
+          await coda.delete({ kind: SESSION, key });
+          for (const [id, one] of sessionKeys) if (one === key) sessionKeys.delete(id);
+        }
       }
       published = next;
     } catch (e) { published = null; throw e; }
@@ -130,7 +138,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (published?.size === 0) return;
-    try { await coda.replace(SESSION, []); published = new Map(); } catch (e) { published = null; throw e; }
+    try { await coda.replace(SESSION, []); published = new Map(); sessionKeys.clear(); } catch (e) { published = null; throw e; }
   }
 
   // 证书生效、到期 Accord 都不推送变更：只读一次时钟，此刻是否在有效窗口与这轮采样时不一致（写投影期间跨过了
@@ -309,6 +317,16 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     return standing(accord).canSign && (await groups.membership.getGroup(group)).active ? accepted : {};
   }
 
+  // 群的共用清单，只答机主自己的客户端直接来问；`owner` 是本机后端。会话须是这台发布着的，关了显示就不答。
+  async function shared(owner, { input, caller }) {
+    if (caller?.friend || caller?.delegatedFriend || caller?.plugin || (caller?.machine && caller.machine !== owner) || caller?.principal?.owner === false
+      || !(caller?.role === 'client' || caller?.local === true)) throw coda.error('forbidden', '群的共用清单只给机主自己的客户端读', { effects: 'none' });
+    if (!provide) throw coda.error('not_found', '会话不存在', { effects: 'none' });
+    const { root, group } = groupOf({ record: { key: sessionKeys.get(input.session) } });
+    const messages = await groups.messages.currentMessages(group), { members } = await groups.membership.getGroup(group);
+    return Response.json({ items: sharedItems(messages, { members, self: root, pointer: pointerIn(root, group) }) }, { headers: { 'cache-control': 'no-store' } });
+  }
+
   // 群里发文字、附件（`media`，见 outgoingMedia）、引用与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
   // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
@@ -439,6 +457,8 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     groupWatch = groups.onChange(() => request());
     served.push(await coda.serve(AVATAR, avatar));
     served.push(await coda.serve(ATTACHMENT, attachment));
+    const { owner } = await coda.put({ kind: SHARED, key: 'local' }, { spec: {} });
+    served.push(await coda.stream(SHARED, 'list', (request, ctx) => shared(owner, ctx)));
     watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; fetcher.wake(); request(); }, { id: ACCORD.id });
     await (loop ?? request());
     if (failure) throw failure;

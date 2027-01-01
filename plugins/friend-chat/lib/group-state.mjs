@@ -273,6 +273,13 @@ export function createGroupState(group) {
         .map(({ event: { id, author }, record, attachments }) => ({ id, author, machine: signerOf(record), attachments })).reverse();
     },
 
+    /** 看得见、没撤回的普通消息，新的在前：`[{ id, author, at, text, parts, attachments }]`，parts 未经校验；`blocked` 同上。 */
+    current({ blocked = NONE } = {}) {
+      const { recalled } = reading(blocked);
+      return texts.filter(entry => entry.event && !entry.event.about && visible(entry, blocked) && !recalled(entry.event.id))
+        .map(({ event: { id, author, at, text }, record: { body: { parts } }, attachments }) => ({ id, author, at, text, parts, attachments })).reverse();
+    },
+
     /** 已生效的撤回收回了哪些附件，见 interactions.mjs 的 withdrawn；拉黑只影响读，不影响撤回。 */
     withdrawn: self => interactions.under(entry => !entry.void).withdrawn(self),
 
