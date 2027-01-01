@@ -35,8 +35,8 @@ plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在�
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，发起的人本人确认后还能更新这台的 Coda 后端与插件，每次操作记在状态目录里；两侧都要装
 plugins/remote-browser/  远程浏览器：在没有桌面的 Linux 机器上开一个 Chrome，人在客户端里看网页、点按、滑动、打字；给人用，不给 Agent 用
-plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
-plugins/canon/           /canon 双角色输入框模式（写代码、调研／核验）与开发流程：单仓开发、多仓交付与多棒意图确认，核验者对着用户确认过的意图逐条给结论、主 Agent 至多返工一轮，没做到与没验到的由用户在批准卡上决定；结束输出供外部流程接着用；与 composer 的旧开发流程二选一
+plugins/memory/          研究记忆：零依赖 OptMem 引擎，每本记忆是一条记录，存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；在环境的插件设置里选用哪一本，空间里各机器的机主会话按记录地址读写同一本，访客不能用
+plugins/canon/           /canon 双角色输入框模式（写代码、调研／核验）与开发流程：单仓开发、多仓交付与多棒意图确认，核验者对着用户确认过的意图逐条给结论、主 Agent 至多返工一轮，没做到与没验到的由用户在批准卡上决定；结束输出供外部流程接着用；另有试跑中的 `canon`；与 composer 的旧开发流程二选一
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates
 test/                    测试；test/plugins/ 是各插件的测试（插件目录里只放运行要用的文件）
 ```
@@ -546,7 +546,8 @@ npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编�
 `repository.directory` 指向插件所在目录。Coda 必须先支持清单的 `id`，才能从改名后的仓库或 npm 读取这些插件。
 插件在仓库里的锁文件仍供 Git 来源安装与本仓库测试使用；npm 包不带 `package-lock.json`，从 npm 安装时按依赖声明解析；observe 另带 `npm-shrinkwrap.json`（锁住三个平台子包的完整性摘要）：发到 npm 的包里只带它，从 npm 安装时按它解析。observe 同时有两份锁：`scripts/install-plugins.mjs` 以 `package-lock.json` 的存在来发现要安装的插件，而两份锁同时存在时 `npm ci` 优先读 `npm-shrinkwrap.json`；两份锁可能分别在不同路径上生效，所以 `scripts/check-plugins.mjs` 要求它们逐项一致。
 
-合入 main 或手动发起时，`.github/workflows/publish.yml` 调用与 PR 相同的 CI，并行检查 npm 包内容。main 上每次提交只跑一次全量检查，全部通过后才逐包发布 npm 上尚不存在的版本。发布流程串行排队。
+合入 main 或手动发起时，`.github/workflows/publish.yml` 串行排队，先查 npm 上还缺哪些版本。有包要发时，全量 CI 与包内容检查并行，两者都通过才在 main 上逐包发布。
+空清单不打包、不发布。仅当 main 推送对应的本仓 PR 首次运行 CI 就成功、全部分片通过，且测试合并提交的文件树与 main 一致时，才省去这轮全量 CI。手动触发、计划失败、直接推送或无法确认检查结果时照跑全量。
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
 `package.json` 带 `"private": true` 的包不发布：不进 `--emit-plan`、`--dry-run`、`--bootstrap` 与真正的发布，也不要求公开包名（清单校验与版本校验照常）。查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
 

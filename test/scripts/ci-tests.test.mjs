@@ -6,8 +6,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { ALONE, alone, changedTests, needs, pattern, rulesOnly, SLICES, shards, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, alone, changedTests, needs, pattern, rulesOnly, SLICES, shards, testGroups, testedByPR } from '../../scripts/ci-tests.mjs';
 import { gitRepo } from '../helpers/git-repo.mjs';
+
+test('空计划只接受本次合入的 PR 在同一棵合并树上跑完全量的结果', () => {
+  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+  assert.ok(ci.includes('tree=$(git rev-parse HEAD^{tree})'));
+  assert.ok(ci.includes('name: ${{ github.ref }} · ${{ needs.prepare.outputs.tree }} · tests=${{ needs.tests.result }}'));
+  const repo = { id: 1 }, pr = { merged_at: 'now', number: 42, merge_commit_sha: 'main',
+    base: { ref: 'main', repo }, head: { sha: 'head', repo } };
+  const run = { id: 7, head_sha: 'head', conclusion: 'success', run_attempt: 1 };
+  const step = { name: 'refs/pull/42/merge · tree · tests=success', conclusion: 'success' };
+  const check = { name: 'check', conclusion: 'success', steps: [step] };
+  const responses = { 'commits/main/pulls': [pr],
+    'actions/workflows/ci.yml/runs?event=pull_request&head_sha=head&per_page=1': { workflow_runs: [run] },
+    'actions/runs/7/jobs': { jobs: [check] } };
+  const tested = (tree = 'tree') => testedByPR('main', tree, path => responses[path]);
+  assert.ok(tested());
+  assert.ok(!tested('变更后的树'));
+  for (const [object, key, value] of [
+    [pr, 'merge_commit_sha', '旧合入'], [pr, 'number', 43], [run, 'conclusion', 'failure'], [run, 'run_attempt', 2],
+    [check, 'conclusion', 'skipped'], [step, 'conclusion', 'failure'], [step, 'name', step.name.replace('success', 'skipped')],
+    [check, 'steps', []], [responses, 'commits/main/pulls', []],
+  ]) {
+    const original = object[key];
+    object[key] = value;
+    assert.equal(tested(), false, key);
+    object[key] = original;
+  }
+});
 
 test('仅根开发规则的普通修改免分片，核对完整 PR 而非最后一个提交', t => {
   const { dir, commit } = gitRepo(t);

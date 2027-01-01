@@ -177,7 +177,8 @@ const ATTEMPTS = 5;
 // A non-200 answer comes back as { status }.
 export async function registryVersion(name, version, fetch) {
   const response = await fetch(`${REGISTRY}/${name.replace('/', '%2F')}/${encodeURIComponent(version)}`);
-  return response.status === 200 ? await response.json() : { status: response.status };
+  // status 只取 HTTP 状态，包自己的同名字段不能把 200 变成 404。
+  return response.status === 200 ? { ...await response.json(), status: undefined } : { status: response.status };
 }
 
 // The input rules of --deprecate (also npm-admin.mjs preflight): the message only has to be non-blank and is used verbatim.
@@ -239,17 +240,27 @@ function publishOrder(list) {
   return ordered;
 }
 
-function unpublished(list, run, logSkipped) {
+function unpublished(list, run) {
   return list.filter(({ manifest: { name, version } }) => {
     if (!published(`${name}@${version}`, run)) return true;
-    if (logSkipped) console.log(`${name}@${version} 已发布，跳过`);
+    console.log(`${name}@${version} 已发布，跳过`);
     return false;
   });
 }
 
-// The packages whose current version npm does not have yet: what a plain run would publish.
-export function pending(list, run = spawnSync) {
-  return publishOrder(unpublished(list.filter(entry => !isPrivate(entry)), run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
+// CI 要等计划，成批读公开版本文档，避免在关键路径上逐个启动 npm view。
+export async function pending(list, fetch = globalThis.fetch) {
+  const entries = list.filter(entry => !isPrivate(entry)), missing = [];
+  for (let i = 0; i < entries.length; i += 8) {
+    const batch = entries.slice(i, i + 8);
+    const docs = await Promise.all(batch.map(({ manifest: { name, version } }) => registryVersion(name, version, fetch)));
+    for (const [index, doc] of docs.entries()) {
+      const { name, version } = batch[index].manifest;
+      if (doc.status === 404) missing.push(batch[index]);
+      else if (doc.name !== name || doc.version !== version) throw new Error(`读取 ${name}@${version} 失败：${doc.status ?? '包名或版本不符'}`);
+    }
+  }
+  return publishOrder(missing).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
 }
 
 // What `npm pack` would put in the archive; platform packages carry a staged binary that git does not.
@@ -277,7 +288,7 @@ export function readPlan(file, all) {
 export async function main(argv = process.argv.slice(2), { run = spawnSync, sleep = delay, list = packages, fetch = globalThis.fetch } = {}) {
   const { values } = parseArgs({ args: argv, options: { bootstrap: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, package: { type: 'string' },
     deprecate: { type: 'boolean' }, version: { type: 'string' }, message: { type: 'string' }, plan: { type: 'string' }, 'emit-plan': { type: 'boolean' } } });
-  if (values['emit-plan']) return console.log(JSON.stringify(pending(selectPackages(list(), values.package), run)));
+  if (values['emit-plan']) return console.log(JSON.stringify(await pending(selectPackages(list(), values.package), fetch)));
   if (values.plan !== undefined && (values.bootstrap || values.deprecate)) throw new Error('--plan 只用于发布与 --dry-run，不能与 --bootstrap、--deprecate 同用');
   const plan = values.plan === undefined ? undefined : readPlan(values.plan, list());
   if (values.deprecate) {
@@ -287,7 +298,7 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
   if (values.version !== undefined || values.message !== undefined) throw new Error('--version、--message 只用于 --deprecate');
   let batch = selectPackages(list(), values.package);
   if (plan) batch = batch.filter(({ manifest }) => plan.has(`${manifest.name}@${manifest.version}`));
-  else if (!values.bootstrap && !values['dry-run']) batch = unpublished(batch, run, true);
+  else if (!values.bootstrap && !values['dry-run']) batch = unpublished(batch, run);
   if (!values.bootstrap || values['dry-run']) batch = publishOrder(batch);
   for (const { dir, manifest } of batch) {
     const { name, version } = manifest;

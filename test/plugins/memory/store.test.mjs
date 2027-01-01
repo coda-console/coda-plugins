@@ -211,7 +211,7 @@ test('坏摘要报块号与 forget 补救方式，仍可丢弃和重建', async 
   for (const bad of [Buffer.alloc(TREE_REC, 0xff), Buffer.concat([Buffer.alloc(TREE_REC - 1, 0x20), Buffer.from('\n')])]) {
     writeFileSync(file, Buffer.concat([prefix, bad]));
     const before = snapshot(w.base);
-    await assert.rejects(treeGet(store, second), { code: 'summary_corrupt', message: /2-3.*memory_engine_forget/ });
+    await assert.rejects(treeGet(store, second), { code: 'summary_corrupt', message: /2-3.*memory_book_forget/ });
     assert.deepEqual(snapshot(w.base), before);
     await w.locked(async lock => {
       assert.deepEqual(await treeDrop(store, lock, second, 4), [second]);
@@ -270,7 +270,7 @@ test('forget 在任何截断前校验各层保留区，指出应先丢弃的坏�
     writeFileSync(parents, Buffer.concat([firstParent, suffix]));
     const before = snapshot(w.base);
     await assert.rejects(w.locked(lock => treeDrop(store, lock, { lo: 12, hi: 14 }, 16)),
-      { code: 'summary_corrupt', message: /memory_engine_forget.*4-7/ });
+      { code: 'summary_corrupt', message: /memory_book_forget.*4-7/ });
     assert.deepEqual(snapshot(w.base), before);
     await w.locked(lock => treeDrop(store, lock, { lo: 4, hi: 8 }, 16));
     assert.deepEqual(readFileSync(parents), firstParent);

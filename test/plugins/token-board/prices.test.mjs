@@ -277,7 +277,7 @@ test('usedModels：本机用量记录与镜像记录里各行的型号名（lib/
   assert.deepEqual(Object.fromEntries(used), { 'legacy-label': 200, 'claude-opus-5-5': 14, 'group/ds-flash': 10 });
 });
 
-test('usedModels：借用也算：coda/token-lending 记录与这台自己的 lending 记录里的型号（只出现在慈善榜或乞讨榜的型号）也能对上价', () => {
+test('usedModels：借用也算：coda/token-lending 记录与这台自己的 lending 记录里的型号（只出现在借用里的型号）也能对上价', () => {
   const body = { v: 1, models: ['claude-opus-5-5', 'grok-4.7'], incomplete: false, rows: [[Date.UTC(2026, 10, 20), 1, 0, 1, 2, 3, 4, 1], [Date.UTC(2026, 10, 20, 1), 0, 1, 10, 0, 0, 0, 1]] };
   const local = { record: 'lending', body: { friends: [A], grants: [{ key: 'in:p:a', title: 't', agent: 'x' }], models: ['gemini-4-neon', 'unknown'], rows: [[DAY, 0, 0, 0, 0, 5, 6, 7, 8, 1], [DAY, 1, 0, 0, 1, 1, 0, 0, 0, 1]], quotas: [], incomplete: false } };
   const used = usedModels([{ kind: 'coda/token-lending', id: 'x/2026-11', body }, { kind: 'coda/token-lending', id: 'x/2026-12', body: {} }, { kind: 'coda/token-lending', id: 'bad', body }, local]);

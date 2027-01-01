@@ -10,7 +10,7 @@
 //   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作。每种记录都是一份全集，用 `coda.replace` 整份交出；
 // - 借用：本机的借用执行记录（可选的 coda/usage@1 `executions`）对着好友插件的借用对照（可选的 friends/agent-lending@1）汇总成两样（lib/lending.mjs）：
 //   这台的 `lending` 记录（和好友之间的、近 32 天的，按大小切成几条，含好友与授权，只在本机目录里）；和按型号汇总、不含授权号的 `coda/token-lending` v1 月块（基础行之外只带直接对端公钥的扩展字段，见 lib/lending.mjs），
-//   与用量一起放进本机记录，经好友网关发布给好友（慈善榜与乞讨榜的数据）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
+//   与用量一起放进本机记录，经好友网关发布给好友（只写借入，好友点开型号看得到借自谁）；读不到（没有这组权限、没装好友插件）就不写、不发假的 0，也不影响用量与榜单；
 //   借用的 `lending` 记录写不进去时去掉它们再写一次，不挡住用量与榜单；
 // - 价格：每天分别刷新 LiteLLM 和 Models.dev（失败各自留上次成功结果），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // - 消费方根签的通用资源消耗记录（`coda/resource-usage`）：提供机（coda/usage@1 的 `receipts`，老后端没有就当空）的本地回执与好友网关镜像的同类记录一起放进目录（只读，不进 SHARED_KINDS，不发布、不撤回），
@@ -597,7 +597,7 @@ class Board {
       console.error('Token 消耗榜读不到借用记录：', message(e));
       return this.lendingState;
     }
-    if (!complete) console.error(`Token 消耗榜的借用执行记录超过 ${MAX_EXECUTION_PAGES * 50} 条，没读全：页面标出数字可能偏少、额度未知`);
+    if (!complete) console.error(`Token 消耗榜的借用执行记录超过 ${MAX_EXECUTION_PAGES * 50} 条，没读全：页面标出数字可能偏少`);
     // 两份投影出自同一次读取：都算完才一起换上，算不出来就都不动。
     let parts, bodies;
     try {

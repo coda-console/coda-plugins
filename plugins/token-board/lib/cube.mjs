@@ -37,8 +37,10 @@ function available(cube, facts, filters) {
   return dims;
 }
 
+// 点了 `filters` 最后那一项之后的下一层：跳过只有一个值的维度；点的是人，就总是先到 TA 的型号，哪怕只有一个。
 function nextDim(cube, facts, filters) {
   const dims = available(cube, facts, filters);
+  if (filters.at(-1).dim === 'person' && dims.model) return 'model';
   return DRILL_ORDER.find(dim => dims[dim] && facts.some(f => keyOf(f, dim) !== keyOf(facts[0], dim))) ?? 'tokenPart';
 }
 
@@ -58,6 +60,19 @@ export function removeFilter(cube, filters, dim, currentGroupBy) {
 
 const valueOf = (row, metric) => metric === 'tokens' ? row.totalTokens : row[metric];
 const compare = (a, b) => b.val - a.val || b.totalTokens - a.totalTokens || b.turns - a.turns || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+// 各桶的结束时刻；最后一个桶止于窗口的末端或此刻（`cube.end`）。
+const endsOf = ({ starts, end }) => starts.map((_, i) => starts[i + 1] ?? end);
+// 这些用量所属的人（本机的用量看设备）里最近一次更新记录的时刻。
+const freshest = (cube, facts) => facts.reduce((at, f) => Math.max(at, (f.machine == null ? cube.members.get(f.person).updatedAt : cube.updatedAt.get(f.machine)) ?? 0), 0) || null;
+// 一条线画到哪儿：数据最后更新的时刻，不晚于窗口末端。更新时刻早于窗口的，窗口里没有用量就没有线，有用量（时刻不可信）就画到最后有用量的桶末。
+function untilOf(ends, from, { inc, updatedAt }) {
+  if (updatedAt === null || updatedAt > from) return Math.min(ends.at(-1), updatedAt ?? Infinity);
+  return ends[inc.findLastIndex(v => v > 0)] ?? null;
+}
+// 累计曲线的点 `[时刻, 值]`：窗口起点的 0，各桶结束时刻的累计值，最后一点在 `until`、等于这一行的总数。
+export function curvePoints({ starts, ends }, { until, cum, val }) {
+  return until === null ? [] : [[starts[0], 0], ...ends.map((at, i) => [at, cum[i]]).filter(([at]) => at < until), [until, val]];
+}
 const cumulative = inc => { let sum = 0; return inc.map(v => sum += v); };
 
 // 与榜单一致，先按完整型号汇总再计价，按型号排名顺序相加，避免逐槽舍入差。
@@ -85,7 +100,7 @@ function measure(cube, f, metric) {
 }
 
 export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'tokens', topN = 5, pinned = [] } = {}) {
-  const { starts } = cube, facts = sliceFacts(cube, filters);
+  const { starts } = cube, ends = endsOf(cube), facts = sliceFacts(cube, filters);
   const availableDims = available(cube, facts, filters);
   const effGroupBy = availableDims[groupBy] ? groupBy : DRILL_ORDER.find(dim => availableDims[dim]) ?? 'tokenPart';
   const canDrill = DIMENSIONS[effGroupBy].drillable, metricUnsupported = !canDrill && metric === 'turns';
@@ -108,8 +123,9 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
       }
     }
     const first = [...sub].sort((a, b) => b[1] - a[1])[0];
+    const updatedAt = !filters.length && member ? member.updatedAt ?? null : freshest(cube, group);
     rows.push({ key, label: dimensionLabel(cube, effGroupBy, key), author: member?.author ?? null, self: member?.self ?? false,
-      ...total, val: valueOf(total, metric), inc, cum: cumulative(inc), nextDim: next,
+      updatedAt, until: untilOf(ends, starts[0], { inc, updatedAt }), ...total, val: valueOf(total, metric), inc, cum: cumulative(inc), nextDim: next,
       topSub: first ? { key: first[0], label: dimensionLabel(cube, next, first[0]), val: first[1] } : null });
   }
   if (canDrill) rows.sort(compare);
@@ -117,7 +133,8 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
   rows.forEach((row, i) => (!canDrill || i < topN || pinned.includes(row.key) ? series : tail).push(row));
   if (tail.length) {
     const inc = starts.map((_, i) => tail.reduce((sum, row) => sum + row.inc[i], 0)), cum = cumulative(inc);
-    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: cum.at(-1) });
+    const untils = tail.map(row => row.until).filter(Boolean);
+    series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null });
   }
-  return { starts, summary: totals(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
+  return { starts, ends, summary: totals(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
 }

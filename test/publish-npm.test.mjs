@@ -430,13 +430,16 @@ test('--emit-plan 只列 npm 上还没有的版本；三个 VM 子包都已发�
   const all = packages(), vm = all.filter(({ manifest }) => manifest.name.includes('/observe-vm-'));
   assert.equal(vm.length, 3);
   // 只有 claude 的当前版本没发布过，其余（含三个子包）都已在 npm 上。
-  const view = (args) => args[1] === `@coda-console/claude@${all.find(({ manifest }) => manifest.name === '@coda-console/claude').manifest.version}` ? E404 : { status: 0, stdout: '"x"' };
+  const fetch = async url => {
+    const [, name, version] = decodeURIComponent(new URL(url).pathname).match(/^\/(.+)\/([^/]+)$/);
+    return name === '@coda-console/claude' ? { status: 404 } : { status: 200, json: async () => ({ name, version }) };
+  };
   const lines = [];
   t.mock.method(console, 'log', line => lines.push(line));
-  await main(['--emit-plan'], { run: fakeNpm({ view }).run });
+  await main(['--emit-plan'], { fetch });
   const plan = JSON.parse(lines.join('\n'));
   assert.deepEqual(plan.map(({ name }) => name), ['@coda-console/claude']);
-  assert.deepEqual(pending(vm, fakeNpm({ view: { status: 0, stdout: '"x"' } }).run), []);
+  assert.deepEqual(await pending(vm, fetch), []);
 
   // 这份清单交给暂存脚本：没有 VM 子包就不下载（预加载把 fetch 换成抛错，仍然成功），并且什么都不写。
   const staged = stageCli(plan);
@@ -446,6 +449,18 @@ test('--emit-plan 只列 npm 上还没有的版本；三个 VM 子包都已发�
   const withVm = stageCli([...plan, { name: vm[0].manifest.name, version: vm[0].manifest.version }]);
   assert.equal(withVm.status, 1);
   assert.match(withVm.stderr, /访问了网络：https:\/\/raw\.githubusercontent\.com\/VictoriaMetrics\//);
+});
+
+test('--emit-plan 只把明确的 404 当成待发布，读失败或版本不符不输出计划', async t => {
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  const plan = fetch => main(['--emit-plan'], { list: () => [pkg], fetch });
+  for (const response of [{ status: 403 }, { status: 429 }, { status: 500 }, version('1.2.4'), { body: { status: 404 } }])
+    await assert.rejects(plan(fakeFetch(response).fetch), /读取 .* 失败/);
+  await assert.rejects(plan(async () => { throw new Error('断网'); }), /断网/);
+  assert.deepEqual(lines, []);
+  await plan(fakeFetch(version('1.2.3')).fetch);
+  assert.deepEqual(lines, ['[]']);
 });
 
 // A plan file as publish.yml writes it from the plan job's output.
@@ -464,7 +479,7 @@ test('同批发布时，计划、打包检查和发布都把可选依赖平台�
     manifest.name === '@coda-console/nocturne' || NOCTURNE_PACKAGES.some(pkg => pkg.name === manifest.name));
   const batch = [agent, ...layers];
   const plan = planFile(t, batch.map(pkg => pkg.manifest));
-  assert.deepEqual(pending(batch, fakeNpm({ view: E404 }).run).map(p => p.name),
+  assert.deepEqual((await pending(batch, fakeFetch({ status: 404 }).fetch)).map(p => p.name),
     [...NOCTURNE_PACKAGES.map(pkg => pkg.name), agent.manifest.name]);
   for (const verb of ['pack', 'publish']) {
     const npm = fakeNpm({ pack: (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: platformFiles(cwd) }]) }) });
@@ -546,6 +561,11 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   const yml = readFileSync(new URL('../.github/workflows/publish.yml', import.meta.url), 'utf8');
   const job = name => yml.match(new RegExp(`\\n  ${name}:\\n[^]*?(?=\\n  [a-z]+:\\n|$)`))[0];
   assert.match(job('plan'), /pending=\$\(node scripts\/publish-npm\.mjs --emit-plan\)\n\s+echo "pending=\$pending" >> "\$GITHUB_OUTPUT"/);
+  assert.ok(job('plan').includes("if: github.event_name == 'push' && !github.event.forced && steps.plan.outputs.pending == '[]'"));
+  assert.ok(job('check').includes("!cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.pending != '[]' || needs.plan.outputs.tested != 'true')"));
+  assert.match(job('check'), /needs: plan\n[^]*uses: \.\/\.github\/workflows\/ci\.yml/);
+  assert.ok(job('archives').includes("if: needs.plan.outputs.pending != '[]'"));
+  assert.match(job('publish'), /needs: \[plan, check, archives\]\n    if: github.ref == 'refs\/heads\/main'/);
   for (const name of ['archives', 'publish']) {
     assert.match(job(name), /needs: (plan|\[plan, check, archives\])/);
     assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-observe-vm\.mjs --pending "\$PENDING"/);
@@ -575,10 +595,10 @@ test('a package with private: true is neither listed, planned nor published; obs
   assert.throws(() => packages(root), /没有公开的 @coda-console 包名/);
 
   // pending 自己也跳过 private（直接给它一份清单时）：不问 registry。
-  const asked = [];
+  const registry = fakeFetch({ status: 404 });
   const held = { dir: '/plugins/held', manifest: { name: '@coda-console/held', version: '0.1.0', private: true } };
-  assert.deepEqual(pending([held, pkg], (...args) => { asked.push(args[1][1]); return E404; }), [{ name: NAME, version: '1.2.3' }]);
-  assert.deepEqual(asked, [`${NAME}@1.2.3`]);
+  assert.deepEqual(await pending([held, pkg], registry.fetch), [{ name: NAME, version: '1.2.3' }]);
+  assert.deepEqual(registry.urls, ['https://registry.npmjs.org/@coda-console%2Ffoo/1.2.3']);
 
   // 本仓：observe 已接上三个 VM 子包、去掉了 private，和三个 VM 子包一样进计划、进 dry-run、进发布。
   const names = packages().map(({ manifest }) => manifest.name);
@@ -588,7 +608,7 @@ test('a package with private: true is neither listed, planned nor published; obs
   const lines = [];
   t.mock.method(console, 'log', line => lines.push(line));
   t.mock.method(process.stdout, 'write', () => true);
-  await main(['--emit-plan'], { run: fakeNpm({ view: E404 }).run });
+  await main(['--emit-plan'], { fetch: fakeFetch({ status: 404 }).fetch });
   const plan = JSON.parse(lines.join('\n')).map(({ name }) => name);
   assert.ok(plan.includes('@coda-console/observe'));
   assert.equal(plan.filter(name => name.includes('/observe-vm-')).length, 3);
