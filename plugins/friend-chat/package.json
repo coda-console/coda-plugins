@@ -143,7 +143,7 @@
       {
         "name": "friend-chat/shared@1",
         "title": "群的共用清单",
-        "description": "群里发过的引用与回复快照，从群消息现推，每台一条（key 为 local）。只给机主自己的客户端读。",
+        "description": "群里发过的引用与回复快照，从群消息现推，每台一条（key 为 local）。只给机主本人读，含经机主的其他机器转来的。",
         "spec": {
           "type": "object",
           "properties": {},
@@ -157,7 +157,7 @@
         "operations": {},
         "streams": {
           "list": {
-            "description": "这台发布的会话 session（coda/session@1 记录 ID）那个群的清单，新的在前：JSON { items: [{ author, at, message, reference | file }] }。",
+            "description": "这台发布的会话 session（coda/session@1 记录 ID）那个群的清单，新的在前：JSON { items: [{ author, at, message, reference | file }], more? }。整份至多 768 KiB，放不下时丢最旧的并带 more: true，客户端应提示更早的没有列出。",
             "input": {
               "type": "object",
               "properties": {

@@ -1,6 +1,7 @@
 // 群的共用清单（friend-chat/shared@1）：收哪些用状态机加纯函数逐条核对；两台之间一致、找会话与谁能读经真实的流。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fromOwner } from '../../../plugins/friend-chat/lib/access.mjs';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { REPLY_MIME, sharedItems } from '../../../plugins/friend-chat/lib/group-shared.mjs';
 import { createGroupState } from '../../../plugins/friend-chat/lib/group-state.mjs';
@@ -80,15 +81,24 @@ for (const [name, say, expected, { blocked = [] } = {}] of CASES) test(`收录�
   const put = (by, fields) => take(fields ? by.sign('text', fields) : by);
   say({ a, b, c, d, put, leave: by => take(by.sign('leave')), join: (from, by) => take(by.sign('join', { admitHash: eventHash(take(from.sign('admit', { invitee: by.author }))) })),
     undo: (by, record) => put(by, { text: '撤', about: { message: `${record.author}/${eventHash(record)}`, change: 'recall' } }) });
-  const items = sharedItems(state.current({ blocked: new Set(blocked) }), { members: state.members(), self: KA, pointer });
+  const { items } = sharedItems(state.current({ blocked: new Set(blocked) }), { members: state.members(), self: KA, pointer });
   assert.deepEqual(items.map(one => [letters.get(one.author), one.reference?.target.id ?? one.file.name]), expected);
 });
 
-test('收录：放不下一页的字节预算时丢最旧的', () => {
-  const messages = Array.from({ length: 200 }, (_, i) => ({ id: `m${i}`, author: KA, at: 200 - i, text: '[文件]', attachments: [attachment(`${i}.md`, REPLY_MIME, { thumb: 'x'.repeat(8192) })] }));
-  const items = sharedItems(messages, { members: [{ author: KA }], self: KA, pointer }), size = Buffer.byteLength(JSON.stringify({ items }));
+// 每条消息一份快照，各带 8 KiB 的附加内容。
+const pages = count => {
+  const messages = Array.from({ length: count }, (_, i) => ({ id: `m${i}`, author: KA, at: count - i, text: '[文件]', attachments: [attachment(`${i}.md`, REPLY_MIME, { thumb: 'x'.repeat(8192) })] }));
+  return { messages, page: sharedItems(messages, { members: [{ author: KA }], self: KA, pointer }) };
+};
+test('收录：放不下一页的字节预算时只丢最旧的，带 more', () => {
+  const { messages, page } = pages(200), { items } = page, size = Buffer.byteLength(JSON.stringify(page));
   assert.ok(size <= 768 * 1024 && size > 750 * 1024, String(size));
   assert.deepEqual(items.map(one => one.message), messages.slice(0, items.length).map(one => one.id));
+  assert.equal(page.more, true);
+});
+test('收录：都放得下就不带 more', () => {
+  const { page } = pages(50);
+  assert.deepEqual([page.items.length, Object.keys(page)], [50, ['items']]);
 });
 
 /** 照客户端那样读 `session` 那个群的清单。 */
@@ -166,10 +176,22 @@ test('一个群的会话记录写失败，到重试成功之前两个群的清�
   await readable();
 });
 
-test('只答机主自己的客户端直接来问：好友、委托好友、别的插件、访客、别的机器都答 forbidden', async t => {
-  const { a, key } = await talk(t), session = await sessionId(a, key(a)), client = { role: 'client', principal: { owner: true } };
-  const [{ owner }] = await a.host.coda.list(SHARED, { scope: 'local' }), friend = { author: KB, machine: KC, channel: 'link:B', scope: 's' };
-  for (const caller of [{ local: true }, client, { ...client, machine: owner }]) assert.deepEqual(await list(a, session, caller), []);
-  for (const caller of [{ friend }, { ...client, delegatedFriend: friend }, { ...client, plugin: 'other' }, { ...client, principal: { owner: false } }, { ...client, machine: 'elsewhere' }, {}])
-    await refused(list(a, session, caller), 'forbidden');
+const FRIEND = { author: KB, machine: KC, channel: 'link:B', scope: 's' }, CLIENT = { role: 'client', principal: { owner: true } };
+for (const [who, caller, allowed] of [
+  ['机主自己的客户端', CLIENT, true],
+  ['机主的其他机器转来的', { ...CLIENT, machine: 'elsewhere' }, true],
+  ['本插件自己', { plugin: 'friend-chat' }, true],
+  ['没有 principal 的宿主内部调用', { local: true }, true],
+  ['不带 caller 的', undefined, true],
+  ['别的插件', { ...CLIENT, plugin: 'other' }, false],
+  ['好友', { friend: FRIEND }, false],
+  ['委托好友', { ...CLIENT, delegatedFriend: FRIEND }, false],
+  ['访客', { ...CLIENT, principal: { owner: false } }, false],
+  ['访客经机主的其他机器转来的', { ...CLIENT, machine: 'elsewhere', principal: { owner: false } }, false],
+]) test(`只给机主本人：${who}${allowed ? '放行' : '拒绝'}`, () => assert.equal(fromOwner(caller), allowed));
+
+test('清单接了「只给机主本人」的检查：机主的其他机器转来的照答，好友答 forbidden', async t => {
+  const { a, key } = await talk(t), session = await sessionId(a, key(a));
+  assert.deepEqual(await list(a, session, { ...CLIENT, machine: 'elsewhere' }), []);
+  await refused(list(a, session, { friend: FRIEND }), 'forbidden');
 });

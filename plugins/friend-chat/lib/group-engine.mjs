@@ -162,7 +162,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   // 换上一份 Accord 快照；个人身份换了就整套重来。
   async function adopt(entry) {
-    const rootBefore = identity.root, nextView = accordView(entry);
+    const before = identity.view, nextView = accordView(entry);
     if (nextView.selfRoot !== identity.root) {
       // 先在临时变量里把群目录与各群状态全部载入，成功了才连同新的 Accord 快照一并换上；失败就抛出，view、root 都不变，
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
@@ -180,13 +180,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       friendAdd.reset();
       for (const group of nextKnown) { ledger.known.add(group); upkeep.reclaimSoon(group); }
     } else identity.view = nextView;
+    // 群概况随个人身份与拉黑名单变，变了一换上就告诉监听（group 为 null：不指某个群）。
+    if (nextView.selfRoot !== before.selfRoot || nextView.blocked.symmetricDifference(before.blocked).size) ledger.emit(null);
     scan = true;
     delivery.forgetUnsigned();
     endpoint.forget();
     endpoint.readCards(invitees(identity.view));
     if (!endpoint.announced) await endpoint.announce();
-    // 换了个人身份，本机的群随之变，通知监听重算（group 为 null：不指某个群）。
-    if (identity.root !== rootBefore) ledger.emit(null);
     // 拉黑即断：涉及被拉黑钥匙的出站同步与入站长读立即结束。
     sync.cut(identity.blockedPeer);
     // 缺名片而在退避的同步，Accord 一变就补拨。

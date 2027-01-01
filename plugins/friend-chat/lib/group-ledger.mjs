@@ -115,9 +115,10 @@ export function createLedger(coda, { accord, identity, transport, ingested, join
       const from = op?.from ?? ledger.store, owner = op?.owner ?? identity.root, before = await from.openEntries(group, owner);
       const results = items.length ? await from.ingest(group, items) : [];
       if (from === ledger.store && results.some(result => result.status === 'accepted')) {
+        // 入账后先告诉监听再等别的：此后读得到这批消息的人，名字表已经作废。
+        ledger.changed(group);
         // 本人在另一台机器上退了群：这台随之停下，也帮着告诉它连得到的群友。
         if (before.length && !await from.term(group, owner)) transport.track(ledger.lock(group, () => left(group, before, from, owner)).catch(() => {}));
-        ledger.changed(group);
       }
       return slots.map(index => (index < 0 ? { status: 'rejected', reason: '验签不过' } : results[index]));
     },
