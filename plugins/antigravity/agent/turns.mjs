@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { Background } from './background.mjs';
 import { META_UPDATES, failedError, serverNotice, terminalErrorNotice } from './failure.mjs';
 import { retryNotice } from './retry.mjs';
-import { PromptCounts, joined, sum, timed } from './usage.mjs';
+import { PromptCounts, carries, joined, some, sum, timed, usageReport, withUsage } from './usage.mjs';
 
 const brief = text => String(text).replace(/\s+/g, ' ').trim().slice(0, 120);
 const NOTES = {
@@ -38,8 +38,8 @@ const OPTIONS = ['session/new', 'session/load', 'session/resume', 'session/set_c
 const modelOf = value => (Array.isArray(value?.configOptions) ? value.configOptions.find(option => option?.category === 'model')?.currentValue : undefined) ?? value?.models?.currentModelId;
 
 export class Turns {
-  constructor({ background = null, home = () => undefined, input = () => null, warn = (kind, text) => console.warn(NOTES[kind](text)), changed = () => {}, now = Date.now } = {}) {
-    Object.assign(this, { home, input, warn, changed, now });
+  constructor({ background = null, home = () => undefined, input = () => null, warn = (kind, text) => console.warn(NOTES[kind](text)), changed = () => {}, now = Date.now, lent = true } = {}) {
+    Object.assign(this, { home, input, warn, changed, now, lent });
     this.owned = !background; // the Background is this one's own, made when the run has a home, and ended with `clear`
     this.source = background;
     // The prompts asked and not answered yet: request id -> { id, sessionId, tail, stopped, first, counts, before }. `id` is Coda's, also of a prompt to go on;
@@ -114,22 +114,58 @@ export class Turns {
   }
 
   // The answer to a prompt to go on becomes the one of Coda's prompt: an error leaves the first answer as it was. What both have is the
-  // later one's, their `usage` added up and their `_meta` merged key by key.
-  conclude({ id, first, stopped }, message) {
-    const { error, result } = message;
+  // later one's, their `usage` added up and their `_meta` merged key by key. What the one that failed used is added too, but not where the
+  // session may be a lent one (`lent`): an answer is what that is settled by. `own` as for `tell`, which is given what is returned.
+  conclude({ id, first, stopped, counts }, message, own) {
+    const { error, result } = message, spent = !error ? own : this.lent ? undefined : own ?? counts.total;
     if (error) this.warn('goOnFailed', error.message);
     delete message.error;
-    const usage = sum(first.usage, result?.usage), _meta = first._meta && result?._meta ? { ...first._meta, ...result._meta } : undefined;
+    const usage = sum(first.usage, spent), _meta = first._meta && result?._meta ? { ...first._meta, ...result._meta } : undefined;
     Object.assign(message, { id, result: { ...first, ...result, ...(usage && { usage }), ...(_meta && { _meta }), ...(stopped && { stopReason: 'cancelled' }) } });
+    return spent;
   }
 
-  // What the answer to Coda's prompt says was used is told with when; kept until it is written (`settled`). `own`: what agy's last
-  // answer alone said, none where that was an error.
-  tell({ sessionId, counts, before }, { result }, own) {
-    if (!result?.usage) return;
-    const cells = own ? joined(before, counts.cells(own)) : before, was = this.answered.get(sessionId);
-    this.answered.set(sessionId, { total: sum(was?.total, result.usage), cells: joined(was?.cells ?? [], cells) });
-    result.usage = timed(result.usage, cells, this.models.get(sessionId), this.now());
+  // What the answer to Coda's prompt says was used is told with when, and an error with what was used before it. `own`: what agy's last
+  // answer alone said, none where it said nothing. Returned is what is to be told before the answer: what its error cannot carry.
+  tell(turn, message, own) {
+    const { sessionId, counts, before } = turn, { error, result } = message;
+    if (error) {
+      const usage = this.spent(turn, own);
+      if (!usage) return [];
+      if (!carries(error)) return [usageReport(sessionId, usage)];
+      message.error = withUsage(error, usage);
+    } else if (result?.usage) result.usage = this.handing(sessionId, result.usage, own ? joined(before, counts.cells(own)) : before);
+    return [];
+  }
+
+  // `usage` as it is handed over, with when it was used (`cells`); kept until it is written (`settled`).
+  handing(sessionId, usage, cells) {
+    const was = this.answered.get(sessionId);
+    this.answered.set(sessionId, { total: sum(was?.total, usage), cells: joined(was?.cells ?? [], cells) });
+    return timed(usage, cells, this.models.get(sessionId), this.now());
+  }
+
+  // What a prompt that ends with no result used: as agy's answer said (`own`), else as it told; null for nothing.
+  spent({ sessionId, counts }, own) {
+    const usage = own ?? counts.total;
+    return some(usage) ? this.handing(sessionId, usage, counts.cells(usage)) : null;
+  }
+
+  // agy ended with the prompt `id` unanswered: the answer that it did, `error`. Of one that is to have no answer (`unanswered`), the
+  // reports of what each used.
+  lost(id, error) {
+    const turn = this.prompts.get(id), message = { jsonrpc: '2.0', id, error };
+    this.prompts.delete(id);
+    this.tell(turn, message);
+    return message;
+  }
+
+  unanswered() {
+    return [...this.prompts].flatMap(([id, turn]) => {
+      this.prompts.delete(id);
+      const usage = this.spent(turn);
+      return usage ? [usageReport(turn.sessionId, usage)] : [];
+    });
   }
 
   settled(sessionId) { this.answered.delete(sessionId); }
@@ -149,8 +185,7 @@ export class Turns {
     return [...this.prompts].filter(([, turn]) => turn.first).map(([own, turn]) => {
       this.prompts.delete(own);
       const message = { jsonrpc: '2.0', error: { message: 'agy 已退出' } };
-      this.conclude(turn, message);
-      this.tell(turn, message);
+      this.tell(turn, message, this.conclude(turn, message));
       return message;
     });
   }
@@ -194,6 +229,7 @@ export class Turns {
       }
       if (!this.prompts.has(id)) return { before: [], keep: true };
       const turn = this.prompts.get(id), { sessionId } = turn;
+      let own = message.result?.usage; // of a turn that failed too, which agy answers as one that ended well
       const endTurn = !message.error && message.result?.stopReason === 'end_turn';
       // An error the turn ended on after it said something is only told of a prompt to go on, which ends as if it had not been asked.
       const failure = this.attempt(sessionId, (background, session) => background.finish(session, endTurn) ?? (turn.first && background.failed(session)));
@@ -211,10 +247,9 @@ export class Turns {
         delete message.result;
         message.error = failedError(failure);
       }
-      const own = message.result?.usage;
-      if (turn.first) this.conclude(turn, message);
+      if (turn.first) own = this.conclude(turn, message, own);
       else if (endTurn && message.result && this.goOn(turn, message.result)) return { before, keep: false };
-      this.tell(turn, message, own);
+      before.push(...this.tell(turn, message, own));
       return { before, keep: true };
     }
     if (id !== undefined) this.asks.add(id);

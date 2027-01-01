@@ -89,11 +89,14 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 用量
 
-回执 `usage` 由 agy 给出，`agent/turns.mjs` 在停在冒号自动续接时把两次 agy prompt 的相加。agy 1.6.1 起，每次模型请求后的 `usage_update` 另带 `_meta.antigravity.turnUsage`：这次 agy prompt 到此刻的累计（`inputTokens` 不含缓存），最后一次与回执相同。插件（1.28.0 起，`agent/usage.mjs`）拿它做两件事：
+回执 `usage` 由 agy 给出，`agent/turns.mjs` 在停在冒号自动续接时把两次 agy prompt 的相加。agy 1.6.1 起，每次模型请求后的 `usage_update` 另带 `_meta.antigravity.turnUsage`：这次 agy prompt 到此刻的累计（`inputTokens` 不含缓存），最后一次与回执相同。插件（1.28.0 起，`agent/usage.mjs`）拿它做三件事：
 - **按发生时间上报**：增量记在收到它的 UTC 10 分钟时段。有一笔落在回执以外的时段时，回执加 `breakdown`，每个时段一项，带 `at`（该时段最后一笔的时刻）和 `asked`（会话当前的型号 ID，与 Coda 记不带分项的合计是同一行）；没听到过的部分单列一项，不带 `at`。各项之和等于顶层，顶层仍是 agy 的原数，所以出借结算的计数、型号和金额不变。没跨时段、不知道型号时和以前一样。
 - **轮中的实时用量**（`agent/live-usage.mjs`，协议见 Coda 的 docs/agent-protocol.md「实时用量」）：`session/update` 的 `session_info_update` 带 `_meta.coda.liveUsage`，值是这个会话已经用掉、还没随回执报出去的总数，续接时含前一段；没有就是 `null`。客户端在 `initialize` 里声明 `clientCapabilities._meta.coda.liveUsage`（对象）时才发，没声明时输出与以前逐字节相同。同一会话每秒至多一条，只发最新的总数，最后一次变化一定发出；每个 prompt 有了答复（成败、带不带 `usage` 都算），紧接着再发一条准确的总数或 `null`，不受每秒一条限制，节流里没发的旧数作废。普通、封装和隔离入口都发。
+- **失败的轮也报**：prompt 以错误结束时，这一轮已经用掉的写进错误的 `data._meta.coda.usage`，与 `failure` 并列，身份和时段的写法同回执，错误的其他字段不变，不看客户端声明了什么。agy 的答复给了 `usage` 的以它为准（它把上游错误也答成 `end_turn`，带着用量，由入口改成错误），没给的用轮中听到的；没用掉的不带。Coda 自动重试时，每次失败只报那一次的。agy 中途退出、由入口代答的错误同样带上；隔离入口里 agy 退出由 Coda 收尾，入口改用一条没用过的 `waitId` 报 `state: 'done'` 的 `_coda/wait` 带上。错误的 `data` 是纯文本、放不进去时也这样报。出借结算只认 `result.usage`，这些不影响扣款。
 
-没有 `turnUsage` 的 agy（1.5.21 及更早）不报轮中用量，回执也不分时段。以错误结束的轮，agy 不给用量，回执照旧不带，轮中报过的随之变回 `null`。
+用户停止的轮，agy 的答复自带 `usage`（1.6.1 实测，等于最后一次 `turnUsage`），照常转给 Coda，还没用掉就停的不带。没有 `turnUsage` 的 agy（1.5.21 及更早）不报轮中用量，回执也不分时段。
+
+已知限制：隔离入口自动续接时，如果第二段失败或 agy 中途退出，答复仍是第一段的成功答复，只带第一段的用量。这份答复要拿去结算，补上第二段会改变扣款，所以不补，轮中报过的第二段随之掉回去。普通会话的答复两段都带。
 
 ## 封装会话
 

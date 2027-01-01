@@ -512,3 +512,18 @@ test('what a turn uses is told as it goes to a client that takes it (usage.mjs),
     else assert.deepEqual(audit(messages, ['p1'], sessionId).map(([kind, usage]) => [kind, tokens(usage)]), [['live', 11], ['batch', 22], ['live', 0]]);
   }
 });
+test('a turn that failed, or that agy exited in, tells what it had used before in its error (turns.mjs)', async t => {
+  for (const [text, data] of [['usage-fail', { service: 1 }], ['usage-exit', {}]]) for (const params of [TAKES, hello]) {
+    const f = fixture(t), { p, ask } = f.start();
+    let said = '';
+    p.child.stdout.on('data', data => { said += data; });
+    await ask('initialize', params);
+    await ask('session/new', f.params());
+    const { error } = await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, { timeout: 5000, id: 'p1' });
+    await delay(100);
+    const { usage, failure } = error.data._meta.coda, messages = said.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.deepEqual([usage, error.data.service, failure], [{ inputTokens: 20, outputTokens: 2, cachedReadTokens: 0, thoughtTokens: 0, totalTokens: 22 }, data.service, text === 'usage-exit' ? { kind: 'session_ended' } : undefined]);
+    if (params === hello) assert.equal(messages.some(message => liveOf(message) !== undefined), false);
+    else assert.deepEqual(audit(messages, ['p1'], sessionId).slice(-2).map(([kind, usage]) => [kind, tokens(usage)]), [['batch', 22], ['live', 0]]);
+  }
+});

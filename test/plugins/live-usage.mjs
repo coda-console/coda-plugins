@@ -2,6 +2,7 @@
 // are the protocol repository's, copied (test/fixtures/live-usage): the `@coda-console/protocol` installed here is from before them.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { agentMessageProblem } from '@coda-console/protocol/agent';
 import { newAjv } from '@coda-console/protocol/validate';
 import { builtinPrices } from '../../plugins/friends/lib/prices.mjs';
 import { priceUsage } from '../../plugins/friends/lib/packet-settlement.mjs';
@@ -19,6 +20,9 @@ export const TAKES = { protocolVersion: 1, clientCapabilities: { _meta: { coda: 
 
 export const liveOf = message => message?.method === 'session/update' && message.params.update.sessionUpdate === 'session_info_update' ? message.params.update._meta?.coda?.liveUsage : undefined;
 const FIELDS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
+// The batch a message hands over: an answer's, an error's or a report's usage.
+export const usageIn = message => message.method === '_coda/wait' ? message.params.usage : message.method ? undefined : message.result?.usage ?? message.error?.data?._meta?.coda?.usage;
+export const validWait = ({ method, params }) => method === '_coda/wait' && agentMessageProblem(method, params) === null && valid(params.usage);
 export const tokens = usage => FIELDS.reduce((sum, field) => sum + (usage?.[field] ?? 0), 0);
 // `messages`: all an agent wrote, in order; `prompts`: the IDs of Coda's prompts. Each value told is one the protocol takes, and right
 // after each batch comes one of the same session; what was handed over and what is told as left never come to less than before, nor,
@@ -28,7 +32,7 @@ export function audit(messages, prompts, sessionId) {
   const told = []; let handed = 0, owed = false, most = 0;
   for (const message of messages) {
     const live = liveOf(message), answer = message.method === undefined && prompts.includes(message.id);
-    const usage = answer ? message.result?.usage ?? message.error?.data?._meta?.coda?.usage : message.method === '_coda/wait' ? message.params.usage : undefined;
+    const usage = answer || message.method ? usageIn(message) : undefined;
     if (owed) assert.notEqual(live, undefined, `right after a batch comes what is left, not ${JSON.stringify(message)}`);
     owed = false;
     if (live !== undefined) {
@@ -37,7 +41,10 @@ export function audit(messages, prompts, sessionId) {
       assert.ok(valid(live), JSON.stringify([live, valid.errors]));
       assert.ok(handed + tokens(live) >= most, `${handed} + ${tokens(live)} < ${most}`);
       most = handed + tokens(live); told.push(['live', live]);
-    } else if (answer || usage) { handed += tokens(usage); most = Math.max(most, handed); owed = true; told.push(['batch', usage]); }
+    } else if (answer || usage) {
+      if (usage) assert.ok(valid(usage), JSON.stringify([usage, valid.errors]));
+      handed += tokens(usage); most = Math.max(most, handed); owed = true; told.push(['batch', usage]);
+    }
   }
   assert.equal(owed, false, 'the last batch is followed by what is left');
   return told;

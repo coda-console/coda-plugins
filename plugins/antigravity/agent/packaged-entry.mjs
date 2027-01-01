@@ -133,7 +133,9 @@ async function native(directory, token, signal, mcp, receive = () => {}) {
         kill();
         await run.closed;
         ended = true;
-        for (const waiter of pending.values()) waiter.reject(nativeFailure(waiter.method, { message: stderr }));
+        for (const [id, waiter] of pending) waiter.reject(Object.assign(nativeFailure(waiter.method, { message: stderr }),
+          waiter.method === 'session/prompt' && run.turns.pendingIds().includes(id) && { lost: run.turns.lost(id, endedError('Antigravity 进程意外退出')).error }));
+        run.turns.clear();
       }
     })();
     async function call(method, params, requestSignal = signal) {
@@ -155,7 +157,7 @@ async function native(directory, token, signal, mcp, receive = () => {}) {
         return frame.result;
       } catch (issue) {
         if (ended && method === 'session/prompt' && !issue.data && !signal.aborted) {
-          const failure = endedError('Antigravity 进程意外退出');
+          const failure = issue.lost ?? endedError('Antigravity 进程意外退出');
           throw Object.assign(error(failure.message), { data: failure.data });
         }
         throw issue;
@@ -276,6 +278,7 @@ async function open(method, params) {
 }
 
 function update(session, message) {
+  if (message.method === '_coda/wait') { emit(message); return; } // what a failed turn used that its error cannot carry (turns.mjs)
   if (message.method !== 'session/update' || message.params?.sessionId !== session.id || !message.params.update) return;
   const { update } = message.params;
   if (update.sessionUpdate === 'current_mode_update') update.currentModeId = full.id;

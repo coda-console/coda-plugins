@@ -7,7 +7,7 @@ import { acpArgs } from '../scripts/agy.mjs';
 import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
-import { toldAsItGoes } from './usage.mjs';
+import { some, toldAsItGoes, withUsage } from './usage.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
@@ -91,7 +91,7 @@ async function* screening() {
     const message = line.trim() && JSON.parse(line);
     yield* flush.splice(0).map(held => JSON.stringify(held) + '\n');
     const screened = turns.screen(message);
-    for (const held of screened.before) yield JSON.stringify(held) + '\n';
+    for (const held of screened.before) { yield JSON.stringify(held) + '\n'; live.written(held); }
     if (!screened.keep) continue;
     const kind = message.method ? undefined : pending.get(message.id); // by Coda's id, which Turns puts back
     if (!message.method && opening.includes(kind) && message.result && !fault) {
@@ -100,7 +100,8 @@ async function* screening() {
     }
     let reply = message;
     if (!message.method && pending.delete(message.id) && fault) {
-      reply = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } };
+      const error = { code: -32603, message: fault }, used = message.result?.usage ?? message.error?.data?._meta?.coda?.usage;
+      reply = { jsonrpc: '2.0', id: message.id, error: kind === 'session/prompt' && some(used) ? withUsage(error, used) : error };
       fault = null;
     }
     if (kind === 'session/prompt' && diagnostics) attach(reply);
@@ -110,11 +111,14 @@ async function* screening() {
     // Read on only once the line is written (below): what is left of a session's usage is told right after its answer.
     if (kind === 'session/prompt') live.written(reply);
   }
+  // Core ends the prompts agy left unanswered itself: what they used is told apart.
+  if (lost) for (const report of turns.unanswered()) { yield JSON.stringify(report) + '\n'; live.written(report); }
 }
 void (async () => { for await (const line of replies()) if (!process.stdout.write(line)) await once(process.stdout, 'drain'); })();
 // After the handshake, opening frames need the actual project environment.
 const started = Promise.withResolvers();
 let instructions;
+let closing = false, lost = false; // Coda's input ended; agy ended while it had not
 async function* requests() {
   track(request);
   yield first;
@@ -140,6 +144,7 @@ async function* requests() {
     track(message);
     yield line + '\n';
   }
+  closing = true;
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
   output, input,
@@ -153,6 +158,7 @@ const { code, readiness, preflight } = await runLend(adapter, { located, directo
     started.resolve();
   },
   onLog: log => console.error(log.message) });
+lost = !closing && !stop.signal.aborted;
 output.end();
 if (readiness?.installed === false) {
   const message = readiness.catalog.reason;

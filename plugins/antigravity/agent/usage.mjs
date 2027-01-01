@@ -5,15 +5,28 @@
 // one asked for, the session's as Coda has it: the row Coda counts a total alone on. The parts are of one model, with every count
 // the total has, and come to it count by count; the total itself stays as agy gave it, and what nothing was told of has no time, which Coda
 // counts as the turn ends. Else, and with no model known or no `turnUsage` (an agy before it), the answer is agy's own.
+// A prompt that fails tells what it used before in its error's data (`_meta.coda.usage`), in the same way: as agy says it where it does,
+// else as it was told. Each prompt tells its own alone, one Coda sends again after a failure too.
 // The same is told as the turn goes, of a turn with `turnUsage` (live-usage.mjs, toldAsItGoes).
+import { randomUUID } from 'node:crypto';
 import { LiveUsage, takesLiveUsage } from './live-usage.mjs';
 
 const COUNTS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens'];
 const SLOT_MS = 600_000;
 const slotOf = time => Math.floor(time / SLOT_MS);
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const none = counts => COUNTS.every(field => !counts[field]);
 const nameable = name => typeof name === 'string' && name.length <= 200 && name.trim() !== '' && !name.includes('\0');
+
+// Whether `usage` says something was used.
+export const some = usage => record(usage) && !none(usage);
+// Whether `error` can have usage in its data: one whose data is a text cannot, and goes on as it is.
+export const carries = ({ data }) => data == null || record(data);
+// `error` with what was used before it, all else of it as it was.
+export const withUsage = (error, usage) => ({ ...error, data: { ...error.data, _meta: { ...error.data?._meta, coda: { ...error.data?._meta?.coda, usage } } } });
+// What was used with no answer to tell it: a report of its own, of no wait (docs/agent-protocol.md「`_coda/wait`」).
+export const usageReport = (sessionId, usage) => ({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId, waitId: `coda-antigravity-usage-${randomUUID()}`, state: 'done', usage } });
 
 // agy's `usage` is of the one prompt it answers: the counts of the two add up, and one that only one of them has is kept.
 export const sum = (a, b) => a && b ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])]
@@ -66,7 +79,7 @@ export function timed(usage, cells, asked, now) {
 
 // What is used is told Coda as the turn goes, where its `initialize` takes that. `read(sessionId)`: what of the session is used and not written
 // to Coda yet; `settled(sessionId)`: an answer of it is; `write` writes a message to Coda. A relay tells it what Coda asks (`asked`) and, of each
-// message, that it is written (`written`): right after a prompt's answer what is left is told.
+// message, that it is written (`written`): right after a prompt's answer, or a report with usage, what is left is told.
 export function toldAsItGoes({ read, settled, write }) {
   const prompts = new Map(), live = new LiveUsage({ read, say: write });
   return {
@@ -75,7 +88,8 @@ export function toldAsItGoes({ read, settled, write }) {
       if (method === 'initialize') live.enabled = takesLiveUsage(params);
       else if (live.enabled && method === 'session/prompt' && id !== undefined) prompts.set(id, params?.sessionId);
     },
-    written({ method, id }) {
+    written({ method, id, params }) {
+      if (method === '_coda/wait' && params?.usage) { settled(params.sessionId); live.handed(params.sessionId); return; }
       if (method || !prompts.has(id)) return;
       const sessionId = prompts.get(id);
       prompts.delete(id); settled(sessionId); live.handed(sessionId);

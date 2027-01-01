@@ -29,7 +29,7 @@
 // 10. A turn agy ends well on a text that stops at a colon is gone on with once, by a prompt of the entry's own, before Coda's prompt is
 //    answered (turns.mjs).
 // 11. What a turn uses is told as it goes, for a Coda that declares `_meta.coda.liveUsage`; the answer of one that went over ten minutes' end
-//    says when each part was used (usage.mjs).
+//    says when each part was used, and the error of one that failed what it had used (usage.mjs).
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { acpArgs, agyTool } from '../scripts/agy.mjs';
@@ -79,7 +79,7 @@ const NOTES = {
   goOn: () => 'agy 的回复停在冒号就答 end_turn，已自动请它接着写完\n',
   goOnFailed: text => `agy 接着写时出错，这一轮按原来的回答结束：${text}\n`,
 };
-const turns = new Turns({ background, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)), changed: sessionId => live.changed(sessionId) });
+const turns = new Turns({ background, lent: false, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)), changed: sessionId => live.changed(sessionId) });
 const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(`${JSON.stringify(message)}\n`) });
 // Messages the turns let go of are told to Coda as they came.
 const tell = messages => { for (const message of messages) write(message); };
@@ -270,13 +270,13 @@ agy.on('close', (code, signal) => {
   const exitCode = stopping ? 0 : code ?? 1; // as agy ended: Coda's input closing during the drain below does not make it a stop
   tell(turns.settle());
   const pending = turns.pendingIds();
-  turns.clear();
   if (!stopping) background.closeAll();
   if (!stopping && (code !== 0 || pending.length)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
-    for (const id of pending) answer(id, { error: endedError(message) });
+    for (const id of pending) write(turns.lost(id, endedError(message)));
   }
+  turns.clear();
   catalog.abort(); // agy may end by itself, with Coda's input still open: a collection still running is stopped, and so is its wait
   catalog.drain().then(() => process.stdout.write('', () => process.exit(exitCode)));
 });

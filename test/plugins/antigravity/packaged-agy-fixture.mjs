@@ -91,10 +91,12 @@ export function agy(testDir) {
         mkdirSync(join(file, '..'), { recursive: true });
         writeFileSync(file, [input(1), apiError(2, CAPACITY)].map(step => JSON.stringify(step)).join('\n') + '\n');
       }
-      if (text === 'usage') {
+      if (['usage', 'usage-fail', 'usage-exit'].includes(text)) {
         const used = n => ({ inputTokens: 10 * n, outputTokens: n, cachedReadTokens: 0, thoughtTokens: 0, totalTokens: 11 * n });
         for (const n of [1, 2]) update({ sessionUpdate: 'usage_update', used: n, size: 100, _meta: { antigravity: { turnUsage: used(n) } } });
-        result(id, { stopReason: 'end_turn', usage: used(2) });
+        if (text === 'usage-exit') { process.stdout.write('', () => process.exit(32)); return; }
+        if (text === 'usage-fail') send({ id, error: { code: -32603, message: 'x', data: { service: 1 } } });
+        else result(id, { stopReason: 'end_turn', usage: used(2) });
         return;
       }
       result(id, { stopReason: 'end_turn', received: params, tools: await mcp });
