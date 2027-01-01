@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { escapeDetails } from './details.mjs';
 import { clip, fail, json, outputs, ownerContext, parsePrUrl, saveAtomic, summary } from './shared.mjs';
-import { pickReviewer } from './verify-lib.mjs';
+import { pickReviewer } from './reviewer.mjs';
 
 const MAX_SAY = 6000;
 const env = process.env, path = join(env.CODA_ARTIFACTS, 'canon.json'), ledger = JSON.parse(readFileSync(path, 'utf8'));
@@ -20,7 +20,7 @@ const prText = pr => `- ${pr.url}\n  仓库 ${pr.repo}，合进 ${pr.base}，提
 const batch = () => [
   ledger.session && ledger.news.length && `## 上次之后发生的\n\n${quoted(ledger.news.join('\n\n'))}`,
   ledger.merged.length && `## 这份意图已经合并的\n\n${ledger.merged.map(pr => `- ${pr.url}，合并提交 ${pr.commit}`).join('\n')}`,
-  `## 这次交上来的\n\n${ledger.prs.map(prText).join('\n')}`, `## 主 Agent 的话\n\n${ledger.words ? quoted(ledger.words) : '没有写。'}`].filter(Boolean).join('\n\n');
+  `## 这次交上来的\n\n每个 PR 做了什么、哪些没验，写在它的正文里，请自己去看。\n\n${ledger.prs.map(prText).join('\n')}`, ledger.words && `## 主 Agent 的话\n\n${quoted(ledger.words)}`].filter(Boolean).join('\n\n');
 function firstPrompt() {
   const values = { confirmed: ledger.intent.confirmed ? '机主确认过下面的意图，' : '下面的意图是 Agent 写的，机主还没确认过。', intent: quoted(ledger.intent.text), batch: batch() };
   return readFileSync(new URL('../prompts/canon-verify.md', import.meta.url), 'utf8').replace(/^<!--[\s\S]*?-->\s*/, '').replace(/\{\{(\w+)\}\}/g, (_, key) => values[key]);
@@ -28,7 +28,7 @@ function firstPrompt() {
 const nextPrompt = () => `主 Agent 又交了一次，请接着看。意图没有变，能做什么、由你判断什么、末尾的 \`canon\` 代码块怎么写，都和开头说的一样。\n\n${batch()}`;
 
 function reviewer() {
-  const { modeRoles } = ownerContext({}), impl = env.SESSION_AGENT_IMPL || '';
+  const { modeRoles } = ownerContext(), impl = env.SESSION_AGENT_IMPL || '';
   return pickReviewer({ picked: json('REVIEWER'), modeRoles, reviewers: json('REVIEWERS', {}), templates: json('TEMPLATES', []), impl, session: json('SESSION') })
     ?? fail(`没有找到适用的核验者${impl ? `（作者的 Agent 是 ${impl}）` : ''}，核验没有做。配好一处再恢复运行：会话的 /canon 模式里「调研／核验」角色、设置「核验组合」，或设置「角色模板」；也可以发起时选核验者。`);
 }
@@ -64,8 +64,8 @@ function decisionOf(answer) {
   if (value.next === 'back') return { value: { next: 'back', say, merge: [], done: false } };
   const urls = Array.isArray(value.merge) ? value.merge.map(url => ledger.prs.find(pr => pr.url.toLowerCase() === parsePrUrl(url)?.url.toLowerCase())?.url) : [];
   if (!urls.length || urls.includes(undefined) || new Set(urls).size !== urls.length) return error(`merge 要列出这次交上来的 PR 链接，至少一个、不重复：${ledger.prs.map(pr => pr.url).join('、')}`);
-  if (typeof value.done !== 'boolean') return error('done 只能是 true 或 false');
-  return { value: { next: 'owner', say, merge: urls, done: value.done } };
+  for (const key of ['ask', 'done']) if (typeof value[key] !== 'boolean') return error(`${key} 只能是 true 或 false`);
+  return { value: { next: 'owner', say, merge: urls, ask: value.ask, done: value.done } };
 }
 
 async function verify() {
@@ -79,6 +79,6 @@ async function verify() {
 
 // 已经有决定，是写输出前中断过，不再问一遍。
 if (!ledger.verdict) await verify();
-const { verdict } = ledger, merge = verdict.merge.map(url => ledger.prs.find(pr => pr.url === url));
-summary(`## 核验者（${ledger.who}）：${verdict.next === 'back' ? '退回' : '交给机主'}\n\n${verdict.say}`);
-outputs({ route: verdict.next === 'back' ? 'back' : 'gates', prs: merge.map(pr => [pr.kind, pr.id, pr.head, pr.url].join(' ')).join('\n') });
+const { verdict } = ledger;
+summary(`## 核验者（${ledger.who}）：${verdict.next === 'back' ? '退回' : '可以往下走'}\n\n${verdict.say}`);
+outputs({ route: verdict.next === 'back' ? 'back' : 'gates' });
