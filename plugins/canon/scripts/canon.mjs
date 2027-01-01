@@ -77,6 +77,13 @@ function landed(pr, live) {
   ledger.merged.push({ ...pr, commit: live.mergeCommit.oid });
   save({ started: ledger.started.filter(other => !same(other.url, pr.url)) });
 }
+// 自动合并没有人再看一眼，发起前一刻核对：策略还有效，目标分支还是保护检查看过的那个提交（或这条运行刚合进去的），GitHub 检查还是过的。返回变了什么，没变是空串。
+function changed(pr, live) {
+  const policy = currentPolicy(), own = ledger.merged.findLast(other => same(other.repo, pr.repo) && other.base === pr.base)?.commit;
+  if (!policy?.until) return `合并策略已经失效（${policy?.problem ?? '设置已清空'}）`;
+  if (!live.baseTip || ![pr.needs.base, own].includes(live.baseTip)) return `保护检查之后，目标分支 ${pr.base} 又变了（查的是 ${short(pr.needs.base)}，现在是 ${short(live.baseTip) || '读不到'}）`;
+  return ['', 'SUCCESS'].includes(live.checks) ? '' : `GitHub 检查变了，现在${['PENDING', 'EXPECTED'].includes(live.checks) ? '还在跑' : '没有通过'}（${live.checks}）`;
+}
 // 合一个，返回没合成的原因，合成了（含中断前已经合成的）是空串。先看 GitHub 现状；先落盘「发起过」再发起，重跑凭它认出自己合的，不会合第二次。
 function mergeOne(pr) {
   if (mergedOf(pr.url)) return '';
@@ -85,8 +92,8 @@ function mergeOne(pr) {
   if (live.state === 'OPEN' && !queued(live)) {
     const drift = [...prDrift(live, pr), live.mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean);
     if (drift.length) return `和核验过的不一样了：${drift.join('；')}`;
-    // 自动合并的再看一眼策略：判完就中断，恢复时机主可能已经清掉它，或它过期了。
-    if (pr.by === 'policy' && !currentPolicy()?.until) return `合并策略已经失效（${currentPolicy()?.problem ?? '设置已清空'}），没有自动合并`;
+    const why = pr.by === 'policy' && changed(pr, live);
+    if (why) return `${why}，没有自动合并`;
     // 以前发起过的也换成这一次的：勾了哪些流程，以最近一次批准为准。
     save({ started: [...ledger.started.filter(other => !same(other.url, pr.url)), pr] });
     const done = spawnSync('gh', ['pr', 'merge', String(pr.number), '--repo', pr.repo, `--${pr.method}`, '--match-head-commit', pr.head], { encoding: 'utf8', env: ownEnv() });
@@ -163,7 +170,7 @@ const actions = {
     save();
     outputs({ route: 'verify' });
   },
-  // 保护检查要对着此刻的目标分支跑。几个 PR 同时走到这里，所以只写输出，不写台账。
+  // 保护检查对着目标分支此刻的提交跑。几个 PR 同时走到这里，所以只写输出，不写台账。
   tip() {
     outputs({ tip: viewPr(env.URL).baseTip });
   },
@@ -178,13 +185,14 @@ const actions = {
     const prs = chosen(), live = prs.map(pr => viewPr(pr.url));
     const moved = prs.flatMap((pr, i) => [live[i].state !== 'OPEN' && '没有开着', ...prDrift(live[i], pr), live[i].mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean).map(why => `- ${nameOf(pr)}：${why}`));
     if (moved.length) return back(`PR 和核验过的不一样了：\n${moved.join('\n')}`);
-    ledger.prs.forEach((pr, i) => { pr.needs = needsOf(pr, i); });
+    ledger.prs.forEach((pr, i) => { pr.premerge = JSON.parse(results[i].premerge); });
     save();
-    outputs({ route: 'offers' });
+    outputs({ route: 'guard' });
   },
   card() {
     const prs = chosen(), method = mergeMethod(), { say, done } = ledger.verdict;
-    prs.forEach((pr, i) => Object.assign(pr, { method, offered: JSON.parse(results[i].list || '[]'), digest: results[i].digest }));
+    // 结果的次序是 ledger.prs 的；这次不合的也查过，要机主批的照样写出来。
+    ledger.prs.forEach((pr, i) => Object.assign(pr, { method, needs: needsOf(pr, i), offered: JSON.parse(results[i].list || '[]'), digest: results[i].digest }));
     const unlisted = prs.filter(pr => !pr.digest).map(pr => pr.repo);
     save({ options: optionsOf(prs) });
     // 一批只判一次：中断重跑、答复不算数重新出卡，都照第一次的结论。
@@ -197,7 +205,7 @@ const actions = {
       `### 要合并的，按这个顺序\n${prs.map((pr, i) => `${i + 1}. ${pr.url}\n   合进 ${pr.base}，提交 ${short(pr.head)}，方式 ${pr.method}`).join('\n')}`,
       ...ledger.prs.map(pr => { const text = decisionsText(pr.needs); return text && `**${pr.repo}#${pr.number}**${prs.includes(pr) ? '' : '（这次不合）'}\n\n${text}`; }),
       unlisted.length && `没列出来合并后的流程：${unlisted.join('、')}。这次不跑，要跑就合并后另外发起。`,
-      left > 0 && `合并后的流程只列出前 ${PAGE} 项，还有 ${left} 项没列，要跑就合并后另外发起。`, mergedText(), detailsBlock('意图原文', ledger.intent.text)]) });
+      left > 0 && `合并后的流程只列出前 ${PAGE} 项，还有 ${left} 项没列，要跑就合并后另外发起。`, mergedText(), !why && '没有设合并策略，所以由你批准。', detailsBlock('意图原文', ledger.intent.text)]) });
   },
   approved() {
     const again = why => { save({ retry: why }); outputs({ route: 'card' }); };
@@ -251,10 +259,10 @@ function begin() {
 }
 // 要机主批的改动：保护检查没成功不算没过，由 ownerDecisions 记成说不清。
 function needsOf(pr, i) {
-  const { premerge, approval, tip } = results[i];
-  const lost = !tip ? { error: '读不到目标分支现在的提交' } : approval ? null : failureIn('gates', i, both('approval')) ?? { error: '读不到原因' };
+  const { approval, tip } = results[i];
+  const lost = !tip ? { error: '读不到目标分支现在的提交' } : approval ? null : failureIn('guard', i, both('approval')) ?? { error: '读不到原因' };
   const runs = !lost ? JSON.parse(approval) : (lost.called ?? []).map(({ run, workflow, state }) => ({ workflow, runId: run, state }));
-  return ownerDecisions({ base: pr.base, baseSha: tip, head: pr.head, approval: runs, check: pr.checks, premerge: JSON.parse(premerge), approvalFailed: Boolean(lost), approvalError: lost?.error ?? '' },
+  return ownerDecisions({ base: pr.base, baseSha: tip, head: pr.head, approval: runs, check: pr.checks, premerge: pr.premerge, approvalFailed: Boolean(lost), approvalError: lost?.error ?? '' },
     run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, plugin: found.plugin, commit: found.spec.commit, inputs: found.spec.inputs, outputs: found.status.outputs }; });
 }
 // 把同步与各流程的结果记到刚合并的 PR 上，顺序与「合并」给出的两份列表一样。

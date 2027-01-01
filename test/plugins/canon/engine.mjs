@@ -52,8 +52,8 @@ save();
 if (answer === undefined) no('没有准备核验答复');
 say({ session: 'verify-session', answer });`,
   gh: `
-// 与 GitHub 一样：baseRef 是目标分支此刻的提交，用例写在 baseTip。
-const live = ({ baseTip, ...pr }) => ({ ...pr, baseRef: { target: { oid: baseTip } } });
+// 与 GitHub 一样：baseRef 是目标分支此刻的提交，用例写在 baseTip；最新提交上全部检查合起来的状态写在 rollup，没有检查是 null。
+const live = ({ baseTip, rollup = 'SUCCESS', ...pr }) => ({ ...pr, baseRef: { target: { oid: baseTip } }, commits: { nodes: [{ commit: { statusCheckRollup: rollup && { state: rollup } } }] } });
 const value = name => args[args.indexOf(name) + 1];
 if (args[0] === 'pr' && args[1] === 'view') { const pr = world.prs[args[2]] ?? no('没有这个 PR'); say({ number: pr.number }); }
 else if (args[0] === 'api' && args[1] === 'graphql') {
@@ -68,6 +68,8 @@ else if (args[1] === 'merge') {
   if (world.merge === 'fail') no('merge failed');
   if (pr.headRefOid !== value('--match-head-commit')) no('head changed');
   Object.assign(world.prs[url], world.merge === 'queue' ? { mergeQueueEntry: { id: 'q' } } : { state: 'MERGED', mergeCommit: { oid: (pr.number + 'e').repeat(40).slice(0, 40) } });
+  // 合上了，同一个仓、同一个分支的别的 PR 看到的目标分支就是合并提交；world.intruder 是别人紧跟着又合进去的。
+  if (pr.mergeCommit) for (const other of Object.values(world.prs)) if (other.url.startsWith('https://' + value('--repo') + '/pull/') && other.baseRefName === pr.baseRefName) other.baseTip = world.intruder ?? pr.mergeCommit.oid;
   save();
 } else no('替身没有这个命令：' + args.join(' '));`,
 };

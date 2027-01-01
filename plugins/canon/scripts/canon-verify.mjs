@@ -79,6 +79,6 @@ async function verify() {
 
 // 已经有决定，是写输出前中断过，不再问一遍。
 if (!ledger.verdict) await verify();
-const { verdict } = ledger, merge = verdict.merge.map(url => ledger.prs.find(pr => pr.url === url));
+const { verdict } = ledger;
 summary(`## 核验者（${ledger.who}）：${verdict.next === 'back' ? '退回' : '可以往下走'}\n\n${verdict.say}`);
-outputs({ route: verdict.next === 'back' ? 'back' : 'gates', prs: merge.map(pr => [pr.kind, pr.id, pr.head, pr.url].join(' ')).join('\n') });
+outputs({ route: verdict.next === 'back' ? 'back' : 'gates' });

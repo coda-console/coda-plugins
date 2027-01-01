@@ -83,7 +83,7 @@
         <coda:env name="TEMPLATES" value="=vars.canon.templates" />
         <coda:env name="SESSION" value="=github.event.coda.session" />
         <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
-        <coda:output name="route" /><coda:output name="prs" />
+        <coda:output name="route" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/canon-verify.mjs"</script>
     </scriptTask>
@@ -92,8 +92,8 @@
     <sequenceFlow id="verify-ask" sourceRef="verify-how" targetRef="ask"><conditionExpression xsi:type="tFormalExpression">=verify.route = "back"</conditionExpression></sequenceFlow>
     <sequenceFlow id="verify-gates" sourceRef="verify-how" targetRef="gates" />
 
-    <!-- 交上来的每个 PR 都查，不只是要合的：合并前检查、GitHub 检查没过就退回；保护检查的结果（含没成功）写到批准卡上，不退回。 -->
-    <subProcess id="gates" name="合并前检查与保护检查" coda:status="合并前检查">
+    <!-- 交上来的每个 PR 都查，不只是要合的：没过就退回。 -->
+    <subProcess id="gates" name="合并前检查" coda:status="合并前检查">
       <multiInstanceLoopCharacteristics coda:inputCollection='=for row in split(take.prs, "\n") return { kind: split(row, " ")[1], id: split(row, " ")[2], head: split(row, " ")[3], url: split(row, " ")[4] }' coda:inputElement="pr" />
       <startEvent id="gates-start" />
       <sequenceFlow id="gates-enter" sourceRef="gates-start" targetRef="premerge-where" />
@@ -113,32 +113,17 @@
       <boundaryEvent id="premerge-instance-broke" attachedToRef="premerge-instance"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="premerge-instance-error" sourceRef="premerge-instance-broke" targetRef="gate-failed" />
       <scriptTask id="github-checks" name="等 GitHub 检查" scriptFormat="bash" coda:checkout="false" coda:timeout="60">
-        <extensionElements><coda:env name="URL" value="=pr.url" /><coda:output name="passed" /><coda:output name="lines" /><coda:output name="tip" /></extensionElements>
-        <script>node "${CODA_PLUGIN_PATH}/scripts/github-checks.mjs" &amp;&amp; { node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" tip || true; }</script>
+        <extensionElements><coda:env name="URL" value="=pr.url" /><coda:output name="passed" /><coda:output name="lines" /></extensionElements>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/github-checks.mjs"</script>
       </scriptTask>
       <boundaryEvent id="github-checks-broke" attachedToRef="github-checks"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="github-checks-error" sourceRef="github-checks-broke" targetRef="gate-failed" />
       <sequenceFlow id="github-checks-next" sourceRef="github-checks" targetRef="github-checks-how" />
       <exclusiveGateway id="github-checks-how" name="GitHub 检查过了吗" default="github-checks-failed" />
-      <sequenceFlow id="github-checks-passed" sourceRef="github-checks-how" targetRef="approval-where"><conditionExpression xsi:type="tFormalExpression">=github-checks.passed = true</conditionExpression></sequenceFlow>
+      <sequenceFlow id="github-checks-passed" sourceRef="github-checks-how" targetRef="gate-passed"><conditionExpression xsi:type="tFormalExpression">=github-checks.passed = true</conditionExpression></sequenceFlow>
       <sequenceFlow id="github-checks-failed" sourceRef="github-checks-how" targetRef="gate-failed" />
-      <exclusiveGateway id="approval-where" name="保护检查：按什么找仓" default="approval-by-project" />
-      <sequenceFlow id="approval-by-instance" sourceRef="approval-where" targetRef="approval-instance"><conditionExpression xsi:type="tFormalExpression">=pr.kind = "instance"</conditionExpression></sequenceFlow>
-      <sequenceFlow id="approval-by-project" sourceRef="approval-where" targetRef="approval-project" />
-      <serviceTask id="approval-project" name="保护检查" coda:action="run-workflows">
-        <extensionElements><coda:param name="project" value="=pr.id" /><coda:param name="hook" value="approval" /><coda:param name="commit" value="=github-checks.tip" /><coda:param name="inputs" value="={ base: github-checks.tip, head: pr.head }" /></extensionElements>
-      </serviceTask>
-      <sequenceFlow id="approval-project-ok" sourceRef="approval-project" targetRef="gate-passed" />
-      <boundaryEvent id="approval-project-broke" attachedToRef="approval-project"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="approval-project-error" sourceRef="approval-project-broke" targetRef="gate-passed" />
-      <serviceTask id="approval-instance" name="保护检查" coda:action="run-workflows">
-        <extensionElements><coda:param name="instance" value="=pr.id" /><coda:param name="hook" value="approval" /><coda:param name="commit" value="=github-checks.tip" /><coda:param name="inputs" value="={ base: github-checks.tip, head: pr.head }" /></extensionElements>
-      </serviceTask>
-      <sequenceFlow id="approval-instance-ok" sourceRef="approval-instance" targetRef="gate-passed" />
-      <boundaryEvent id="approval-instance-broke" attachedToRef="approval-instance"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="approval-instance-error" sourceRef="approval-instance-broke" targetRef="gate-passed" />
-      <endEvent id="gate-passed" name="过了"><extensionElements><coda:output name="passed" value="true" /><coda:output name="premerge" value="=if premerge-instance != null then premerge-instance.runs else premerge-project.runs" /><coda:output name="approval" value="=if approval-instance != null then approval-instance.runs else approval-project.runs" /><coda:output name="tip" value="=github-checks.tip" /><coda:output name="lines" value="=github-checks.lines" /></extensionElements></endEvent>
-      <endEvent id="gate-failed" name="没过"><extensionElements><coda:output name="passed" value="false" /><coda:output name="premerge" value="" /><coda:output name="approval" value="" /><coda:output name="lines" value="=github-checks.lines" /></extensionElements></endEvent>
+      <endEvent id="gate-passed" name="过了"><extensionElements><coda:output name="passed" value="true" /><coda:output name="premerge" value="=if premerge-instance != null then premerge-instance.runs else premerge-project.runs" /><coda:output name="lines" value="=github-checks.lines" /></extensionElements></endEvent>
+      <endEvent id="gate-failed" name="没过"><extensionElements><coda:output name="passed" value="false" /><coda:output name="premerge" value="" /><coda:output name="lines" value="=github-checks.lines" /></extensionElements></endEvent>
     </subProcess>
     <sequenceFlow id="gates-gated" sourceRef="gates" targetRef="gated" />
     <scriptTask id="gated" name="汇总合并前检查" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
@@ -146,13 +131,37 @@
       <script>node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" gated</script>
     </scriptTask>
     <sequenceFlow id="gated-next" sourceRef="gated" targetRef="gated-how" />
-    <exclusiveGateway id="gated-how" name="检查都过了吗" default="gated-offers" />
+    <exclusiveGateway id="gated-how" name="检查都过了吗" default="gated-guard" />
     <sequenceFlow id="gated-ask" sourceRef="gated-how" targetRef="ask"><conditionExpression xsi:type="tFormalExpression">=gated.route = "back"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="gated-offers" sourceRef="gated-how" targetRef="offers" />
-    <subProcess id="offers" name="合并后能跑哪些流程">
-      <multiInstanceLoopCharacteristics coda:inputCollection='=for row in split(verify.prs, "\n") return { kind: split(row, " ")[1], id: split(row, " ")[2], head: split(row, " ")[3], url: split(row, " ")[4] }' coda:inputElement="pr" />
-      <startEvent id="offers-start" />
-      <sequenceFlow id="offers-enter" sourceRef="offers-start" targetRef="offer-where" />
+    <sequenceFlow id="gated-guard" sourceRef="gated-how" targetRef="guard" />
+
+    <!-- 等的都等完了，出卡前才看：对着目标分支此刻的提交跑保护检查，再列合并后的流程。哪样没成都不停，结果（含没成功）交给「整理批准卡」。 -->
+    <subProcess id="guard" name="保护检查与合并后的流程" coda:status="保护检查">
+      <multiInstanceLoopCharacteristics coda:inputCollection='=for row in split(take.prs, "\n") return { kind: split(row, " ")[1], id: split(row, " ")[2], head: split(row, " ")[3], url: split(row, " ")[4] }' coda:inputElement="pr" />
+      <startEvent id="guard-start" />
+      <sequenceFlow id="guard-enter" sourceRef="guard-start" targetRef="tip" />
+      <scriptTask id="tip" name="读目标分支" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+        <extensionElements><coda:env name="URL" value="=pr.url" /><coda:output name="tip" /></extensionElements>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" tip</script>
+      </scriptTask>
+      <sequenceFlow id="tip-ok" sourceRef="tip" targetRef="approval-where" />
+      <boundaryEvent id="tip-broke" attachedToRef="tip"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="tip-error" sourceRef="tip-broke" targetRef="approval-where" />
+      <exclusiveGateway id="approval-where" name="保护检查：按什么找仓" default="approval-by-project" />
+      <sequenceFlow id="approval-by-instance" sourceRef="approval-where" targetRef="approval-instance"><conditionExpression xsi:type="tFormalExpression">=pr.kind = "instance"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="approval-by-project" sourceRef="approval-where" targetRef="approval-project" />
+      <serviceTask id="approval-project" name="保护检查" coda:action="run-workflows">
+        <extensionElements><coda:param name="project" value="=pr.id" /><coda:param name="hook" value="approval" /><coda:param name="commit" value="=tip.tip" /><coda:param name="inputs" value="={ base: tip.tip, head: pr.head }" /></extensionElements>
+      </serviceTask>
+      <sequenceFlow id="approval-project-ok" sourceRef="approval-project" targetRef="offer-where" />
+      <boundaryEvent id="approval-project-broke" attachedToRef="approval-project"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="approval-project-error" sourceRef="approval-project-broke" targetRef="offer-where" />
+      <serviceTask id="approval-instance" name="保护检查" coda:action="run-workflows">
+        <extensionElements><coda:param name="instance" value="=pr.id" /><coda:param name="hook" value="approval" /><coda:param name="commit" value="=tip.tip" /><coda:param name="inputs" value="={ base: tip.tip, head: pr.head }" /></extensionElements>
+      </serviceTask>
+      <sequenceFlow id="approval-instance-ok" sourceRef="approval-instance" targetRef="offer-where" />
+      <boundaryEvent id="approval-instance-broke" attachedToRef="approval-instance"><errorEventDefinition /></boundaryEvent>
+      <sequenceFlow id="approval-instance-error" sourceRef="approval-instance-broke" targetRef="offer-where" />
       <exclusiveGateway id="offer-where" name="合并后的流程：按什么找仓" default="offer-by-project" />
       <sequenceFlow id="offer-by-instance" sourceRef="offer-where" targetRef="offer-instance"><conditionExpression xsi:type="tFormalExpression">=pr.kind = "instance"</conditionExpression></sequenceFlow>
       <sequenceFlow id="offer-by-project" sourceRef="offer-where" targetRef="offer-project" />
@@ -168,12 +177,12 @@
       <sequenceFlow id="offer-instance-ok" sourceRef="offer-instance" targetRef="offered" />
       <boundaryEvent id="offer-instance-broke" attachedToRef="offer-instance"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="offer-instance-error" sourceRef="offer-instance-broke" targetRef="offered" />
-      <endEvent id="offered" name="列好了"><extensionElements><coda:output name="list" value="=if offer-instance != null then offer-instance.list else offer-project.list" /><coda:output name="digest" value="=if offer-instance != null then offer-instance.optionsDigest else offer-project.optionsDigest" /></extensionElements></endEvent>
+      <endEvent id="offered" name="看完了"><extensionElements><coda:output name="tip" value="=tip.tip" /><coda:output name="approval" value="=if approval-instance != null then approval-instance.runs else approval-project.runs" /><coda:output name="list" value="=if offer-instance != null then offer-instance.list else offer-project.list" /><coda:output name="digest" value="=if offer-instance != null then offer-instance.optionsDigest else offer-project.optionsDigest" /></extensionElements></endEvent>
     </subProcess>
-    <sequenceFlow id="offers-card" sourceRef="offers" targetRef="card" />
+    <sequenceFlow id="guard-card" sourceRef="guard" targetRef="card" />
     <!-- 合并策略管得着、又没有要机主定的，在这里就记下批准，不出卡。 -->
     <scriptTask id="card" name="整理批准卡" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESULTS" value="=offers" /><coda:output name="route" /><coda:output name="body" /><coda:output name="options" /></extensionElements>
+      <extensionElements><coda:env name="RESULTS" value="=guard" /><coda:output name="route" /><coda:output name="body" /><coda:output name="options" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/canon.mjs" card</script>
     </scriptTask>
     <sequenceFlow id="card-next" sourceRef="card" targetRef="card-how" />
