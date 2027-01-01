@@ -212,16 +212,16 @@ export async function activate(coda) {
       if (!isId(delivery) || !isId(excludeRun)) throw new Error('需要 delivery 与 excludeRun');
       return priorDevelop(coda, { delivery, excludeRun, runs });
     }),
-    // 这次运行的意图从哪来：有所属交付用它此刻公开的；带了多棒 intent 用那次确认的原文（给了却不能用就报错，绝不当作没有）；其余用这次运行自己的需求原文，是不是机主确认的看是不是他本人开工。
+    // 这次运行的意图从哪来：有所属交付用它此刻公开的；带了多棒 intent 用那次确认的原文（给了却不能用就报错，绝不当作没有）；其余用这次运行自己的需求原文，是不是机主确认的只看宿主给步骤的开工来历 start（CODA_RUN_START），与合并策略同一个依据：user 是机主本人发起或点了开工卡。运行记录的 origin.by 说的是谁提议的，不能用。
     // shared 是这份意图由几棒共用。division 是主 Agent 免确认写给这次交付、这个仓或这一棒的分工，partial 说条目可以不在这次范围。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
     // 会话以运行记录为准，记录里没有才用 thread。
-    coda.self.handle('owner-context', async ({ thread, run, delivery, intent } = {}) => {
+    coda.self.handle('owner-context', async ({ thread, run, delivery, intent, start } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
       const read = id => coda.get({ kind: RUN, id }), ran = await read(run);
       if (!ran) throw new Error(`读不到运行 ${run}`);
       const at = await rootOf(coda, sessionOf(ran) ?? thread), own = await messageOf(coda, ran), modeRoles = await modeRolesOf(coda, at.path);
       const chained = isId(intent) ? { text: await intentOf(coda, intent, at), confirmed: true, shared: true, items: null } : null;
-      if (!isId(delivery)) return { intent: chained ?? { text: own, confirmed: ran.spec.origin?.by === 'user', shared: false, items: null }, division: chained ? own : '', partial: Boolean(chained), modeRoles };
+      if (!isId(delivery)) return { intent: chained ?? { text: own, confirmed: start === 'user', shared: false, items: null }, division: chained ? own : '', partial: Boolean(chained), modeRoles };
       const parent = await read(delivery), published = publishedIntent(parent);
       if (!published) throw new Error(`读不到交付 ${delivery} 的意图`);
       // 交付自己属于多棒意图时，发起它的文字（没写就是「写需求」卡上补的）也是分工。

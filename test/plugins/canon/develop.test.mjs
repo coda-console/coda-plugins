@@ -16,7 +16,7 @@ const hook = (id, over = {}) => ({ id, name: `流程 ${id}`, default: false, ...
 
 // guard 是目标分支上加入 approval 的检查：默认一条、没有理由；给函数就由它决定这一批有哪些子运行。
 function setup(t, { answers = [], policy = false, joiners = [], runs, guard, ...over } = {}) {
-  const w = world(t, { answers, runs: { [RUN]: { found: true, id: RUN, local: true, project: 'p-app', plugin: 'canon', workflow: 'develop', state: 'running', spec: { origin: { by: 'user', session: 'thread-1' } }, status: {} }, ...runs }, ...over }), repo = repository(w);
+  const w = world(t, { answers, runs: { [RUN]: { found: true, id: RUN, local: true, project: 'p-app', plugin: 'canon', workflow: 'develop', state: 'running', spec: { origin: { by: 'agent', session: 'thread-1' } }, status: {} }, ...runs }, ...over }), repo = repository(w);
   if (policy) w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
   const branch = `canon/${RUN}`, ran = [];
   let n = 0;
@@ -125,13 +125,24 @@ test('返工的窄复核只必答没做到的：没重新回答的条目保留�
   assert.match(g.w.read().prompts[1].prompt, /items 缺第 2 条/);
 });
 
-test('不是机主本人开工的意图：核验者与批准卡都写明还没确认过，策略有效、全做到也不自动签署', async t => {
+test('Agent 提议、机主点开工的就是机主确认过的意图：核验者、批准卡与 PR 正文都不写没确认过，策略有效、全做到就自动签署', async t => {
+  // 默认的运行记录就是开工卡的样子：origin.by 是 agent，开工来历是 user。
+  const auto = setup(t, { policy: true, answers: [block()] }), carded = setup(t, { answers: [block()] });
+  const signed = await auto.go({ approve: [{ choice: 'stop' }] }), stopped = await carded.go({ approve: [{ choice: 'stop' }] });
+  assert.deepEqual([signed.end, signed.times('approve'), auto.merges()], ['done', 0, 1]);
+  assert.equal(stopped.times('approve'), 1);
+  for (const text of [auto.w.read().prompts[0].prompt, auto.pr().body, stopped.cards('approve')[0].text, carded.pr().body]) assert.doesNotMatch(text, /还没确认过|没经你确认/);
+});
+
+test('不是机主本人开工的意图：核验者、批准卡与 PR 正文都写明还没确认过，策略有效、全做到也不自动签署；运行记录记成用户发起也不算', async t => {
   const f = setup(t, { policy: true, answers: [block()] });
-  f.w.change(now => { now.runs[RUN].spec.origin.by = 'agent'; });
+  f.w.env.CODA_RUN_START = 'other';
+  f.w.change(now => { now.runs[RUN].spec.origin.by = 'user'; });
   const result = await f.go({ approve: [{ choice: 'stop' }] });
-  assert.equal(result.times('approve'), 1);
+  assert.deepEqual([result.times('approve'), f.merges()], [1, 0]);
   assert.match(f.w.read().prompts[0].prompt, /## 意图\n\n这份意图是 Agent 写的，机主还没确认过/);
-  assert.match(result.cards('approve')[0].text, /^这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*没有自动签署：意图还没经你确认/);
+  assert.match(result.cards('approve')[0].text, /^这份意图是 Agent 写的，你还没确认过。批准合并就算你同意它。\n\n1 条都做到了。[\s\S]*不是你本人开工的/);
+  assert.match(f.pr().body, /这份意图是 Agent 写的，你还没确认过/);
 });
 
 test('不改反例：理由必填，不再复核，直奔门禁；理由在批准卡最上面，机主可以暂不合并', async t => {
@@ -291,7 +302,7 @@ test('目标分支保护检查：以目标分支的提交运行、带待验提�
 
 // 交付公开的意图：「准备交付」输出代际与意图，之后哪一步改过就再写一份。
 const publishing = (intent, ...later) => ({ jobs: [{ job: 'init', finishedAt: '2026-01-01T00:00:00.000Z', outputs: { v: '3', intent: JSON.stringify(intent) } }, ...later.map(([job, intent], i) => ({ job, finishedAt: `2026-01-01T00:0${i + 1}:00.000Z`, outputs: { intent: JSON.stringify(intent) } }))] });
-const delivering = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { inputs: { intent: '' }, origin: { by: 'user', session: 'root' } }, status: publishing({ text: '五种型号都要支持', confirmed: true, items: [{ id: 1, text: '五种型号都要支持' }] }) }, MEMBER = `canon/${DELIVERY}`;
+const delivering = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: { inputs: { intent: '' }, origin: { by: 'agent', session: 'root' } }, status: publishing({ text: '五种型号都要支持', confirmed: true, items: [{ id: 1, text: '五种型号都要支持' }] }) }, MEMBER = `canon/${DELIVERY}`;
 // 多棒意图：会话与运行的记录写在世界里，真跑只读桥核实。
 const INTENT = 'intent-1';
 const intentRun = (over = {}, status = {}) => ({ id: INTENT, local: true, project: 'p-app', plugin: 'canon', workflow: 'intent', state: 'succeeded', found: true,
@@ -778,7 +789,7 @@ test('核验者取会话链上 /canon 模式的「调研／核验」角色，没
 test('交付开工时没写意图、在「写需求」卡上补的：成员照样逐条核验，写明机主还没确认过；发起时写了的以那段为准', async t => {
   // 交付真走一遍，它各步的输出就是只读桥要读的记录。
   const promptOf = async (message, note) => {
-    const parent = world(t, { runs: { [RUN]: { found: true, id: RUN, project: 'p-env', spec: { origin: { by: 'user', session: 'root' } } } } });
+    const parent = world(t, { runs: { [RUN]: { found: true, id: RUN, project: 'p-env', spec: { origin: { by: 'agent', session: 'root' } } } } });
     const { context } = await walk(parent, 'deliver', { message, answers: { brief: [{ choice: 'start', note }], collect: [{ choice: 'stop' }] }, actions: { 'session-environment-changes': () => { throw new Error('没有本机会话'); } } });
     const f = setup(t, { answers: [block()], requirements: { [DELIVERY]: message }, runs: { [DELIVERY]: { ...delivering, status: { jobs: ['brief-result', 'init'].map(job => ({ job, outputs: Object.fromEntries(Object.entries(context[job]).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)])) })) } } } });
     await f.go({ report: [() => { f.repo.commit('改动', f.branch); return { choice: 'done', note: REPORT }; }] }, { inputs: { title: '五种型号', delivery: DELIVERY }, message: '只做 app 里的五种型号' });
