@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
-import { LiveHub } from '../../../plugins/token-board/lib/live-hub.mjs';
+import { LiveHub, MAX_FRIEND_SOURCES } from '../../../plugins/token-board/lib/live-hub.mjs';
 import { applyFrame, sourceKey } from '../../../plugins/token-board/lib/live-source.mjs';
 import { A, B, C } from './boards.mjs';
 
@@ -157,5 +157,26 @@ test('断了：那一份来源没了，5 秒后重开，期间别的照常；后
   assert.equal(view.of(A, 'b'), undefined);
   await until(() => view.total() === 21, `只到了 ${view.total()}`);
   assert.ok(Date.now() - at >= 5000, '没到 5 秒就重开了');
+});
+
+test('一位好友最多给 32 份来源：满了还能更新已有的，再多一份就断开、全丢掉，5 秒后重试；别的来源照常', async t => {
+  const { a, f } = setup(t);
+  a.snapshot = { buckets: [cell(100)], sessions: [] };
+  let feed, opened = 0;
+  f.hub.serve = (scope, signal) => { opened++; return new Response(new ReadableStream({ start(controller) {
+    feed = (id, over) => controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: 'source', own: true, author: B, sourceId: `s${id}`, body: view.of(A, 'a').body, running: {}, ...over })}\n`));
+  } })); };
+  const view = watch(t, a), theirs = () => [...a.hub.sources.values()].filter(({ source }) => !source.own).length;
+  await until(() => feed && view.of(A, 'a'));
+  for (let i = 0; i < MAX_FRIEND_SOURCES; i++) feed(i);
+  await until(() => theirs() === 32, `只有 ${theirs()} 份`);
+  feed(0, { running: { opus: 1 } });
+  await until(() => view.of(B, 's0')?.running.opus === 1, '满了以后，已有的那份不更新了');
+  const at = Date.now();
+  feed(32);
+  await until(() => theirs() === 0, '超了还留着');
+  await until(() => view.total() === 100, `还剩 ${view.total()}`);
+  await until(() => opened === 2, '没有重试');
+  assert.ok(Date.now() - at >= 4900, '没退避就重开了');
 });
 });

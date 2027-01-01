@@ -13,6 +13,7 @@ export const RETRY_FIRST_MS = 5_000, RETRY_MAX_MS = 60_000;
 export const CHECK_MS = 60_000;         // 有人看时，每隔这么久重看一遍有哪些机器与好友
 const HEARTBEAT_MS = 25_000;
 const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024, MAX_FRAME_BYTES = 256 * 1024;
+export const MAX_FRIEND_SOURCES = 32;    // 一位好友最多给这么多份来源（一台机器一份）
 const WINDOW_MS = 48 * 3_600_000;
 const USAGE = { kind: 'coda/usage@1', id: 'local' }, ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const message = e => String(e?.message ?? e).slice(0, 200);
@@ -221,6 +222,7 @@ export class LiveHub {
         await this.#read(link, await this.coda.openStream(ACCORD, 'friend', { suffix, signal }), MAX_FRAME_BYTES, frame => {
           const key = sourceKey({ author, sourceId: frame.sourceId });
           if (frame.type === 'gone') this.#release(link, held => held === key);
+          else if (frame.type === 'source' && !this.sources.has(key) && [...this.sources.values()].filter(held => held.link === link).length >= MAX_FRIEND_SOURCES) throw new Error(`好友给的来源超过 ${MAX_FRIEND_SOURCES} 份`);
           else if (frame.type === 'source') this.#put(link, friendSource(this.sources.get(key)?.source, frame, { author, maxBytes: MAX_FRAME_BYTES }));
         });
         return;
