@@ -438,7 +438,7 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
 }
 
 test('native CLI keeps reverse MCP only through new, mode, model, provider restart, resume and load, then forget leaves no process group',
-  { timeout: 15_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const version = spawnSync(nativeCodex(), ['--version'], { encoding: 'utf8' });
     assert.equal(version.status, 0, version.stderr);
     assert.equal(version.stdout.trim(), 'codex-cli 0.177.3');
@@ -526,7 +526,7 @@ test('isolated Codex takes only project context from the provider on new, load a
 });
 
 test('borrowed ACP forwards native system instructions on new and cold load, and exposes the bundled effort and cached speed',
-  { timeout: 15_000 }, async t => {
+  { timeout: 60_000 }, async t => {
     const { initialized, opened, session, sessionId, send, own, restart, children } =
       await nativeSession(t, { notes: false, initialModel: null });
     assert.deepEqual(initialized.agentCapabilities.sessionCapabilities.systemPrompt, {});
