@@ -3,7 +3,7 @@ import { applyFrame, sourceKey } from '../lib/live-source.mjs';
 
 const RETRY_FIRST_MS = 5_000, RETRY_MAX_MS = 60_000;
 
-/** `changed()`：来源变了。返回 `{ sources, want }`：`sources` 是 sourceKey → `{ source, seen, at }`，`seen` 是最后收到它的数据的时刻，`at` 是断开的时刻，还接着是 null；`want(url)` 说现在要看哪条流，不看是 null。 */
+/** `changed()`：来源变了。返回 `{ sources, want }`：`sources` 是 sourceKey → `{ source, seen, at }`，`seen` 是最后收到它的数据的时刻，`at` 是断开的时刻，还接着是 null；断开以后 withLive 会把追上了的目录记录收进 `source.body` 和 `seen`；`want(url)` 说现在要看哪条流，不看是 null。 */
 export function liveSources(changed) {
   const sources = new Map();
   let url = null, ctrl = null;

@@ -129,6 +129,37 @@ test('目录里只有已入账的用量，写得再晚、总数更少也不换�
   await step(46, () => page.streams[2].send(frame));
 });
 
+for (const [how, cut, back] of [
+  ['切走页面再回来', page => page.see(false), page => page.see(true)],
+  ['直接断开', page => page.streams[0].end(), page => { page.see(false); page.see(true); }],
+]) test(`今天榜，${how}：目录里昨天多了、今天还缺没入账的那点，不换，今日总数不掉`, async t => {
+  const list = entries(), { page, rows, settle, feed } = await open(t, list), yesterday = input => bucket(DAY - 1000, input);
+  const frame = source('x', A, [yesterday(100), ...mac, bucket(NOW - 1000, 40)], { opus: 1 });
+  const rewritten = list.filter(({ spec }) => spec.record === 'usage' && spec.sourceId === 'x' && spec.kind === 'coda/token-today')
+    .map(entry => ({ ...entry, version: NOW + 10_000, spec: { ...entry.spec, body: buildTodayBody([yesterday(150), ...mac], { now: NOW }) } }));
+  const step = async (seconds, act) => { mock.timers.setTime(NOW + seconds * 1000); act(); await settle(); has(rows()[0], '1,340'); };
+  await step(5, () => page.streams[0].send(frame));
+  await step(10, () => feed(rewritten));
+  await step(20, () => cut(page));
+  await step(25, () => back(page));
+  await step(30, () => page.streams[1].send(frame));
+});
+
+for (const [what, input, shown] of [['一样多', 40, '1,340'], ['更多', 100, '1,400']]) test(`断开后目录追上了（${what}）就收下：过半点、目录还没重写也不掉；再来一份少了一格的不换；重连换回实时的`, async t => {
+  const list = entries(), { page, rows, settle, feed } = await open(t, list), live = more => source('x', A, [...mac, bucket(NOW - 1000, more)], { opus: 1 });
+  const directory = (buckets, minutes) => feed(list.filter(({ spec }) => spec.record === 'usage' && spec.sourceId === 'x' && spec.kind === 'coda/token-today')
+    .map(entry => ({ ...entry, version: NOW + minutes * 60_000, spec: { ...entry.spec, body: buildTodayBody(buckets, { now: NOW + minutes * 60_000 }) } })));
+  const step = async (minutes, act, total) => { mock.timers.setTime(NOW + minutes * 60_000); act(); await settle(); has(rows()[0], total); };
+  await step(25, () => page.streams[0].send(live(40)), '1,340');
+  await step(26, () => page.streams[0].end(), '1,340');
+  await step(27, () => directory([...mac, bucket(NOW - 1000, input)], 27), shown);
+  await step(31, () => feed([list.at(-1)]), shown);
+  await step(32, () => directory([bucket(DAY + 1000, 5000), bucket(NOW - 1000, input - 1)], 32), shown);
+  await step(33, () => { page.see(false); page.see(true); }, shown);
+  await step(34, () => page.streams[1].send(live(200)), '1,500');
+  has(rows()[0], '1 个在跑');
+});
+
 test('这台还没升级、没有这条流：照目录里的画，不报错', async t => {
   const { page, rows, settle } = await open(t);
   const before = rows();
@@ -189,22 +220,54 @@ test('断开以后曲线终点、更新时刻取最后收到数据与目录写�
   }
 });
 
-test('断开以后目录里的追上了就换：写得不早于最后收到数据、总数不更少，窗口滑掉的那格不算；好友撤回立刻算数', () => {
+test('断开以后目录里的追上了就换：写得不早于最后收到数据、每一格都不少，窗口滑掉的那格不算；好友撤回立刻算数', () => {
   const at = minutes => NOW + minutes * 60_000, curve = (buckets, now = at(12)) => buildTodayBody(buckets, { now });
   for (const [who, sourceId, author, rows, listed] of [['本机', 'x', A, mac, 1300], ['好友', 'phone', B, phone, 50]]) {
     // 手里的那份最老的一格正卡在它的窗口起点上，目录过半小时再写就没有这一格了。
     const got = [...rows, bucket(NOW + SLOT - 48 * 3_600_000, 500), bucket(at(11), 40)];
-    const read = (written, body, now = at(29)) => {
-      const live = new Map([held(source(sourceId, author, got, {}, { now: at(12) }), at(28), at(12))]);
+    // 手里是 kept、目录里那条在 written 时写成 body：合出来的榜，和手里那份成了什么：换了（收下目录那条和它的时刻）、留着（原样）、删了。
+    const merged = (written, body, now = at(29), kept = got) => {
+      const live = new Map([held(source(sourceId, author, kept, {}, { now: at(12) }), at(28), at(12))]);
       const list = entries().map(entry => (entry.spec.kind === 'coda/token-today' && (entry.spec.sourceId ?? entry.spec.id) === sourceId
         ? { ...entry, version: written, spec: { ...entry.spec, version: written, body } } : entry));
-      return [totalsOf(boardAt(list, live, now))[author] ?? 0, live.size ? '留着' : '换了'];
+      const [before] = live.values(), mine = before.source.body, made = boardAt(list, live, now), [after] = live.values();
+      const state = !after ? '删了' : after.source.body === body && after.seen === written ? '换了' : after.source.body === mine && after.seen === at(12) ? '留着' : '别的';
+      return [made, state];
     };
+    const read = (...args) => { const [made, state] = merged(...args); return [totalsOf(made)[author] ?? 0, state]; };
     assert.deepEqual(read(at(12), curve(got)), [listed + 40, '换了'], `${who}：一样多`);
     assert.deepEqual(read(at(13), curve([...got, bucket(at(12), 1)])), [listed + 41, '换了'], `${who}：更多`);
     assert.deepEqual(read(at(12) - 1, curve(got)), [listed + 40, '留着'], `${who}：一样多但写得早`);
     assert.deepEqual(read(at(31), curve(got, at(31)), at(31)), [listed + 40, '换了'], `${who}：窗口滑过一格`);
-    if (author === B) assert.deepEqual(read(at(13), withdrawnBody('coda/token-today')), [0, '换了'], '撤回');
+    if (author === B) assert.deepEqual(read(at(13), withdrawnBody('coda/token-today')), [0, '删了'], '撤回');
+
+    // 逐格比：总数够了不算，每一格都不少才换。
+    const more = (input, over = {}, when = at(11)) => ({ ...bucket(when, input), ...over }), short = got.slice(0, -1);
+    assert.deepEqual(read(at(13), curve([...short, more(100, {}, DAY - 1000)])), [listed + 40, '留着'], `${who}：昨天多了、今天少了`);
+    const [made, still] = merged(at(13), curve([...short, more(1000, { model: 'gpt-5' })]));
+    const models = queryCube(made.cube, { filters: [{ dim: 'person', value: author }], groupBy: 'model' }).rows.map(row => [row.key, row.totalTokens]);
+    assert.deepEqual([models, still], [[['opus', listed + 40]], '留着'], `${who}：同一格里别的型号多了、在跑的型号少了`);
+    assert.deepEqual(read(at(13), curve([...short, more(1000, { agent: 'codex' })])), [listed + 40, '留着'], `${who}：别的 Agent 多了、这个 Agent 少了`);
+    assert.deepEqual(read(at(13), curve([...got, more(0, { cacheRead: 1000 })]), at(29), [...got, more(0, { output: 7 })]), [listed + 47, '留着'], `${who}：总数更多、输出更少`);
+    assert.deepEqual(read(at(13), curve([...short, more(1000, { turns: 0 })])), [listed + 40, '留着'], `${who}：Token 更多、回合更少`);
+    assert.deepEqual(read(at(31), curve([...short, bucket(at(31), 40)], at(31)), at(31)), [listed + 40, '留着'], `${who}：同一笔记到了下一格`);
+    const renamed = got.map(one => ({ ...one, model: null, asked: 'opus' }));
+    assert.deepEqual(read(at(13), curve([...renamed, more(9, { model: 'gpt-5' }), more(100, {}, DAY - 1000)])), [listed + 149, '换了'], `${who}：每格都不少（写法变了、页面上还是同一个型号），另有几格更多`);
+    // 「请求来源」是另一行：同一个型号经别的接口、用别的名字问的，补不上这一行。
+    for (const [how, from] of [['接口', { asked: 'opus', service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555' }], ['名字', { asked: 'opus-free' }]]) {
+      assert.deepEqual(read(at(13), curve([...short, more(1000, { model: null, ...from })])), [listed + 40, '留着'], `${who}：别的请求来源多了（${how}不同）`);
+    }
+    // 刚过半点，目录那条还没重写：收下的照样算到此刻。
+    assert.deepEqual(read(at(13), curve(got), at(31)), [listed + 40, '换了'], `${who}：过了半点`);
+    if (author !== B) continue;
+    // 两份镜像只看写得晚的那份：早写的那份追上了、或是撤回，都不算。
+    const newer = mirrorToday(Y, B, 'phone', phone, at(14), at(14));
+    for (const body of [curve(got), withdrawnBody('coda/token-today')]) {
+      const live = new Map([held(source('phone', B, got, {}, { now: at(12) }), at(28), at(12))]);
+      const older = { ...newer, id: 'older', spec: { ...newer.spec, version: at(13), body } }, [one] = live.values(), mine = one.source.body;
+      const made = boardAt([...entries().filter(({ spec }) => spec.author !== B), older, newer], live, at(29));
+      assert.deepEqual([totalsOf(made)[B], [...live.values()][0]?.source.body === mine], [90, true], '早写的那份镜像');
+    }
   }
 });
 
@@ -233,4 +296,9 @@ test('在跑、但前一格也没有用量：只管最后这一格，更早的�
 test('自己别的机器还没有用量记录：先不算它的实时，免得同一份用量换来源时算两遍', () => {
   const live = new Map([held(source('new', A, mac, { opus: 1 }))]);
   assert.equal(totalsOf(boardAt(entries(), live, NOW))[A], 1300);
+});
+
+test('好友还没发布过的机器只有实时：接着、短断线都算它', () => {
+  const list = entries().filter(({ spec }) => spec.author !== B);
+  for (const at of [null, NOW]) assert.equal(totalsOf(boardAt(list, new Map([held(source('phone', B, phone, {}), at)]), NOW + 1000))[B], 50, `断开于 ${at}`);
 });

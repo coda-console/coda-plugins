@@ -27,6 +27,8 @@ const withdrawn = once(spec => !Object.keys(spec.body).length || isWithdrawn(spe
 // 一台设备的稳定标识：目录条目的持有方，没有取来源 ID，再没有取展示名。
 const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
 const tokensOf = row => row.input + row.output + row.cacheRead + row.cacheWrite;
+// 页面「请求来源」按它和接口种类分行。
+const askedOf = row => row.asked ?? row.model ?? row.served ?? null;
 // 对账格：同一提供方、同一人、同一模型身份（不含本机的同型号映射，回执里没有它；服务键两边都过 serviceKey）、同一 30 分钟槽。
 const cellOf = (provider, person, row) => keyOf(provider, person, serviceKey(row.api), row.asked ?? null, row.served ?? null, row.model ?? null, row.start);
 // 每个按应用分的汇总并成一份（多台设备的同一应用相加）。
@@ -119,35 +121,46 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
 // 实时的记录体算到此刻为止：钟过了半点、新窗口的那一份还没到，也不当它没更新到现在。
 const upTo = (body, now) => ({ ...body, windowEnd: Math.max(body.windowEnd, (Math.floor(now / body.slotMs) + 1) * body.slotMs) });
 const LEFT_MS = 10 * 60_000;   // 断开这么久以后不再用实时的那份
-// 目录里的这条（写于 `written`）能不能换掉断开后手里的记录体 `body`：目录只记已入账的，写得不比最后收到数据早、总数也不比手里少才算追上了；撤回立刻算数。
-// 总数只比两边都有的时段：窗口滑过一格，目录里会少掉最老的那格。
+// 目录里的这条（写于 `written`）追上断开后手里的记录体 `body` 没有：目录只记已入账的，写得不比 `seen` 早、手里的每一格它都不少才算；撤回立刻算数。
+// 一格是一个槽、Agent、型号名、请求来源的一项计数：只比总数，别处多出来的会盖住还没入账的那点。两份里整份挑一份，不逐格拼：同一笔换了槽或写法会算两遍。
+// 只比两边都有的时段：窗口滑过一格，目录里会少掉最老的那格。
 function caughtUp(spec, written, body, seen) {
   if (written < seen) return false;
   if (withdrawn(spec)) return true;
   const listed = readTodayRecord(spec), kept = readTodayRecord({ id: spec.id, body });
   if (!listed || !kept) return false;
-  const from = Math.max(listed.windowStart, kept.windowStart);
-  const total = ({ slots }) => slots.filter(({ start }) => start >= from).flatMap(({ rows }) => rows).reduce((sum, row) => sum + tokensOf(row), 0);
-  return total(listed) >= total(kept);
+  const from = Math.max(listed.windowStart, kept.windowStart), over = new Map();   // 格 → 手里比目录多出的
+  for (const [sign, { slots }] of [[1, kept], [-1, listed]]) for (const { start, rows } of slots) if (start >= from) for (const row of rows) for (const field of FIELDS) {
+    const cell = keyOf(start, row.agent, modelName(row), row.api, askedOf(row), field);
+    over.set(cell, (over.get(cell) ?? 0) + sign * row[field]);
+  }
+  return [...over.values()].every(extra => extra <= 0);
 }
 /**
- * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成实时的那份，版本是此刻；断开了的是最后有它消息的时刻：`seen`（最后收到它的数据）与目录里那条写下的时刻中较晚的。
- * 断开了的，目录里那条追上了（caughtUp）、或断开（`at`）超过 10 分钟（不看目录里的是什么），就用目录的，这份不再要（从 `live` 删掉）。
- * 还接着的条目带 `running`（`{ 型号名: 几个在跑 }`）。自己的机器按来源 ID 认，目录里还没有它的用量记录就先不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
+ * 实时的来源（view/live.mjs 的 `sources`）换进目录条目：同一台的 48 小时曲线换成手里这份，算到此刻。目录里那条指写下时刻最晚的一份，页面用的就是它。
+ * 版本：还接着的是此刻，另带 `running`（`{ 型号名: 几个在跑 }`）；断开了的是 `seen` 与目录那条写下时刻中较晚的。
+ * 断开了的，目录那条追上了（caughtUp）就把它的记录体和写下时刻收进手里（改 `live`）；它撤回了，或断开（`at`）超过 10 分钟，从 `live` 删掉、用目录的。
+ * 自己的机器按来源 ID 认，目录里没有记录就不算；好友的按（作者, 来源 ID）认，目录里没有就加上。
  */
 export function withLive(entries, live, now) {
   if (!live.size) return entries;
   const idOf = ({ record, kind, sourceId, author, id }) => (kind !== TODAY_CURVE_KIND ? null : record === 'usage' ? sourceId : record === 'mirror' ? sourceKey({ author, sourceId: id }) : null);
   const listed = Map.groupBy(entries.filter(({ spec }) => spec && idOf(spec)), ({ spec }) => idOf(spec)), swapped = new Map(), added = [];
-  for (const [key, { source: { own, author, sourceId, body, running }, seen, at }] of live) {
+  for (const [key, one] of live) {
+    const { source: { own, author, sourceId, running }, at } = one;
     const held = listed.get(own ? sourceId : key) ?? [], writtenAt = entry => Number(own ? entry.version : entry.spec.version);
-    if (at !== null && (now - at > LEFT_MS || held.some(entry => caughtUp(entry.spec, writtenAt(entry), body, seen)))) { live.delete(key); continue; }
-    if (own && !held.length) continue;
-    const version = at === null ? now : Math.max(seen, ...held.map(writtenAt));
-    const spec = own ? held[0].spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
-    const entry = { ...held[0], version, spec: { ...spec, body: upTo(body, now) }, ...(at === null && { running }) };
-    for (const one of held) swapped.set(one, null);
-    if (held.length) swapped.set(held[0], entry); else added.push(entry);
+    const latest = held.toSorted((a, b) => writtenAt(b) - writtenAt(a))[0];
+    if (at !== null) {
+      const caught = latest && latest.spec.body !== one.source.body && caughtUp(latest.spec, writtenAt(latest), one.source.body, one.seen);
+      if (now - at > LEFT_MS || (caught && withdrawn(latest.spec))) { live.delete(key); continue; }
+      if (caught) Object.assign(one, { source: { ...one.source, body: latest.spec.body }, seen: writtenAt(latest) });
+    }
+    if (own && !latest) continue;
+    const version = at === null ? now : Math.max(one.seen, latest ? writtenAt(latest) : 0);
+    const spec = own ? latest.spec : { record: 'mirror', author, kind: TODAY_CURVE_KIND, id: sourceId, version };
+    const entry = { ...latest, version, spec: { ...spec, body: upTo(one.source.body, now) }, ...(at === null && { running }) };
+    for (const other of held) swapped.set(other, null);
+    if (latest) swapped.set(latest, entry); else added.push(entry);
   }
   return [...entries.flatMap(entry => { const swap = swapped.get(entry); return swap === undefined ? [entry] : swap ? [swap] : []; }), ...added];
 }
@@ -254,7 +267,7 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     if (model === 'unknown' && !(input || output || cacheRead || cacheWrite)) return;
     facts.push({ person, model, machine, agent: app === undefined ? row.agent ?? '' : app && (pluginNames.get(app) ?? app),
       bucket: trend.indexOf(row.start), input, output, cacheRead, cacheWrite, turns,
-      asked: row.asked ?? row.model ?? row.served ?? null, api: row.api ?? null });
+      asked: askedOf(row), api: row.api ?? null });
   }
   for (const { id, machine, group } of machines) {
     for (const { spec } of group) if (selves.has(spec.author)) devicesBySource.set(keyOf(spec.author, spec.sourceId), id);
