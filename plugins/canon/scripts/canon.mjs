@@ -14,8 +14,9 @@ const ledger = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 const save = (values = {}) => saveAtomic(path, Object.assign(ledger, values));
 const answer = json('ANSWER', {}), note = String(answer.note ?? '').trim(), results = json('RESULTS', []);
 
-// 出问题只有这一条路：记下原因，回到「交上改动」。news 是核验者还没听说的事，它下次接着看时一并告诉它。
+// 出问题只有这一条路：记下原因，回到「交上改动」。退回过，批准就作废：合并只紧跟在机主点批准之后。news 是核验者还没听说的事，它下次接着看时一并告诉它。
 function back(why) {
+  for (const pr of ledger.prs) delete pr.approved;
   save({ back: why, news: ledger.news.at(-1) === why ? ledger.news : [...ledger.news, why] });
   outputs({ route: 'back' });
 }
@@ -74,7 +75,7 @@ function receive(link) {
 // 记成已合并。settled 由「收尾」写：在那之前中断，重跑照样列出它要同步、要跑的流程。
 function landed(pr, live) {
   ledger.merged.push({ ...pr, commit: live.mergeCommit.oid });
-  save({ started: ledger.started.filter(other => other.url !== pr.url) });
+  save({ started: ledger.started.filter(other => !same(other.url, pr.url)) });
 }
 // 合一个，返回没合成的原因，合成了（含中断前已经合成的）是空串。先看 GitHub 现状；先落盘「发起过」再发起，重跑凭它认出自己合的，不会合第二次。
 function mergeOne(pr) {
@@ -84,7 +85,8 @@ function mergeOne(pr) {
   if (live.state === 'OPEN' && !queued(live)) {
     const drift = [...prDrift(live, pr), live.mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean);
     if (drift.length) return `和核验过的不一样了：${drift.join('；')}`;
-    if (!mine()) save({ started: [...ledger.started.filter(other => other.url !== pr.url), pr] });
+    // 以前发起过的也换成这一次的：勾了哪些流程，以最近一次批准为准。
+    save({ started: [...ledger.started.filter(other => !same(other.url, pr.url)), pr] });
     const done = spawnSync('gh', ['pr', 'merge', String(pr.number), '--repo', pr.repo, `--${pr.method}`, '--match-head-commit', pr.head], { encoding: 'utf8', env: ownEnv() });
     process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
     said = (done.stderr || done.stdout || '').trim().split('\n').at(-1);
@@ -149,7 +151,7 @@ const actions = {
   tip() {
     outputs({ tip: viewPr(env.URL).baseTip });
   },
-  // 检查看这一批的每个 PR，几份结果的次序就是 ledger.prs 的；变没变、要机主批什么只看要合的。
+  // 检查看这一批的每个 PR，几份结果的次序就是 ledger.prs 的；变没变只看要合的。
   gated() {
     const broken = ledger.prs.flatMap((pr, i) => {
       if (results[i]?.passed === true) return [];
@@ -160,7 +162,7 @@ const actions = {
     const prs = chosen(), live = prs.map(pr => viewPr(pr.url));
     const moved = prs.flatMap((pr, i) => [live[i].state !== 'OPEN' && '没有开着', ...prDrift(live[i], pr), live[i].mergeable === 'CONFLICTING' && `和 ${pr.base} 有冲突`].filter(Boolean).map(why => `- ${nameOf(pr)}：${why}`));
     if (moved.length) return back(`PR 和核验过的不一样了：\n${moved.join('\n')}`);
-    for (const pr of prs) pr.needs = needsOf(pr, ledger.prs.indexOf(pr));
+    ledger.prs.forEach((pr, i) => { pr.needs = needsOf(pr, i); });
     save();
     outputs({ route: 'offers' });
   },
@@ -173,7 +175,7 @@ const actions = {
       ledger.retry && `**上次没有批成：${ledger.retry}**`, !ledger.intent.confirmed && '**这份意图是 Agent 写的，还没经你确认。**',
       `### 核验者怎么说\n${closeFences(say)}\n\n核验者：${ledger.who}${done ? '' : '。它认为合完这些，意图还没有做完，之后会接着做'}`,
       `### 要合并的，按这个顺序\n${prs.map((pr, i) => `${i + 1}. ${pr.url}\n   合进 ${pr.base}，提交 ${short(pr.head)}，方式 ${pr.method}`).join('\n')}`,
-      ...prs.map((pr, i) => { const text = decisionsText(pr.needs); return text && `**[${i + 1}] ${pr.repo}**\n\n${text}`; }),
+      ...ledger.prs.map(pr => { const text = decisionsText(pr.needs); return text && `**${pr.repo}#${pr.number}**${prs.includes(pr) ? '' : '（这次不合）'}\n\n${text}`; }),
       unlisted.length && `没列出来合并后的流程：${unlisted.join('、')}。这次不跑，要跑就合并后另外发起。`,
       left && `合并后的流程只列出前 ${PAGE} 项，还有 ${left} 项没列，要跑就合并后另外发起。`, mergedText(), detailsBlock('意图原文', ledger.intent.text)]) });
   },
@@ -202,18 +204,20 @@ const actions = {
     settle();
     const { title, merged, stop } = ledger, verdict = ledger.verdict ?? { merge: [], done: false, say: '还没有看过这一批。' }, failed = failedHooks(merged);
     const left = verdict.merge.filter(url => !mergedOf(url)), said = failed.length && `没成功的合并后流程：\n${failed.map(({ repo, workflow, reason }) => `- ${repo} 的 ${workflow}：${reason}`).join('\n')}`;
-    if (stop || left.length) return back(section([stop ? `合并停下了：${stop}。后面的没有合。` : `还有核验者说要合的没有合：${left.join('、')}。`, said]));
+    if (stop || left.length) return back(section([stop ? `合并停下了：${stop}。后面的没有合，要重新交上、重新批准。` : `还有核验者说要合的没有合：${left.join('、')}。要重新交上、重新批准。`, said]));
     if (!verdict.done) return back(section([`这一批已经合并，意图还没有做完。核验者说：\n\n${verdict.say}`, said]));
     const waiting = ledger.started.flatMap(stillComing);
-    if (waiting.length) return back(section([`这些 PR 发起过合并，还没收尾，现在不能结束：\n${waiting.join('\n')}\n合上以后，再交一次同一个链接。`, said]));
+    if (waiting.length) return back(section([`这些 PR 发起过合并，还没收尾，现在不能结束：\n${waiting.join('\n')}`, said]));
     const result = { v: 1, title, prs: merged.map(({ url, repo, base, head, commit }) => ({ url, repo, base, head, commit })), failed, summary: section([mergedText(), said]) };
     outputs({ route: 'done', result: JSON.stringify(result) });
   },
 };
-// 发起过合并、没记成已合并的 PR：已经合上或还在等着合的写成一行，别的（关掉了、移出队列、提交换了）不会再算在这次运行里。
+// 发起过合并的 PR，要么合上、要么关掉，流程才结束：还差一步的写成一行，说明怎么办。关掉了、合上的不是核验过的提交，不挡。
 function stillComing(pr) {
-  const live = viewPr(pr.url), state = live.state === 'MERGED' ? '已经合上了' : queued(live) && '还在合并队列里，或开了自动合并';
-  return state && !prDrift(live, pr).length ? `- ${nameOf(pr)}：${state}` : [];
+  const live = viewPr(pr.url), line = text => `- ${nameOf(pr)}：${text}`;
+  if (live.state === 'MERGED') return mergedDrift(live, pr).length ? [] : line('已经合上了，再交一次它的链接');
+  if (live.state !== 'OPEN') return [];
+  return line(queued(live) ? '还在合并队列里，或开了自动合并：等它合上，再交一次它的链接' : '没有合上，也不在合并队列里：要合就再交它的链接，不要了就关掉它');
 }
 // 第一次进来：定下意图，建台账。
 function begin() {

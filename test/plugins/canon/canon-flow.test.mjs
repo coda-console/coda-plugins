@@ -150,8 +150,16 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
     f.w.env.CODA_RUN_START = 'agent';
     f.broken = (hook, name) => hook === 'approval' && name === 'web' ? '启动不了' : '';
     const result = await f.go({ submit: [hand('api', 'web')], approve: [yes] }), [card] = result.cards('approve');
-    assert.match(card.text, /还没经你确认[\s\S]*\*\*\[1\] github.com\/acme\/api\*\*[\s\S]*改了登录授权[\s\S]*\*\*\[2\] github.com\/acme\/web\*\*[\s\S]*保护检查（approval）没有成功：启动不了/);
+    assert.match(card.text, /还没经你确认[\s\S]*\*\*github.com\/acme\/api#1\*\*\n[\s\S]*改了登录授权[\s\S]*\*\*github.com\/acme\/web#1\*\*\n[\s\S]*保护检查（approval）没有成功：启动不了/);
     assert.deepEqual([result.end, result.times('submit')], ['done', 1]);
+  });
+
+  test('保护检查的结果，这一批的每个 PR 都写在批准卡上，不合的注明；没有理由的不写', async t => {
+    const f = setup(t, { prs: { doc: sha('d'), web: sha('c'), api: sha('a') }, guard: { api: '改了登录授权', web: '改了发布脚本' }, answers: [pass(['api'])] });
+    const result = await f.go({ submit: [hand('doc', 'web', 'api')], approve: [yes] }), { text } = result.cards('approve')[0];
+    assert.match(text, /\*\*github.com\/acme\/web#1\*\*（这次不合）\n\n### 须你批准的改动\n- 「改了发布脚本」\n\n\*\*github.com\/acme\/api#1\*\*\n\n### 须你批准的改动\n- 「改了登录授权」/);
+    assert.doesNotMatch(text, /acme\/doc/);
+    assert.deepEqual([result.end, f.merges()], ['done', ['api']]);
   });
 
   test('等 GitHub 检查期间目标分支前进了：保护检查对着前进后的提交跑，两个 PR 各用各的，批准卡不因此写说不清', async t => {
@@ -214,6 +222,17 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
     assert.match(backs(result)[0], /合并停下了：acme\/web 的 \S+ 和核验过的不一样了：和 main 有冲突[\s\S]*### 已经合并的\n- \S+acme\/api\/pull\/1/);
     assert.deepEqual([result.end, f.merges(), f.hooks('merged').length, f.synced.length], ['done', ['api', 'web'], 1, 2]);
     assert.deepEqual(JSON.parse(result.result).prs.map(pr => pr.head), [sha('a'), sha('e')]);
+  });
+
+  test('退回过，批准就作废：冲突没了、提交没变，只重交已合的那个也不会顺手合上另一个；要重新交、重新查、重新批', async t => {
+    const f = setup(t, { prs: { api: sha('a'), web: sha('c') }, answers: [pass(['api', 'web']), pass(['web'])] });
+    let clash = () => { f.edit('web', { mergeable: 'CONFLICTING' }); clash = () => {}; };
+    const again = () => { f.edit('web', { mergeable: 'MERGEABLE', baseTip: sha('9') }); return hand('api'); };
+    const web = () => { assert.deepEqual([f.merges(), f.hooks('premerge').length], [['api'], 2]); return hand('web'); };
+    const result = await f.go({ submit: [hand('api', 'web'), again, web], approve: [yes, () => { assert.deepEqual(f.merges(), ['api']); return yes; }] }, { before: { merge: () => clash() } });
+    assert.match(backs(result)[1], /还有核验者说要合的没有合：\S+web\/pull\/1。要重新交上、重新批准/);
+    assert.deepEqual([result.end, f.merges(), result.times('approve'), f.hooks('premerge').map(({ name }) => name)], ['done', ['api', 'web'], 2, ['api', 'web', 'web']]);
+    assert.deepEqual(f.hooks('approval').at(-1).inputs, { base: sha('9'), head: sha('c') });
   });
 
   test('批准后 PR 又有新提交、改了目标分支或被关掉：不合，退回；GitHub 没合成也退回', async t => {
@@ -287,6 +306,23 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
     assert.deepEqual([g.merges(), g.synced.length], [['api'], 1]);
   });
 
+  test('同一批里前一个进了队列：它合上再交，后一个不接着合，重新交、重新批才合', async t => {
+    const f = setup(t, { merge: 'queue', prs: { api: sha('a'), web: sha('c') }, answers: [pass(['api', 'web']), pass(['web'])] });
+    const landed = () => { f.w.change(now => { now.merge = ''; }); f.edit('api', { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('1e') } }); return hand('api'); };
+    const web = () => { assert.deepEqual([f.merges(), f.synced.length], [['api'], 1]); return hand('web'); };
+    const result = await f.go({ submit: [hand('api', 'web'), landed, web], approve: [yes, yes] });
+    assert.match(backs(result)[1], /还有核验者说要合的没有合：\S+web\/pull\/1。要重新交上/);
+    assert.deepEqual([result.end, f.merges(), result.times('approve'), f.synced.length], ['done', ['api', 'web'], 2, 2]);
+  });
+
+  test('移出队列后同一个提交再交、再批：又排进队列、合上以后，跑的是最近一次批准勾的流程', async t => {
+    const f = setup(t, { merge: 'queue', answers: [pass(['api']), pass(['api'])], joiners: { api: [{ id: 'deploy', name: '部署' }, { id: 'notes', name: '发布说明' }] } });
+    const out = () => { f.edit('api', { mergeQueueEntry: null }); return hand('api'); };
+    const landed = () => { f.edit('api', { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('1e') } }); return hand('api'); };
+    const result = await f.go({ submit: [hand('api'), out, landed], approve: [{ ...yes, options: { o_0_0: true } }, { ...yes, options: { o_0_1: true } }] });
+    assert.deepEqual([result.end, f.merges(), f.hooks('merged').map(({ only }) => only[0])], ['done', ['api', 'api'], ['notes']]);
+  });
+
   test('排着队的 PR 没收尾就不结束：交下一批、快结束时它合上了，也要退回点名，再交它的链接、跑完它的流程才结束', async t => {
     for (const late of [{ state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('1e') } }, {}]) {
       const f = setup(t, { merge: 'queue', prs: { api: sha('a'), web: sha('c') }, answers: [pass(['api']), pass(['web'])], joiners: { api: [{ id: 'deploy', name: '部署' }] } });
@@ -294,19 +330,21 @@ describe('canon（试跑）', { concurrency: 6 }, () => {
       const again = () => { assert.deepEqual(f.hooks('merged'), []); f.edit('api', { state: 'MERGED', mergeQueueEntry: null, mergeCommit: { oid: sha('1e') } }); return hand('api'); };
       let batch = 0;
       const result = await f.go({ submit: [hand('api'), next, again], approve: [{ ...yes, options: { o_0_0: true } }, yes] }, { before: { finish: () => { if (++batch === 2) f.edit('api', late); } } });
-      assert.match(backs(result)[1], late.state ? /现在不能结束：\n- acme\/api 的 \S+：已经合上了\n合上以后，再交一次同一个链接/ : /现在不能结束：\n- acme\/api 的 \S+：还在合并队列里/);
+      assert.match(backs(result)[1], late.state ? /现在不能结束：\n- acme\/api 的 \S+：已经合上了，再交一次它的链接/ : /现在不能结束：\n- acme\/api 的 \S+：还在合并队列里，或开了自动合并：等它合上，再交一次它的链接/);
       assert.deepEqual([result.end, result.times('done'), f.merges(), f.hooks('merged').map(({ name, only }) => [name, only]), f.talks().length], ['done', 1, ['api', 'web'], [['api', ['deploy']]], 2]);
       assert.deepEqual(JSON.parse(result.result).prs.map(pr => pr.url), [url('web'), url('api')]);
     }
   });
 
-  test('发起过合并、后来不要了的 PR 不挡结束：关掉的、移出队列的、换了提交在外面合的；退回等着时才关掉的也走得出去', async t => {
-    for (const gone of [{ state: 'CLOSED', mergeQueueEntry: null }, { mergeQueueEntry: null }, { state: 'MERGED', headRefOid: sha('f'), mergeCommit: { oid: sha('2') } }, null]) {
+  test('发起过合并的 PR 要么合上、要么关掉才结束：移出队列还开着的挡住，不管提交换没换；关掉的、换了提交在外面合的不挡', async t => {
+    const closed = { state: 'CLOSED', mergeQueueEntry: null };
+    for (const [now, why] of [[closed], [{ state: 'MERGED', headRefOid: sha('f'), mergeQueueEntry: null, mergeCommit: { oid: sha('2') } }], [{}, /：还在合并队列里/],
+      ...[{}, { headRefOid: sha('f') }].map(over => [{ ...over, mergeQueueEntry: null }, /：没有合上，也不在合并队列里：要合就再交它的链接，不要了就关掉它/])]) {
       const f = setup(t, { merge: 'queue', prs: { api: sha('a'), web: sha('c') }, answers: [pass(['api']), pass(['web'])] });
-      const next = () => { f.w.change(now => { now.merge = ''; }); if (gone) f.edit('api', gone); return hand('web'); };
-      const drop = () => { f.edit('api', { state: 'CLOSED', mergeQueueEntry: null }); return hand('web'); };
-      const result = await f.go({ submit: [hand('api'), next, ...gone ? [] : [drop]], approve: [yes, yes] });
-      assert.deepEqual([result.end, JSON.parse(result.result).prs.map(pr => pr.url)], ['done', [url('web')]]);
+      const next = () => { f.w.change(state => { state.merge = ''; }); f.edit('api', now); return hand('web'); };
+      const result = await f.go({ submit: [hand('api'), next, ...why ? [() => { f.edit('api', closed); return hand('web'); }] : []], approve: [yes, yes] });
+      if (why) assert.match(backs(result)[1], why);
+      assert.deepEqual([result.end, f.merges(), JSON.parse(result.result).prs.map(pr => pr.url)], ['done', ['api', 'web'], [url('web')]]);
     }
   });
 });
