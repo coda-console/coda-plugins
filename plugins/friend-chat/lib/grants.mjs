@@ -1,4 +1,4 @@
-// Agent 代发好友私信的免确认授权：按 (threadId, recordId) 记在状态目录，换会话、换会话记录、换发件身份或对端公钥都得重新确认。
+// Agent 代发消息的免确认授权：按 (threadId, recordId) 记在状态目录，换会话、换会话记录、换发件身份，或收件人多一人、少一人都得重新确认。
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -12,16 +12,16 @@ const same = (a, b) => a.threadId === b.threadId && a.recordId === b.recordId;
 async function load(stateDir) {
   try {
     const { grants } = JSON.parse(await readFile(fileOf(stateDir), 'utf8'));
-    return grants.filter(one => [one.threadId, one.recordId, one.senderId, one.peerId].every(text => typeof text === 'string') && Number.isFinite(one.grantedAt));
+    return grants.filter(one => [one.threadId, one.recordId, one.senderId, one.recipientIds].every(text => typeof text === 'string') && Number.isFinite(one.grantedAt));
   } catch { return []; }
 }
 
-export async function hasSendGrant(stateDir, { threadId, recordId, senderId, peerId }) {
-  return (await load(stateDir)).some(one => same(one, { threadId, recordId }) && one.senderId === senderId && one.peerId === peerId);
+export async function hasSendGrant(stateDir, { threadId, recordId, senderId, recipientIds }) {
+  return (await load(stateDir)).some(one => same(one, { threadId, recordId }) && one.senderId === senderId && one.recipientIds === recipientIds);
 }
 
-export async function saveSendGrant(stateDir, { threadId, recordId, senderId, peerId, now }) {
-  const grants = [{ threadId, recordId, senderId, peerId, grantedAt: now }, ...(await load(stateDir)).filter(one => !same(one, { threadId, recordId }))];
+export async function saveSendGrant(stateDir, { threadId, recordId, senderId, recipientIds, now }) {
+  const grants = [{ threadId, recordId, senderId, recipientIds, grantedAt: now }, ...(await load(stateDir)).filter(one => !same(one, { threadId, recordId }))];
   grants.sort((a, b) => b.grantedAt - a.grantedAt);
   const tmp = `${fileOf(stateDir)}.${randomUUID()}.tmp`;
   await mkdir(stateDir, { recursive: true, mode: 0o700 });

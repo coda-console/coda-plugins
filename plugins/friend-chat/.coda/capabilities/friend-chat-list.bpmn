@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 查找能列出空间里各台机器上的好友对话（只读元数据，不读私聊正文），供 Agent 在 friend-chat-send 之前确认唯一目标。 -->
+<!-- 查找能列出空间里各台机器上的好友对话（只读元数据，不读消息正文），供 Agent 在 friend-chat-send 之前确认唯一目标。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/friend-chat" id="friend-chat-list-definitions">
   <process id="friend-chat-list" name="查找好友对话" isExecutable="true" coda:inline="true">
     <extensionElements>
-      <coda:input name="query" default="" description="可选：按好友名、公钥尾号、机器名或记录 ID 模糊筛选；不写列出全部" />
+      <coda:input name="query" default="" description="可选：按对话标题、收件人的名字或公钥、机器名、记录 ID 模糊筛选；不写列出全部" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="to-list" sourceRef="start" targetRef="list" />

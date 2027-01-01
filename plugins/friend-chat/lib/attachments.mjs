@@ -1,10 +1,10 @@
-// 本机附件存储，单聊与群聊共用一份。目录 0700、文件 0600：
+// 本机附件存储，各群共用一份。目录 0700、文件 0600：
 // - `<dir>/blobs/<sha256>`：正文，按摘要只存一份；只由校验过的临时文件 rename 进来，写到一半崩溃不会留下坏文件；
 // - `<dir>/index.json`（临时文件 + rename 原子替换）：`{ v: 2, files: { [sha256]: { size, name?, mime?, uses: [{ context, role, term? }] } } }`，
-//   记每份正文被哪些对话用到：context 是单聊会话 ID 或群 ID，role 是 `sent`（我发的）或 `received`（我收的）；
+//   记每份正文被哪些群用到：context 是群 ID，role 是 `sent`（我发的）或 `received`（我收的）；
 // - `<dir>/partial/<sha256>`：没取完的下载，重启后留着续传；
 // - `<dir>/incoming/`：没写完的上传与接管，启动与停止时清空。
-// 只有「我发的」对外供应：单聊看会话 ID，群另须是本人当前任期（term 是登记时的 termHash），所以持有摘要不授予别的对话，退群再重入后旧任期的也不再供应。
+// 只有「我发的」对外供应，且须是本人当前任期（term 是登记时的 termHash）发的，所以持有摘要不授予别的群，退群再重入后旧任期的也不再供应。
 // 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着；只有两种情形收回登记：
 // 没发成的消息（release）撤回自己新加的，撤回了的消息（withdraw）收回它在那个对话里的那种用途；没有任何用途了才删正文。索引的读改写一个接一个。
 // 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
@@ -15,7 +15,6 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { MAX_ATTACHMENT_BYTES, invalidInput, isSha256 } from './envelope.mjs';
 import { isGroupId } from './group-events.mjs';
-import { isDmId } from './identity.mjs';
 
 // 页面桥接每块正文的上限（base64 后 64 KiB），远低于 128 KiB 的页面消息与 1 MiB 的 coda.self 返回上限。
 export const CHUNK_BYTES = 48 * 1024;
@@ -38,11 +37,10 @@ const shaOk = sha256 => {
 const sizeOk = size => {
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_ATTACHMENT_BYTES) throw invalidInput(`附件须为 1 字节到 ${MAX_ATTACHMENT_BYTES} 字节`);
 };
-// 附件用在哪个对话：单聊 `{ conv }`，或群 `{ group, termHash }`（本人当前任期）；给 `{ context, term? }`。
-function scopeOf({ conv, group, termHash }) {
-  if (conv === undefined) { termOk(group, termHash); return { context: group, term: termHash }; }
-  if (!isDmId(conv)) throw invalidInput('单聊会话 ID 不合法');
-  return { context: conv };
+// 附件用在哪个群的本人哪一期：`{ group, termHash }`，给 `{ context, term }`。
+function scopeOf({ group, termHash }) {
+  termOk(group, termHash);
+  return { context: group, term: termHash };
 }
 const sameUse = a => b => a.context === b.context && a.role === b.role && a.term === b.term;
 const withUse = (uses, use) => [...uses.filter(one => !sameUse(use)(one)), use];
@@ -124,7 +122,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
 
   // 校验过的临时文件 `temp` 收进 blobs/（已有同一份就不再放），并记下这个对话用它；`batch` 见 takeIn；给 `{ sha256, size, name?, mime? }`。
   const keep = ({ context, term }, role, { sha256, size, name, mime }, temp, batch) => serial(async () => {
-    const old = (await load())[sha256], use = { context, role, ...(role === 'sent' && term ? { term } : {}) };
+    const old = (await load())[sha256], use = { context, role, ...(role === 'sent' ? { term } : {}) };
     const before = old?.uses.find(sameUse(use));
     if (batch) flights.set(batch, { context, files: (flights.get(batch)?.files ?? new Set()).add(sha256) });
     if (batch && (!before || pending.get(before) === batch)) pending.set(use, batch);
@@ -180,8 +178,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     },
 
     /**
-     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给单聊 `{ conv }` 或群 `{ group, termHash }` 的附件：边抄边算摘要，
-     * 不动原文件；1 字节到 100 MiB，给 `{ sha256, size }`。从这时起它就对这个对话的另一方供应，所以要在签名发布之前做完。
+     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给群 `group`（本人当前任期 `termHash`）的附件：边抄边算摘要，
+     * 不动原文件；1 字节到 100 MiB，给 `{ sha256, size }`。从这时起它就对这个群供应，所以要在签名发布之前做完。
      * `signal` 取消就停下、不登记。`batch` 是调用方给一条消息的对象 `{ arrived?() }`：没发成时用 `release(batch)` 撤回它新加的登记；
      * `arrived()` 说这条消息入库了没有，入库之前它的附件不被 withdraw 收回。
      */
@@ -316,14 +314,14 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     },
 
     /**
-     * 对外供应的附件：本机在单聊 `{ conv }` 或群 `{ group, termHash }`（本人当前任期）里发出过的，给 `{ size, sha256, createReadStream(range?) }`；
-     * 摘要不合法、不存在、只是收到的，或没发到这个对话（这一任期）的给 null。
+     * 对外供应的附件：本机在群 `group` 的本人当前任期 `termHash` 里发出过的，给 `{ size, sha256, createReadStream(range?) }`；
+     * 摘要不合法、不存在、只是收到的，或没在这个群的这一任期发过的给 null。
      */
     async openShared({ sha256, ...where }) {
       return find(sha256, sameUse({ ...scopeOf(where), role: 'sent' }));
     },
 
-    /** 本机自己看：`context`（单聊会话 ID 或群 ID）里发过或收到的附件，给法同 openShared；退了群、不再是好友也照样能看。 */
+    /** 本机自己看：群 `context` 里发过或收到的附件，给法同 openShared；退了群也照样能看。 */
     openLocal,
 
     /** 此刻本机有哪些：给 `(context, sha256) => boolean`，那个对话用过它、正文也在才算；一次问很多份时用。 */
@@ -333,7 +331,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     },
 
     /**
-     * 取一份附件给单聊 `{ conv }` 或群 `{ group, termHash }`，记成「我收的」，给 `{ sha256, size }`；本机已有同一份就不再取。
+     * 取一份附件给群 `group`（本人当前任期 `termHash`），记成「我收的」，给 `{ sha256, size }`；本机已有同一份就不再取。
      * `size` 是描述里写的大小（可不给）：本机那份与它不符给 integrity_error；对方给的由 `pull` 核对。
      * `pull(offset, { start(from), write(chunk) })` 从 `offset`（上次留下的字节数）起取正文：先 `start(from)` 说对方实际从哪给起
      * （等于 `offset`，或 0 表示从头来），再逐段写。整份的 sha256 对上才收下；对不上就删掉，这次是续传的就从头再取一遍，否则给 integrity_error。
@@ -379,7 +377,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     },
 
     /**
-     * 分段读回 `context`（群 ID 或单聊会话 ID）里发过或收到的附件：`offset` 在 `[0, size)`，`length` 1 字节到 48 KiB；
+     * 分段读回群 `context` 里发过或收到的附件：`offset` 在 `[0, size)`，`length` 1 字节到 48 KiB；
      * 给 `{ offset, size, eof, bytes }`。这个对话没用过它、或本机没有正文给 not_found。
      */
     async readChunk({ context, sha256, offset, length } = {}) {

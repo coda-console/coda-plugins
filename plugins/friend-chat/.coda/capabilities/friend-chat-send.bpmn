@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Agent 代用户给好友发纯文本私信。来源会话只认宿主注入的 CODA_THREAD_ID；默认弹确认卡，用户可勾选「本会话对该联系人免确认」。
+<!-- Agent 代用户在好友对话里发纯文本消息，两个人的和多人的都一样。来源会话只认宿主注入的 CODA_THREAD_ID；默认弹确认卡，用户可勾选「本会话对这个对话免确认」。
      终态：sent（已发出）、failed（确定没发出，effects=none）、cancelled（用户取消，effects=none）、unknown（结果未知，effects=unknown，不要盲目重发）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/friend-chat" id="friend-chat-send-definitions">
-  <process id="friend-chat-send" name="代发好友私信" isExecutable="true" coda:inline="true">
+  <process id="friend-chat-send" name="代发好友对话消息" isExecutable="true" coda:inline="true">
     <extensionElements>
       <coda:input name="record" required="true" description="好友对话的记录 ID（UUID、coda://sessions/UUID 或 coda://coda.session/external/UUID），须先用 friend-chat-list 确认是唯一目标" />
       <coda:input name="text" required="true" description="要发送的纯文本，原样发出" />
@@ -20,8 +20,8 @@
         <coda:output name="machine" />
         <coda:output name="senderId" />
         <coda:output name="senderName" />
-        <coda:output name="peerId" />
-        <coda:output name="peerName" />
+        <coda:output name="recipientIds" />
+        <coda:output name="recipients" />
         <coda:output name="reason" />
       </extensionElements>
       <script>node "$CODA_PLUGIN_PATH/scripts/send-preflight.mjs"</script>
@@ -33,15 +33,16 @@
     <sequenceFlow id="to-ask" sourceRef="gate" targetRef="ask"><conditionExpression>=preflight.ok = true and preflight.allowed = false</conditionExpression></sequenceFlow>
     <sequenceFlow id="to-failed" sourceRef="gate" targetRef="failed" />
 
-    <userTask id="ask" name="确认代发好友私信" coda:assignee="user">
-      <documentation>收件人：{{preflight.title}}（公钥 {{preflight.peerId}}）
+    <userTask id="ask" name="确认代发消息" coda:assignee="user">
+      <documentation>对话：`{{preflight.title}}`
 发件账号：{{preflight.senderName}}，发件机器：{{preflight.machine}}
-确认后由该机器上的好友对话以这个个人身份签名发出。下面的消息正文会原样发送。</documentation>
+确认后由该机器上的好友对话以这个个人身份签名发出。下面的消息正文会原样发给列出的全部收件人。</documentation>
       <extensionElements>
+        <coda:field id="recipients" type="code" label="收件人" text="=preflight.recipients" />
         <coda:field id="message" type="code" label="消息正文" text="=inputs.text" />
         <coda:field id="note" type="text" label="拒绝理由" required="false" maxLength="2000" />
         <coda:choice id="send" name="发送" primary="true" fields="">
-          <coda:option id="remember" name="本会话对该联系人免确认" detail="后续在本会话经同一机器、同一账号发给这位好友时不再弹确认卡" />
+          <coda:option id="remember" name="本会话对这个对话免确认" detail="后续在本会话经同一机器、同一账号发到这个对话时不再弹确认卡；成员变了会重新确认" />
         </coda:choice>
         <coda:choice id="cancel" name="取消" fields="note" />
       </extensionElements>
@@ -57,7 +58,7 @@
         <coda:env name="EXPECTED_THREAD_ID" value="=preflight.threadId" />
         <coda:env name="RECORD_ID" value="=preflight.recordId" />
         <coda:env name="SENDER_ID" value="=preflight.senderId" />
-        <coda:env name="PEER_ID" value="=preflight.peerId" />
+        <coda:env name="RECIPIENT_IDS" value="=preflight.recipientIds" />
       </extensionElements>
       <script>node "$CODA_PLUGIN_PATH/scripts/send-grant.mjs"</script>
     </scriptTask>
@@ -68,7 +69,7 @@
         <coda:env name="EXPECTED_THREAD_ID" value="=preflight.threadId" />
         <coda:env name="RECORD_ID" value="=preflight.recordId" />
         <coda:env name="SENDER_ID" value="=preflight.senderId" />
-        <coda:env name="PEER_ID" value="=preflight.peerId" />
+        <coda:env name="RECIPIENT_IDS" value="=preflight.recipientIds" />
         <coda:env name="TITLE" value="=preflight.title" />
         <coda:env name="MACHINE" value="=preflight.machine" />
         <coda:env name="PAYLOAD" value="={ text: inputs.text }" />

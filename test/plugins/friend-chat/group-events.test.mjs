@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { eventHash, eventId, groupEventProblem, neighborsProblem, qualification } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { checkPlainText, eventHash, eventId, groupEventProblem, MAX_TEXT_BYTES, neighborsProblem, qualification } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { generateX25519KeyPair, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { GROUP, KA, KB, KC, MA, MB, NONCE, T0, actor, chain } from './group-fixtures.mjs';
 
@@ -21,6 +21,15 @@ test('同一份事件换证书或字段顺序仍指向同一记录，改正文�
   assert.notEqual(eventId(changeBody(text, { text: '改了正文' })), text.id);
 });
 
+test('checkPlainText 与群消息正文同一条规则：非空、合法 UTF-8、至多 16 KiB（按字节）', () => {
+  const most = '字'.repeat(Math.floor(MAX_TEXT_BYTES / 3)) + 'a'.repeat(MAX_TEXT_BYTES % 3);
+  for (const [value, ok] of [['你好', true], [most, true], [most + 'a', false], ['', false], [undefined, false], [5, false], ['a\ud800', false]]) {
+    assert.equal(groupEventProblem(changeBody(text, { text: value }), GROUP), ok ? null : '正文不合法');
+    if (ok) checkPlainText(value);
+    else assert.throws(() => checkPlainText(value), { code: 'invalid_input', effects: 'none' });
+  }
+});
+
 const requestId = 'aaaaaaaa-2222-4333-8444-555555555555';
 const inbox = generateX25519KeyPair();
 const expires = T0 + 86_400_000;
@@ -36,6 +45,7 @@ const invite = a.draft('friend-invite', { to: KB, requestId, expires, envelope }
 
 for (const [name, record, reason] of [
   ['建群', created, null],
+  ['建群不写群名', a.draft('create', { nonce: NONCE }), null],
   ['发言', text, null],
   ['好友申请', request, null],
   ['好友邀请', invite, null],
@@ -47,6 +57,7 @@ for (const [name, record, reason] of [
   ['未指明任期', changeBody(text, { termHash: '' }), 'termHash 不合法'],
   ['正文超长', changeBody(text, { text: 'a'.repeat(16 * 1024 + 1) }), '正文不合法'],
   ['非法群名', changeBody(created, { title: '' }), '群名不合法'],
+  ['改名不写群名', a.draft('profile'), '群名不合法'],
   ['自邀', changeBody(admit, { invitee: KA }), '不能邀请自己'],
   ['入群缺引用', b.draft('join', { admitHash: '' }), 'admitHash 不合法'],
   ['退群缺引用', b.draft('leave', { entryHash: '' }), 'entryHash 不合法'],

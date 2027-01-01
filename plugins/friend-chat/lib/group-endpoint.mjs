@@ -1,12 +1,12 @@
 // 群同步的寻址：本机那条 friend-chat/group-sync@1 记录（key `local`）的 ID 由宿主派生，好友猜不到。启动时登记这条记录拿到 ID，
-// 再用机器钥匙向好友目录发公开名片 friend-chat/group-endpoint（id `local`，body `{ v: 1, syncRecordId, groups: 2 }`，groups 是群事件格式的版本，
-// 没有它或更低的是旧版插件：不与它同步、不投邀请，页面提示对方升级；个人证书过期照常同步、受全局拉黑拦截）。
+// 再用机器钥匙向好友目录发公开名片 friend-chat/group-endpoint（id `local`，body `{ v: 1, syncRecordId, groups: 3 }`，groups 是群同步的版本，与群事件的 `v` 各算各的，
+// 没有它或更低的是旧版插件（0.12.x 是 2，不认没有群名的 create）：不与它同步、不投邀请，页面提示对方升级；个人证书过期照常同步、受全局拉黑拦截）。
 // 拨好友前按它的机器钥匙读名片拿到记录 ID，缓存到 Accord 变化。
 import { ACCORD } from './group-accord.mjs';
-import { EVENT_VERSION } from './group-events.mjs';
-import { GROUP_SYNC, RETRY_FIRST, RETRY_MAX, SYNC_KEY } from './group-sync.mjs';
+import { GROUP_SYNC, RETRY_FIRST, RETRY_MAX, SYNC_KEY } from './group-constants.mjs';
 
 export const ENDPOINT_KIND = 'friend-chat/group-endpoint';
+const CARD_VERSION = 3;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** `self()`：本机机器钥匙；`stopped()`：引擎已停止。 */
@@ -18,8 +18,8 @@ export function createEndpoint(coda, { self, stopped, setTimer, clearTimer }) {
   // 本机名片：目录里已是这个记录 ID 就不重发。
   async function announce() {
     const read = await coda.query(ACCORD, 'records', { kind: ENDPOINT_KIND, author: self(), id: SYNC_KEY });
-    if (!read?.records?.some(record => record.author === self() && record.body?.syncRecordId === syncRecordId && record.body.groups === EVENT_VERSION)) {
-      await coda.call(ACCORD, 'publish', { kind: ENDPOINT_KIND, id: SYNC_KEY, signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId, groups: EVENT_VERSION } });
+    if (!read?.records?.some(record => record.author === self() && record.body?.syncRecordId === syncRecordId && record.body.groups === CARD_VERSION)) {
+      await coda.call(ACCORD, 'publish', { kind: ENDPOINT_KIND, id: SYNC_KEY, signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId, groups: CARD_VERSION } });
     }
     announced = true;
   }
@@ -40,7 +40,7 @@ export function createEndpoint(coda, { self, stopped, setTimer, clearTimer }) {
     const read = await coda.query(ACCORD, 'records', { kind: ENDPOINT_KIND, author: machine, id: SYNC_KEY });
     const { syncRecordId: id, groups } = read?.records?.find(record => record.author === machine)?.body ?? {};
     const known = typeof id === 'string' && UUID.test(id);
-    if (known && !(groups >= EVENT_VERSION)) outdated.add(machine); else outdated.delete(machine);
+    if (known && !(groups >= CARD_VERSION)) outdated.add(machine); else outdated.delete(machine);
     if (!known || outdated.has(machine)) return null;
     endpoints.set(machine, id);
     return id;
@@ -57,7 +57,7 @@ export function createEndpoint(coda, { self, stopped, setTimer, clearTimer }) {
     of: endpointOf,
     /** 已读到这台好友机器的名片。 */
     has: machine => endpoints.has(machine),
-    /** 这几条通道通向的机器已知都是旧版（读得到名片，但不认现在的群事件格式）。只看已经读到的，不等查询。 */
+    /** 这几条通道通向的机器已知都是旧版（读得到名片，但 groups 比本机的低）。只看已经读到的，不等查询。 */
     allOutdated: peers => peers.length > 0 && peers.every(peer => outdated.has(peer.machine)),
     /** 后台把这些通道的名片都读一遍；不登记为后台任务，查询卡住也不拖住停止。 */
     readCards(peers) { for (const { machine } of peers) endpointOf({ machine }).catch(() => {}); },

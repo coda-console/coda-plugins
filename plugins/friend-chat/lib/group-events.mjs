@@ -1,9 +1,9 @@
 // 无群主群组的事件格式 v2：保留种类、群 ID 派生、事件哈希与逐条原件的格式校验（只看单条记录本身，不看群状态）。
 // 一条事件就是一份签名的不可变记录：kind GROUP_EVENT_KIND，id `${group}/${hash}`，hash 是 `{ author, kind, version, body }` 规范化后的 SHA-256（不含签名与证书，
 // 所以同一内容不论由本人哪台机器签都是同一条），version 是签发者写的签名时间（毫秒），body `{ v: 2, group, type, ... }`。没有编号，也不写设备。
-// - 资格事件：create（`nonce`、`title`）、admit（`invitee`，只写人）、join（`admitHash` 引用邀请）、leave（`entryHash` 引用本人那次 create 或 join）；
+// - 资格事件：create（`nonce`，写了群名才有 `title`）、admit（`invitee`，只写人）、join（`admitHash` 引用邀请）、leave（`entryHash` 引用本人那次 create 或 join）；
 // - 内容事件（text/profile，及加好友的 friend-request/friend-invite）：`termHash` 引用本人这一期的 create 或 join。
-//   text 可另带附件描述 `attachments`（与单聊同一种，构造与逐项校验都在 envelope.mjs），这里不因它不合规而拒收整条；
+//   text 可另带附件描述 `attachments`（构造与逐项校验都在 envelope.mjs），这里不因它不合规而拒收整条；
 //   也可带 `replyTo`、`mentions`，或 `about: { message, change, value?, remove? }`（这条是撤回或回应，`text` 是一行说明），以及 `call`（签发者那次 post 调用的标记，
 //   重跑时认得出已签过），同样不在这里拒收；
 //   friend-request 是封给目标收件公钥的申请原件，friend-invite 是回给申请人的 EnvelopeV1 邀请，都不是聊天内容，不进消息投影。
@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { canonicalJson } from './canonical-json.mjs';
+import { invalidInput } from './envelope.mjs';
 import { REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, hasExactKeys, isExpiry, isRequestId, isX25519PublicKey, sealedRequestProblem } from './group-seal.mjs';
 
 export const GROUP_EVENT_KIND = 'friend-chat/group-event';
@@ -32,6 +33,7 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const isTime = value => Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE;
 const isTitle = value => typeof value === 'string' && value.length > 0 && value.isWellFormed()
   && (value.length <= MAX_TITLE || (value.length <= MAX_TITLE * 2 && [...value].length <= MAX_TITLE));
+const isMessageText = value => typeof value === 'string' && value.length > 0 && value.isWellFormed() && Buffer.byteLength(value) <= MAX_TEXT_BYTES;
 export const isGroupId = value => typeof value === 'string' && GROUP.test(value);
 
 export { canonicalJson };
@@ -76,7 +78,7 @@ export function groupEventProblem(record, group) {
   switch (body.type) {
     case 'create':
       if (typeof body.nonce !== 'string' || !NONCE.test(body.nonce)) return 'nonce 不合法';
-      return isTitle(body.title) ? null : '群名不合法';
+      return !Object.hasOwn(body, 'title') || isTitle(body.title) ? null : '群名不合法';
     case 'admit':
       if (!isAuthor(body.invitee)) return '受邀人公钥不合法';
       return body.invitee === record.author ? '不能邀请自己' : null;
@@ -85,8 +87,7 @@ export function groupEventProblem(record, group) {
     case 'profile': return isTitle(body.title) ? null : '群名不合法';
     case 'friend-request': return friendRequestProblem(record);
     case 'friend-invite': return friendInviteProblem(record);
-    default: return typeof body.text === 'string' && body.text.length > 0 && body.text.isWellFormed()
-      && Buffer.byteLength(body.text) <= MAX_TEXT_BYTES ? null : '正文不合法';
+    default: return isMessageText(body.text) ? null : '正文不合法';
   }
 }
 
@@ -110,6 +111,11 @@ function friendInviteProblem({ author, body }) {
   const { header } = body.envelope;
   return header.requestId === body.requestId && header.expectedAuthor === body.to && header.issuerAuthor === author && header.expires === body.expires
     ? null : '邀请封套的 header 与事件不符';
+}
+
+/** 代发前预检正文：与群消息的正文同一条规则，不合规抛 invalid_input。 */
+export function checkPlainText(text) {
+  if (!isMessageText(text)) throw invalidInput(`消息文本须为非空的合法 UTF-8 字符串，至多 ${MAX_TEXT_BYTES / 1024} KiB`);
 }
 
 /** 本机器的邻居快照记录 ID。 */

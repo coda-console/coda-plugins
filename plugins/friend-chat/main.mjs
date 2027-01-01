@@ -1,5 +1,5 @@
-// 好友对话：与已绑定个人身份的好友收发 coda/accord@1 签名的消息，实现 coda/session@1（见 lib/service.mjs）；
-// 无群主群的同步引擎（lib/group-engine.mjs）与私聊服务同启同停，群会话由私聊服务统一投影。
+// 好友对话：与好友在群里收发个人身份签名的消息，实现 coda/session@1（见 lib/service.mjs）；
+// 无群主群的同步引擎（lib/group-engine.mjs）与它同启同停。
 // 群管理页（view/）的动作（lib/group-view-bridge.mjs）既登记为 coda.self.handle，也经页面消息 `{ type, rid, ... }` 调用，回 `{ type: 'reply', rid, ok, value | error }`。
 import { createGroupViewBridge } from './lib/group-view-bridge.mjs';
 import { startGroupEngine } from './lib/group-engine.mjs';

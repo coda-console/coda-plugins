@@ -67,25 +67,30 @@ test('预检不通过直接 failed，已授权直接发，其余弹确认卡；�
   const outputNames = values(node('preflight')).filter(value => value.$type === 'coda:Output').map(value => value.name);
   assert.ok(outputNames.includes('threadId'));
   for (const id of ['grant', 'send']) assert.ok(values(node(id)).some(value => value.$type === 'coda:Env' && value.name === 'EXPECTED_THREAD_ID' && value.value === '=preflight.threadId'), id);
+  for (const id of ['grant', 'send']) assert.ok(values(node(id)).some(value => value.$type === 'coda:Env' && value.name === 'RECIPIENT_IDS' && value.value === '=preflight.recipientIds'), id);
   // 发送与预检之后直达的步骤只读 preflight、inputs，不读 ask。
   for (const id of ['send']) assert.ok(!values(node(id)).some(value => String(value.value).includes('ask.')));
   assert.ok(!values(node('failed')).some(value => String(value.value).includes('ask.')));
 });
 
-test('确认卡：正文逐字取自 inputs.text，发送带默认不勾的免确认选项，取消可附理由；只有勾了才记授权，取消绝不记授权也不发', async () => {
+test('确认卡：收件人与正文逐字展示，发送带默认不勾的免确认选项，取消可附理由；只有勾了才记授权，取消绝不记授权也不发', async () => {
   const { process, node, next, values } = await load('friend-chat-send');
   const ask = node('ask');
   assert.equal(ask.assignee, 'user');
   const fields = values(ask).filter(value => value.$type === 'coda:Field');
   const message = fields.find(field => field.id === 'message');
   assert.deepEqual([message.type, message.text], ['code', '=inputs.text']);
+  const recipients = fields.find(field => field.id === 'recipients');
+  assert.deepEqual([recipients.type, recipients.text], ['code', '=preflight.recipients']);
   assert.deepEqual(fields.find(field => field.id === 'note').required, false);
   const choices = values(ask).filter(value => value.$type === 'coda:Choice');
   const send = choices.find(choice => choice.id === 'send'), cancel = choices.find(choice => choice.id === 'cancel');
   assert.equal(send.primary, true);
   assert.deepEqual(send.options.map(option => [option.id, option.default]), [['remember', undefined]], '默认不勾');
   assert.equal(cancel.fields, 'note');
-  assert.match(ask.documentation[0].text, /preflight\.title[\s\S]*preflight\.senderName[\s\S]*preflight\.machine/);
+  // 标题是别人起的，只放在行内代码里（预检已去掉换行与反引号，见 steps.test.mjs）。
+  assert.match(send.options[0].detail, /成员变了会重新确认/);
+  assert.match(ask.documentation[0].text, /^对话：`\{\{preflight\.title\}\}`\n[\s\S]*preflight\.senderName[\s\S]*preflight\.machine/);
 
   const choose = (choice, remember) => next('choice', { ask: typed({ choice, options: remember === undefined ? {} : { remember } }) });
   assert.equal(choose('send', true), 'grant');

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { hasSendGrant, saveSendGrant } from '../../../plugins/friend-chat/lib/grants.mjs';
 
-const base = { threadId: 't1', recordId: 'r1', senderId: 'ed25519:' + 'a'.repeat(64), peerId: 'ed25519:' + 'b'.repeat(64) };
+const base = { threadId: 't1', recordId: 'r1', senderId: 'ed25519:' + 'a'.repeat(64), recipientIds: ['b', 'c'].map(one => 'ed25519:' + one.repeat(64)).join(',') };
 
 async function dir(t) {
   const stateDir = await mkdtemp(join(tmpdir(), 'friend-chat-grants-'));
@@ -13,16 +13,17 @@ async function dir(t) {
   return stateDir;
 }
 
-test('授权：文件不存在为空；保存后同会话同记录同身份命中，换会话、换记录、换发件人、换对端都不命中', async t => {
+test('授权：文件不存在为空；保存后同会话同记录同身份命中，换会话、换记录、换发件人、收件人多一人或少一人都不命中', async t => {
   const stateDir = await dir(t);
   assert.equal(await hasSendGrant(stateDir, base), false);
   await saveSendGrant(stateDir, { ...base, now: 1 });
   assert.equal(await hasSendGrant(stateDir, base), true);
-  for (const patch of [{ threadId: 't2' }, { recordId: 'r2' }, { senderId: 'ed25519:' + 'c'.repeat(64) }, { peerId: 'ed25519:' + 'c'.repeat(64) }]) {
+  for (const patch of [{ threadId: 't2' }, { recordId: 'r2' }, { senderId: 'ed25519:' + 'c'.repeat(64) },
+    { recipientIds: `${base.recipientIds},ed25519:${'d'.repeat(64)}` }, { recipientIds: base.recipientIds.split(',')[0] }, { recipientIds: '' }]) {
     assert.equal(await hasSendGrant(stateDir, { ...base, ...patch }), false, JSON.stringify(patch));
   }
   // 同键再授权是换新的，不重复；落盘不留临时文件。
-  const other = { ...base, peerId: 'ed25519:' + 'c'.repeat(64) };
+  const other = { ...base, recipientIds: '' };
   await saveSendGrant(stateDir, { ...other, now: 2 });
   assert.equal(await hasSendGrant(stateDir, base), false);
   assert.equal(await hasSendGrant(stateDir, other), true);
@@ -30,9 +31,10 @@ test('授权：文件不存在为空；保存后同会话同记录同身份命�
   assert.deepEqual(await readdir(stateDir), ['agent-send-grants.json']);
 });
 
-test('授权：文件损坏或形状不对当作空表，且能重新写入', async t => {
+test('授权：文件损坏、形状不对或旧版按对端记的条目当作没有，且能重新写入', async t => {
   const stateDir = await dir(t);
-  for (const content of ['{坏', '[]', '{"grants":5}', '{"grants":[null,{"threadId":"t1"}]}']) {
+  for (const content of ['{坏', '[]', '{"grants":5}', '{"grants":[null,{"threadId":"t1"}]}',
+    JSON.stringify({ grants: [{ threadId: base.threadId, recordId: base.recordId, senderId: base.senderId, peerId: base.recipientIds, grantedAt: 1 }] })]) {
     await writeFile(join(stateDir, 'agent-send-grants.json'), content);
     assert.equal(await hasSendGrant(stateDir, base), false, content);
   }

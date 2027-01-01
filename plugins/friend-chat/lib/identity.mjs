@@ -1,13 +1,6 @@
-// 好友对话的身份纯逻辑：个人身份准入、单聊会话 ID、确定性几何纹 PNG；公钥的昵称、尾号、展示名与几何纹格子都来自 @coda-console/protocol/accord。
-import { createHash } from 'node:crypto';
+// 好友对话的身份纯逻辑：个人身份准入、确定性几何纹 PNG；公钥的昵称、尾号、展示名与几何纹格子都来自 @coda-console/protocol/accord。
 import { crc32, deflateSync } from 'node:zlib';
 import { identiconPattern, identityTitles, isAuthor, parseAuthor } from '@coda-console/protocol/accord';
-
-const DM_CONVERSATION = /^dm:[0-9a-f]{32}$/;
-const GROUP_CONVERSATION = /^grp:[a-z0-9][a-z0-9_-]{0,63}$/;
-
-export const isDmId = value => typeof value === 'string' && DM_CONVERSATION.test(value);
-export const isConversationId = value => typeof value === 'string' && (DM_CONVERSATION.test(value) || GROUP_CONVERSATION.test(value));
 
 function hslToRgb(h, s, l) {
   const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
@@ -49,17 +42,10 @@ export function renderIdenticonPng(author, { size = 96 } = {}) {
 const NO_IDENTITY = '请先在「设置 › 身份」绑定个人身份';
 const NOT_ACTIVE = '本机签名证书已过期或未生效，打开客户端后自动续期';
 const NOT_PERSONAL = '本机当前不是以个人身份签名，请先在「设置 › 身份」绑定个人身份';
-const REASONS = {
-  uncertified: '对方还没有绑定个人身份',
-  pending: '双方还没有完成互认',
-  conflict: '该好友的通道与已有记录冲突，请在「好友」页处理',
-};
 
 /**
- * 从 coda/accord@1 的记录推出本机能否以个人身份签名、哪些好友可以对话：
- * `{ selfRoot, canSign, reason?, friends: [{ author, title, eligible, unreachableReason? }] }`。
- * 同一公钥的多条通道聚合：任一条已互认、无冲突且绑了个人身份就可对话。
- * `title` 是 `identityTitles`：本机身份与当前所有好友一起比，同昵称且尾号相撞时向左加位。
+ * 从 coda/accord@1 的记录推出本机能否以个人身份签名、有哪些好友：`{ canSign, reason?, friends: [{ author, title }] }`。
+ * 同一公钥的多条通道只算一位。`title` 是 `identityTitles`：本机身份与当前所有好友一起比，同昵称且尾号相撞时向左加位。
  */
 export function resolveAccordPeers(accord) {
   const certificate = accord?.status?.certificate;
@@ -67,25 +53,8 @@ export function resolveAccordPeers(accord) {
   const selfRoot = personal ? certificate.root : null;
   const canSign = personal && certificate.active === true && accord?.spec?.author === selfRoot;
   const reason = canSign ? undefined : !personal ? NO_IDENTITY : certificate.active !== true ? NOT_ACTIVE : NOT_PERSONAL;
-  const byAuthor = new Map();
-  for (const friend of Array.isArray(accord?.status?.friends) ? accord.status.friends : []) {
-    if (!isAuthor(friend?.author) || friend.author === selfRoot) continue;
-    const channels = byAuthor.get(friend.author) ?? [];
-    channels.push(friend);
-    byAuthor.set(friend.author, channels);
-  }
-  const titles = identityTitles([selfRoot, ...byAuthor.keys()]);
-  const friends = [...byAuthor].map(([author, channels]) => {
-    const eligible = channels.some(c => c.bound === true && !c.conflict && c.certified === true);
-    const kind = channels.some(c => c.bound === true && !c.conflict) ? 'uncertified' : channels.some(c => !c.conflict) ? 'pending' : 'conflict';
-    return { author, title: titles.get(author), eligible, ...(eligible ? {} : { unreachableReason: REASONS[kind] }) };
-  });
-  return { selfRoot, canSign, ...(reason ? { reason } : {}), friends };
-}
-
-/** 两个公钥之间的单聊会话 ID：对称、确定性，不含通道。 */
-export function dmConversationId(authorA, authorB) {
-  if (!isAuthor(authorA) || !isAuthor(authorB) || authorA === authorB) throw new TypeError('单聊需要两个不同的合法公钥');
-  const [min, max] = [authorA, authorB].sort();
-  return `dm:${createHash('sha256').update(`${min}\n${max}`).digest('hex').slice(0, 32)}`;
+  const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
+  const authors = [...new Set(friends.map(friend => friend?.author).filter(author => isAuthor(author) && author !== selfRoot))];
+  const titles = identityTitles([selfRoot, ...authors]);
+  return { canSign, ...(reason ? { reason } : {}), friends: authors.map(author => ({ author, title: titles.get(author) })) };
 }

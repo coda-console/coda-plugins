@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { titleOf } from '../../helpers/accord-keys.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
+import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
 import { HOUR, groupNetwork, invite, until, signGroupEvent, pushGroupEvents } from './group-network-host.mjs';
 
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -16,7 +17,7 @@ async function trio(t, options = {}) {
   const [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name, { sessions: true, ...options[name] })));
   net.befriend(a, b);
   net.befriend(a, c);
-  const { group } = await a.engine.createGroup({ title: '小组' });
+  const { group } = await a.engine.membership.createGroup({ title: '小组' });
   await invite(a, b, group);
   await invite(a, c, group);
   for (const node of [a, b, c]) await until(async () => (await sessionOf(node, group))?.status.participants.length === 3, `${node.name} 投影出群会话`);
@@ -38,28 +39,31 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
   const reply = await c.post(keyOf(c, group), { text: '收到' });
   await until(has(a, group, '收到'), 'A 收到回复');
   assert.equal((await a.read(keyOf(a, group))).cursor, reply.message.cursor);
-  await c.engine.leaveGroup(group);
+  await c.engine.membership.leaveGroup(group);
   await until(async () => (await sessionOf(a, group)).status.participants.length === 2, 'A 看到 C 退群');
   const after = (await a.read(keyOf(a, group))).messages.at(-1);
   assert.deepEqual([after.sender, after.senderName, after.text], [c.root, titleOf(c.root), '收到']);
 });
 
 test('退群后：有历史的群会话转 unreachable 仍可读、不能发；没有历史的群会话撤下', async t => {
-  const { a, c, group } = await trio(t);
+  const { a, b, c, group } = await trio(t);
   const sent = await c.post(keyOf(c, group), { text: '我先说一句' });
   await until(has(a, group, '我先说一句'), 'A 收到');
-  const { group: empty } = await a.engine.createGroup({ title: '空群' });
+  const { group: empty } = await a.engine.membership.createGroup({ title: '空群' });
   await invite(a, c, empty);
   await until(async () => (await sessionOf(c, empty))?.status.state === 'active', 'C 投影出空群');
 
-  await c.engine.leaveGroup(group);
-  await c.engine.leaveGroup(empty);
+  await c.engine.membership.leaveGroup(group);
+  await c.engine.membership.leaveGroup(empty);
   await until(async () => (await sessionOf(c, empty)) === undefined, '没有历史的群撤下');
   await until(async () => (await sessionOf(c, group)).status.state === 'unreachable', '有历史的群转 unreachable');
   const left = await sessionOf(c, group);
   assert.match(left.status.reason, /不在这个群/);
   assert.equal(left.status.head, sent.message.cursor);
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
+  const { id } = left, one = (await c.self('list-sessions')).sessions.find(session => session.recordId === id);
+  assert.deepEqual([one.title, one.sender, one.recipients.map(person => person.id), one.state], ['小组', null, [a.root, b.root].sort(), 'unreachable'], '代发查询列得出');
+  await rejects(c.self('resolve-session', { record: id, requireActive: true }), 'invalid_state');
   await rejects(c.post(keyOf(c, group), { text: '走了还说' }), 'invalid_state');
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
   assert.equal((await sessionOf(c, group)).status.head, sent.message.cursor, '拒发不改 head');
@@ -97,7 +101,7 @@ test('拉黑成员：head 跟随最后可见消息，被拉黑者的新消息不
   const hidden = (await b.post(keyOf(b, group), { text: 'b2' })).message.cursor;
   await until(async () => (await headOf()) === hidden, 'A 收到 b2');
 
-  await a.engine.blockAuthor(b.root);
+  await a.engine.membership.blockAuthor(b.root);
   await a.service.settled();
   assert.equal(await headOf(), first, '拉黑后露出 c1');
   assert.deepEqual(await texts(a, key), ['c1']);
@@ -118,7 +122,7 @@ test('拉黑成员：head 跟随最后可见消息，被拉黑者的新消息不
   assert.deepEqual([page.messages.map(message => message.text), page.cursor, page.more], [['c2'], last, false], '跨过被隐藏的 b1、b2、b3');
   assert.deepEqual(await texts(a, key), ['c1', 'c2']);
 
-  await a.engine.unblockAuthor(b.root);
+  await a.engine.membership.unblockAuthor(b.root);
   await until(async () => (await texts(a, key)).length === 5, '取消拉黑后历史恢复');
   assert.equal(await headOf(), last);
 });
@@ -152,4 +156,41 @@ test('个人证书过期：会话转 unreachable，历史照常可读，post 拒
   await rejects(b.post(keyOf(b, group), { text: '过期后' }), 'invalid_state');
   assert.deepEqual(await b.texts(group), ['过期前']);
   assert.equal((await sessionOf(b, group)).status.head, sent.message.cursor);
+});
+
+test('不写群名建群、邀请一位好友、对方同意、互发，再拉第三人：标题跟着成员变，三人都收得到', async t => {
+  const net = groupNetwork(t), [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name, { sessions: true })));
+  net.befriend(a, b);
+  net.befriend(b, c);
+  const view = node => createGroupViewBridge(node.coda, node.engine), { group } = await view(a).groupCreate({ title: ' ' });
+  const titled = (node, ...others) => until(async () => {
+    const expected = others.map(one => one.root).sort().map(author => titleOf(author)).join('、') || '群聊';
+    const [shown] = (await view(node).groupSnapshot()).groups;
+    return (await sessionOf(node, group))?.spec.title === expected && shown?.title === expected && shown.name === '';
+  }, `${node.name} 的标题是 ${others.map(one => one.name)}`);
+  await titled(a);
+  await a.engine.membership.inviteFriend(group, a.friend(b));
+  await until(async () => (await b.engine.membership.listPendingInvites()).length === 1, 'B 收到邀请');
+  assert.equal((await view(b).groupSnapshot()).pendingInvites[0].title, titleOf(a.root), '邀请用邀请人的名字');
+  assert.equal(await sessionOf(b, group), undefined, '同意之前没有会话');
+  await b.engine.membership.acceptInvite(group);
+  await titled(a, b);
+  await titled(b, a);
+  await a.post(keyOf(a, group), { text: '在吗' });
+  await until(has(b, group, '在吗'), 'B 收到');
+  await b.post(keyOf(b, group), { text: '在' });
+  await until(has(a, group, '在'), 'A 收到');
+
+  await invite(b, c, group);
+  await titled(a, b, c);
+  await titled(b, a, c);
+  await titled(c, a, b);
+  for (const [from, text] of [[a, 'A 说'], [b, 'B 说'], [c, 'C 说']]) {
+    await from.post(keyOf(from, group), { text });
+    for (const node of [a, b, c]) await until(has(node, group, text), `${node.name} 收到 ${text}`);
+  }
+  await c.engine.membership.leaveGroup(group);
+  await titled(a, b);
+  await a.engine.membership.updateTitle(group, '老朋友');
+  await until(async () => (await sessionOf(b, group)).spec.title === '老朋友', '起了名字就用群名');
 });
