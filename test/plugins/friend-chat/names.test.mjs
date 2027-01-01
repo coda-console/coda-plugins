@@ -6,17 +6,17 @@ import { NO_NAME, SAKURA, XS_A, XS_B, ZYV } from '../../helpers/accord-keys.mjs'
 import { key } from './group-fixtures.mjs';
 
 const ME = key(1);
-const group = more => ({ active: true, history: false, members: [], speakers: [], neighbors: {}, ...more });
-const named = ({ self = ME, friends = [], blocked = [], groups = [], invites = [] }) =>
-  displayNames({ view: accordView({ status: { certificate: { root: self }, friends, blocked } }), groups, invites });
+const group = more => ({ active: true, history: false, members: [], invited: [], speakers: [], neighbors: {}, ...more });
+const named = ({ self = ME, friends = [], blocked = [], groups = [] }) =>
+  displayNames({ view: accordView({ status: { certificate: { root: self }, friends, blocked } }), groups });
 
 // XS_A 总是好友；XS_B 与他同昵称、末 4 位尾号相同，只从一处来。
 for (const [from, source] of Object.entries({
   本人: { self: XS_B },
   好友: { friends: [{ author: XS_B }] },
   拉黑名单: { blocked: [{ author: XS_B, since: 1 }] },
-  待处理邀请的邀请人: { invites: [{ from: { author: XS_B } }] },
   群成员: { groups: [group({ members: [{ author: XS_B }] })] },
+  已邀请的人: { groups: [group({ invited: [{ author: XS_B }] })] },
   历史发言者: { groups: [group({ speakers: [XS_B] })] },
   邻居里出现的人: { groups: [group({ neighbors: { [ME]: [XS_B] } })] },
   已退出但有历史的群: { groups: [group({ active: false, history: true, members: [{ author: XS_B }] })] },

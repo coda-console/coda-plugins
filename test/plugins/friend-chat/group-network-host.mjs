@@ -389,9 +389,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
    * 给了 `sameRoot`（另一端）就是同一空间里同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；
-   * 给了 `serviceClock`，好友对话服务用这个时钟，它的定时器不与引擎的混在一起。
+   * 给了 `serviceClock`，好友对话服务用这个时钟，它的定时器不与引擎的混在一起；`skew` 是这台引擎的时钟比别人快多少毫秒。
    */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, serviceClock = clock } = {}) => {
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, serviceClock = clock, skew = 0 } = {}) => {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(), machine: keypair() };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
@@ -490,7 +490,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     };
     node.start = async () => {
       const timing = ({ now, setTimer, clearTimer }) => ({ now, setTimer, clearTimer });
-      node.engine = await startGroupEngine(coda, timing(clock));
+      node.engine = await startGroupEngine(coda, { ...timing(clock), now: () => clock.now() + skew });
       if (sessions) node.service = await startService(coda, { ...timing(serviceClock), groups: node.engine });
       return node;
     };
@@ -559,12 +559,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   return net;
 }
 
-/** `from` 邀请好友 `to` 入群，`to` 收到邀请后同意，直到 `from` 看到它入群。 */
+/** `from` 邀请好友 `to` 入群，直到两边都看到 `to` 在籍。 */
 export async function invite(from, to, group) {
   await from.engine.membership.inviteFriend(group, from.friend(to));
-  await until(async () => (await to.engine.membership.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
-  await to.engine.membership.acceptInvite(group);
-  await until(async () => (await from.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
+  for (const node of [to, from]) await until(async () => (await node.engine.membership.getGroup(group)).members.some(member => member.author === to.root), `${node.name} 看到 ${to.name} 入群`);
 }
 
 /** 绕过引擎取时，用指定时间签一条真实的群事件。 */
@@ -577,7 +575,9 @@ export async function signGroupEvent(node, fields, version) {
   return record;
 }
 
-export function pushGroupEvents(from, to, group, events) {
-  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/sync`;
-  return from.open({ suffix, body: JSON.stringify({ op: 'push', group, events }) });
+/** `from` 直接经好友通道开 `to` 的一条群流（记录 ID 是 `to` 那台后端派生的）。 */
+export function openGroupStream(from, to, stream, body) {
+  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/${stream}`;
+  return from.open({ suffix, body: JSON.stringify(body) });
 }
+export const pushGroupEvents = (from, to, group, events) => openGroupStream(from, to, 'sync', { op: 'push', group, events });

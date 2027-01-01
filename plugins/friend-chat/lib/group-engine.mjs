@@ -1,7 +1,7 @@
 // 无群主群组的引擎：装配各模块、切换个人身份、对齐与启停。对外是四个领域：群籍（group-membership.mjs）、消息（group-messages.mjs）、
 // 附件（group-attachments.mjs）、加好友（group-friend-add.mjs）；它们与同步传输（group-sync.mjs）共用同一份账本、身份与传输（见 startGroupEngine）。
 // 群籍按人算：同一个人的任一台机器都能签发、收发，好友的每台机器各连一条，群事件因此在相邻活跃成员之间逐跳传开。
-// 对齐：对每个本人在籍的群、每台能搬运的直连好友机器（那个人也在籍）开出站同步，不该连的断开；没送到的邀请与退群通知再投（group-delivery.mjs）。
+// 对齐：对每个本人在籍的群、每台能搬运的直连好友机器（那个人也在籍）开出站同步，不该连的断开；还没入群的邀请与没送到的退群通知再投（group-delivery.mjs）。
 // 本人各台机器之间经搬运记录补齐（group-carry.mjs），在另一台退了群，这台随之收尾。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 群内免扫码加好友：邻居快照带本机长期收件公钥，申请与邀请经群日志逐跳转交；引擎在每轮对齐的收尾交给它结案与推进。
 // 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群收回刚结束那一任期的附件供应。
@@ -36,7 +36,7 @@ const FULL_SCAN = 600_000;
  * 各模块共用的三个对象，每次用到时现取成员（身份会切换），不要先解构出来：
  * - `ledger` 账本（group-ledger.mjs）：`store` 当前账本（没绑个人身份为 null），`requireStore()` 同上、没绑就报错，`known` 本机知道的群，`lock(group, run)` 群锁，
  *   `writer(owner?)` 排队前固定个人根与账本，`signMembership(group, type, fields, op)`、`signContent(group, type, fields, op?)` 以本人签一条群事件并入账（后者用本人当前任期），
- *   `receive(group, records, op?)` 别人送来的入账，`admitInvite(group, events, admitHash, peer)` 验收邀请，`enter(group, records, peer)` 非成员自证入群（这两个给
+ *   `receive(group, records, op?)` 别人送来的入账，`admitInvite(group, events, admitHash, peer)` 验收邀请并当场入群，`enter(group, records, peer)` 非成员自证入群（这两个给
  *   `{ refusal: [status, message] }` 或结果），`introduction(group)` 本人的入群证明 `{ events, neighbors }`（没入过群为 null），`page(group, after, limit)` 给来访者的导出页，
  *   `allEvents(group, from?)`，`routingView(group)` 群的路由视图，`changed(group)` 有新入账，`emit(group)` 告诉 `listeners` 里的监听；
  * - `identity` 身份与签名（group-identity.mjs）：`root` 本人个人根，`machine` 本机机器钥匙，`view` 此刻的 Accord 视图，`inbox` 本机收件公钥（写进邻居快照，供群内加好友），
@@ -56,7 +56,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     pushOut: (group, records) => sync.pushOut(group, records),
     // 同步循环与后台投递登记在 background：stop() 等它们收尾（落盘写完；它们受停止信号约束，不会被名片查询拖住）。
     track(task) { background.add(task); task.finally(() => background.delete(task)); },
-    // 送不到的邀请与退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
+    // 还没入群的邀请、送不到的退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
     retryLater() {
       if (!transport.stopped && retryTimer === null) retryTimer = setTimer(() => { retryTimer = null; transport.reconcileSoon(); }, RETRY_MAX);
     },
@@ -74,9 +74,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   };
   const stopped = () => transport.stopped;
   const identity = createIdentity(coda, { accord, now, adopt: entry => adoptSoon(entry) });
-  const ledger = createLedger(coda, { accord, identity, transport, now,
+  const ledger = createLedger(coda, { accord, identity, transport,
     ingested: group => { upkeep.reclaimSoon(group); sync.wake(group); },
-    left: (...args) => delivery.departed(...args) });
+    joined: (...args) => delivery.joined(...args), left: (...args) => delivery.departed(...args) });
 
   // 附件存储与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
@@ -119,7 +119,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
             part.forEach(({ index }, at) => { if (had[at]) statuses[index] = 'duplicate'; });
             wanted.forEach(({ index }, at) => { statuses[index] = results[at].status; });
           }
-          if (from === ledger.store) await delivery.recoverInvites(from, owner, group);
           return statuses;
         }, { full });
         if (full) {
@@ -167,12 +166,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (nextView.selfRoot !== identity.root) {
       // 先在临时变量里把群目录与各群状态全部载入，成功了才连同新的 Accord 快照一并换上；失败就抛出，view、root 都不变，
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
-      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map();
+      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [];
       const nextInbox = nextStore ? (await nextStore.inboxKey()).publicKey : null;
-      if (nextStore) for (const group of await friendAdd.recover(nextStore, nextRoot)) {
-        nextKnown.push(group);
-        await delivery.recoverInvites(nextStore, nextRoot, group, nextInvites);
-      }
+      if (nextStore) nextKnown.push(...await friendAdd.recover(nextStore, nextRoot));
       identity.view = nextView;
       closeAll();
       ledger.known.clear();
@@ -183,7 +179,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       identity.inbox = nextInbox;
       friendAdd.reset();
       for (const group of nextKnown) { ledger.known.add(group); upkeep.reclaimSoon(group); }
-      delivery.reset(nextInvites);
     } else identity.view = nextView;
     scan = true;
     delivery.forgetUnsigned();
@@ -243,7 +238,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
 
   return {
-    membership: createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => adoptSoon(await coda.get(ACCORD)) }),
+    membership: createMembership(coda, { accord, ledger, identity, transport, delivery, sync, endpoint, presence, refresh: async () => adoptSoon(await coda.get(ACCORD)) }),
     messages: createMessages(coda, { ledger, identity, transport }),
     attachments: createGroupAttachments(coda, { ledger, identity, attachments, tunnels, upkeep }),
     friendAdd: {

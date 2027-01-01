@@ -59,8 +59,8 @@ export function createEndpoint(coda, { self, stopped, setTimer, clearTimer }) {
     has: machine => endpoints.has(machine),
     /** 这几条通道通向的机器已知都是旧版（读得到名片，但 groups 比本机的低）。只看已经读到的，不等查询。 */
     allOutdated: peers => peers.length > 0 && peers.every(peer => outdated.has(peer.machine)),
-    /** 后台把这些通道的名片都读一遍；不登记为后台任务，查询卡住也不拖住停止。 */
-    readCards(peers) { for (const { machine } of peers) endpointOf({ machine }).catch(() => {}); },
+    /** 把这些通道的名片都读一遍，读失败的不算旧版。启动与对齐时不等它，也不登记为后台任务，查询卡住不拖住停止。 */
+    readCards: peers => Promise.all(peers.map(({ machine }) => endpointOf({ machine }).catch(() => { outdated.delete(machine); }))),
     /** Accord 变了：清掉读到的记录 ID，下次拨号重读。 */
     forget() { endpoints.clear(); },
     stop() {

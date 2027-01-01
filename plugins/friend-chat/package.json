@@ -4,7 +4,7 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.14.0",
+  "version": "0.15.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -102,7 +102,7 @@
         "operations": {},
         "streams": {
           "invite": {
-            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后只记为待处理邀请。",
+            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后当场入群。此刻签不了答 503，由对方稍后重投。",
             "shape": "write",
             "input": {
               "type": "object",

@@ -56,6 +56,7 @@ export function createGroupState(group) {
 
   const termsOf = author => [...people.get(author)?.values() ?? []], openTerm = author => termsOf(author).find(term => term.closedAt === null);
   const orderOf = entry => [entry.record.version, entry.hash];
+  const enteredAt = author => Math.max(0, ...[...entries].filter(([, entry]) => entry.author === author).map(([hash]) => byHash.get(hash).record.version));
 
   // 同步日志只追加。消息索引按签名顺序插入，翻页只需排序键，锚点不可见或不在本机也能定位。
   function boundary(order, after = false) {
@@ -210,7 +211,7 @@ export function createGroupState(group) {
     /** 本机见过这个人的有效入群（现在不一定在籍）。 */
     entered: author => people.has(author),
     /** 这个人最近一次入群的签名时间，没有为 0。 */
-    enteredAt: author => Math.max(0, ...[...entries].filter(([, entry]) => entry.author === author).map(([hash]) => byHash.get(hash).record.version)),
+    enteredAt,
     /** 这个人此刻在籍的一期 `{ hash }`：本机最早入账的那条入群事件（重启不变），不在籍为 null。 */
     term(author) {
       const term = openTerm(author);
@@ -220,6 +221,16 @@ export function createGroupState(group) {
     openEntries: author => termsOf(author).filter(term => term.closedAt === null).map(term => term.hash),
     /** 这封邀请已被用过。 */
     consumed: hash => consumed.has(hash),
+    /** `self`（任一台机器）邀请了、还没入群的人 `[{ author, hash }]`：那封 admit 没被用过、对方不在籍，且签在他最近一次入群之后；一人只取最新一封。 */
+    invited(self) {
+      const latest = new Map();
+      for (const entry of log) {
+        const { hash, record: { author, version, body } } = entry, known = latest.get(body.invitee);
+        if (author !== self || body.type !== 'admit' || consumed.has(hash) || openTerm(body.invitee) || version <= enteredAt(body.invitee)) continue;
+        if (!known || compareOrder(orderOf(known), orderOf(entry)) < 0) latest.set(body.invitee, entry);
+      }
+      return [...latest].map(([author, { hash }]) => ({ author, hash }));
+    },
     has: hash => byHash.has(hash),
     /** 在籍的人各台机器最新的邻居快照原件（拷贝）。 */
     neighbors: () => structuredClone([...neighbors.values()]),

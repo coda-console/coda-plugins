@@ -14,7 +14,7 @@ const rejects = (promise, code) => assert.rejects(promise, error => error.code =
 
 // 这一端的页面桥：Accord 记录取本端的账本视图（证书 active 由测试宿主按手动时钟算好）。
 const bridgeOf = node => createGroupViewBridge({ ...node.host.coda, get: ref => (ref.kind === 'coda/accord@1' ? Promise.resolve(node.accord()) : node.host.coda.get(ref)) },
-  node.engine);
+  node.engine, group => node.service?.sessionOf(group));
 
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
 const secretsOf = async node => JSON.parse(await readFile(join(node.dir, 'roots', digest(node.root), 'friend-add-secrets.json'), 'utf8'));
@@ -49,7 +49,7 @@ test('快照带成员加好友状态与收到的申请，整份快照与各动�
   const { envelope, plaintext } = a.sealInvite(prepared);
   const approved = await view.a['friend-request-approve']({ group, requestId, envelope });
   assert.equal(approved.result.status, 'invited');
-  assert.deepEqual((await view.a.groupSnapshot()).groups[0].incoming, [], '审批后待处理的申请已消失');
+  assert.deepEqual((await view.a.groupSnapshot()).groups[0].incoming, [], '审批后申请已消失');
 
   const secrets = [(await secretsOf(a)).inboxKey.privateKey, (await secretsOf(c)).inboxKey.privateKey, oneTimeKey,
     plaintext.authKey, plaintext.bindingToken, plaintext.control];
@@ -63,36 +63,6 @@ test('快照带成员加好友状态与收到的申请，整份快照与各动�
   await until(async () => (await memberOf(view.a, group, c.root)).friend.status === 'friend' && (await memberOf(view.c, group, a.root)).friend.status === 'friend', 'C 自动接入后互为好友');
   assert.deepEqual((await view.a.groupSnapshot()).groups[0].incoming, []);
   await noSecrets(sent, prepared, approved);
-});
-
-test('提交时核对选中的邀请，不能拿新待办替换消失的旧邀请', async t => {
-  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
-  net.befriend(a, b);
-  const { group } = await a.engine.membership.createGroup({ title: '小组' }), view = bridgeOf(b);
-  // 名片是 2（0.12.x）的好友算旧版：邀请被拒、不签发；名片到 3 就能邀请。
-  const card = async (groups, outdated) => {
-    net.cards.get('B').body.groups = groups;
-    net.touch(a);
-    await until(() => a.engine.membership.listInvitees()[0].outdated === outdated, `名片 ${groups}`);
-  };
-  assert.equal(net.cards.get('B').body.groups, 3);
-  await card(2, true);
-  await assert.rejects(a.engine.membership.inviteFriend(group, { author: b.root }), error => error.code === 'invalid_state' && error.effects === 'none' && /升级到 0\.13\.0/.test(error.message));
-  assert.equal((await a.engine.membership.getGroup(group)).size, 1, '没有签发 admit');
-  await card(3, false);
-  const { admitHash } = await a.engine.membership.inviteFriend(group, { author: b.root });
-  await until(async () => (await b.engine.membership.listPendingInvites()).length === 1, 'B 收到邀请');
-  const second = await a.engine.membership.inviteFriend(group, { author: b.root });
-  await until(async () => (await b.engine.membership.listPendingInvites()).length === 2, 'B 收到第二封邀请');
-  const pending = async () => (await view.groupSnapshot()).pendingInvites.map(one => one.admitHash);
-  assert.deepEqual(await pending(), [admitHash, second.admitHash]);
-  const payload = { expectedRoot: b.root, group, admitHash: '0'.repeat(64) };
-  await rejects(view.groupAcceptInvite({ payload }, { fromView: true }), 'invalid_state');
-  await rejects(view.groupDeclineInvite({ payload }, { fromView: true }), 'invalid_state');
-  await view.groupDeclineInvite({ payload: { ...payload, admitHash } }, { fromView: true });
-  assert.deepEqual(await pending(), [second.admitHash]);
-  await view.groupAcceptInvite({ payload: { ...payload, admitHash: second.admitHash } }, { fromView: true });
-  assert.ok((await b.engine.membership.getGroup(group)).active);
 });
 
 test('公开取件从签发消息的机器取得原件和预览，无消息时仍能按作者取', async () => {
@@ -109,19 +79,6 @@ test('公开取件从签发消息的机器取得原件和预览，无消息时�
     },
   });
   for (const sha256 of [file, preview, other]) assert.equal((await view.fetchGroupAttachment({ group, fromAuthor, sha256 })).sha256, sha256);
-});
-
-test('持有机已换身份时拒绝旧身份的同意邀请，并保留原邀请', async t => {
-  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
-  net.befriend(a, b);
-  const { group } = await a.engine.membership.createGroup({ title: '小组' });
-  const { admitHash } = await a.engine.membership.inviteFriend(group, { author: b.root });
-  await until(async () => (await b.engine.membership.listPendingInvites()).length === 1, 'B 收到邀请');
-  const owner = b.root, view = bridgeOf(b);
-  b.rebind();
-  await rejects(view.groupAcceptInvite({ payload: { expectedRoot: owner, group, admitHash } }, { fromView: true }), 'invalid_state');
-  assert.equal((await b.engine.membership.getGroup(group)).size, 0);
-  assert.equal((await b.engine.membership.listPendingInvites()).length, 1);
 });
 
 test('页面退群须携带当前身份，缺失或过时都不能代另一身份退出', async t => {

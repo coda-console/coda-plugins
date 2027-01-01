@@ -81,7 +81,6 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     const inWindow = certificate !== null && within(certificate, now());
     return { view, certificate, inWindow, canSign: view.certified && inWindow };
   }
-  const namesOf = async (view, listed) => displayNames({ view, groups: listed, invites: await groups.membership.listPendingInvites() });
 
   // 这一刻应有的 coda/session@1 记录：key → { spec, status }。
   async function projection(state) {
@@ -92,7 +91,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
     }
     // 本人几台机器都有这些群，只由其中一台发布会话。
     const claimed = await groups.membership.claimSessions(listed.map(one => one.group), provide);
-    const names = await namesOf(state.view, listed), container = { id: `${root}:groups`, title: '群聊' };
+    const names = displayNames({ view: state.view, groups: listed }), container = { id: `${root}:groups`, title: '群聊' };
     for (const one of listed) {
       if (!claimed.has(one.group)) continue;
       const reason = !one.active ? LEFT : state.canSign ? null : state.view.reason ?? EXPIRED;
@@ -294,7 +293,7 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   }
 
   async function readGroup({ root, group }, input) {
-    const page = await groups.messages.readMessages(group, input), names = await namesOf(accordView(accord), await groups.membership.listGroups());
+    const page = await groups.messages.readMessages(group, input), names = displayNames({ view: accordView(accord), groups: await groups.membership.listGroups() });
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
       : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
@@ -471,6 +470,8 @@ export async function startService(coda, { groups, now = Date.now, setTimer = se
   return {
     /** 当前这轮（及尾随的）同步跑完。 */
     settled: () => loop ?? Promise.resolve(),
+    /** 这台此刻发布着的、群 `group` 的会话记录 ID，没在发布为 undefined。 */
+    sessionOf: group => [...sessionKeys].find(([, key]) => key === `${groups.selfRoot()}:${group}`)?.[0],
     stop,
   };
 }

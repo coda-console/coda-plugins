@@ -3,28 +3,28 @@ import { test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 
 const [ME, BOB, CAROL, OTHER] = ['a1', 'b2', 'c3', 'd4'].map(hex => `ed25519:${hex.repeat(32)}`);
-const GROUP = `grp:${'1'.repeat(32)}`, INVITED = `grp:${'2'.repeat(32)}`;
+const GROUP = `grp:${'1'.repeat(32)}`, SECOND = `grp:${'2'.repeat(32)}`;
 const A = { id: 'a', name: '工作 Mac' }, B = { id: 'b', name: '家里 Mac' };
 const member = (author, name, extra = {}) => ({ author, name, self: false, link: 'none', blocked: false, ...extra });
 const group = (title = '小组', extra = {}) => ({
-  group: GROUP, title, name: title, size: 5, active: true, members: [member(ME, '我', { self: true })], neighbors: {}, incoming: [], ...extra,
+  group: GROUP, title, name: title, size: 5, active: true, members: [member(ME, '我', { self: true })], invited: [], neighbors: {}, incoming: [], ...extra,
 });
 const snapshot = (extra = {}) => ({
-  v: 3, root: ME, certActive: true, provideSessions: true,
-  groups: [], pendingInvites: [], friends: [], blocked: [], ...extra,
+  v: 4, root: ME, certActive: true, provideSessions: true,
+  groups: [], friends: [], blocked: [], ...extra,
 });
 
-async function open(t, reads, actions = {}, sealFriendInvite) {
-  let page;
+async function open(t, reads, actions = {}, { sealFriendInvite, args } = {}) {
+  let page, context;
   const coda = {
-    sealFriendInvite, machine: A, machines: reads.b ? [A, B] : [A], header: async () => {},
+    sealFriendInvite, args, on: (type, listener) => { assert.equal(type, 'context'); context = listener; }, machine: A, machines: reads.b ? [A, B] : [A], header: async () => {},
     async postMessage(msg, { machine }) {
       setImmediate(async () => {
         const reply = { type: 'reply', rid: msg.rid };
         try {
           const read = reads[machine];
           if (msg.type === 'groupSnapshot' && read instanceof Error) throw read;
-          const value = msg.type === 'groupSnapshot' ? read : await actions[msg.type](msg.payload ?? msg, machine);
+          const value = msg.type === 'groupSnapshot' ? await read : await actions[msg.type](msg.payload ?? msg, machine);
           page.reply({ ...reply, ok: true, value }, { id: machine });
         } catch (error) {
           page.reply({ ...reply, ok: false, error: error.message, effects: error.effects }, { id: machine });
@@ -34,7 +34,7 @@ async function open(t, reads, actions = {}, sealFriendInvite) {
   };
   page = await openPage(t, 'plugins/friend-chat/view/app.mjs', coda);
   await flush();
-  return page;
+  return Object.assign(page, { context: async next => { context({ args: next }); await flush(); } });
 }
 
 const labeled = (page, label) => page.all(n => n.attrs['aria-label'] === label)[0];
@@ -47,19 +47,17 @@ async function openGroup(page, title) {
   await flush();
 }
 
-test('合并本人各台的群、待办与拉黑名单，群资料和连接状态可来自不同机器', async t => {
+test('合并本人各台的群与拉黑名单，群资料和连接状态可来自不同机器', async t => {
   const mine = member(ME, '我', { self: true });
   const page = await open(t, {
     a: snapshot({
       groups: [group('旧群名', { size: 4, members: [mine, member(BOB, 'Bob', { link: 'ready' })] })],
-      pendingInvites: [{ group: INVITED, admitHash: '1'.repeat(64), title: '等我确认的群', inviter: { author: BOB, name: 'Bob' } }],
     }),
     b: snapshot({
       groups: [group('新群名', { members: [mine, member(BOB, 'Bob')] })],
       blocked: [{ author: OTHER, name: '已屏蔽的好友', since: 1 }],
     }),
   });
-  assert.match(page.text(), /等我确认的群/);
   assert.match(page.text(), /已屏蔽的好友/);
   assert.doesNotMatch(page.text(), /旧群名/);
   await openGroup(page, '新群名');
@@ -213,11 +211,11 @@ test('取消封装好友邀请不提交，重试仍由收到申请的机器办�
   const page = await open(t, reads, {
     'friend-request-prepare': ({ group, requestId }, machine) => { prepared.push([machine, group, requestId]); return { request }; },
     'friend-request-approve': ({ group, requestId, envelope }, machine) => { approved.push([machine, group, requestId, envelope]); return {}; },
-  }, async input => {
+  }, { sealFriendInvite: async input => {
     sealed.push(input);
     if (sealed.length === 1) throw Object.assign(new Error('取消'), { code: 'canceled' });
     return envelope;
-  });
+  } });
   await click(page, '同意加好友');
   assert.deepEqual(sealed, [{ machine: 'b', request }]);
   assert.deepEqual(approved, []);
@@ -259,4 +257,77 @@ test('留空建群：不拦、不带群名；回执未决时按没写群名的�
   await flush();
   assert.match(page.text(), /群名已更新/);
   assert.equal(labeled(page, '群名').value, '两家人');
+});
+
+test('已邀请列在成员下面：按人合一行、状态取最好的，任一台已把他列为成员就不列，没有人就没有这一栏', async t => {
+  const mine = member(ME, '我', { self: true }), invitee = (author, name, state) => ({ author, name, state });
+  const reads = {
+    a: snapshot({ groups: [group('小组', { invited: [invitee(BOB, 'Bob', 'outdated'), invitee(CAROL, 'Carol', 'delivered'), invitee(OTHER, 'Dave', 'waiting')] })] }),
+    b: snapshot({ groups: [group('小组', { size: 4, members: [mine, member(OTHER, 'Dave')], invited: [invitee(BOB, 'Bob', 'waiting'), invitee(CAROL, 'Carol', 'waiting')] })] }),
+  };
+  const page = await open(t, reads);
+  await openGroup(page, '小组');
+  assert.match(page.text(), /已邀请2Bob等对方上线.*Carol已送达/);
+  assert.doesNotMatch(page.text(), /Dave/);
+  reads.b = new Error('离线');
+  await click(page, '刷新');
+  assert.match(page.text(), /已邀请3Bob对方要升级到 0\.13\.0/);
+  reads.a = snapshot({ groups: [group()] });
+  await click(page, '刷新');
+  assert.doesNotMatch(page.text(), /已邀请/);
+});
+
+test('带会话 ID 打开只看那一个群：直接展开、没有整页的栏目；换机器发布仍是它，换了参数切过去，去掉参数回到整页', async t => {
+  const incoming = name => [{ requestId: name, requester: BOB, name, expires: 4_000_000_000_000, receivedAt: 1 }];
+  const first = extra => group('甲群', { incoming: incoming('甲群的申请'), invited: [{ author: CAROL, name: 'Carol', state: 'waiting' }], ...extra });
+  const second = group('乙群', { group: SECOND, session: 's2', incoming: incoming('乙群的申请') });
+  const reads = { a: snapshot({ groups: [first(), second] }), b: snapshot({ groups: [first({ session: 's1' })] }) };
+  const page = await open(t, reads, {}, { args: { session: 's1' } });
+  const shows = (title, others) => {
+    for (const label of ['邀请好友入群', '成员', title, `${title}的申请`, '个人证书有效']) assert.ok(page.text().includes(label), label);
+    for (const label of ['我的群聊', '拉黑名单', '新建群聊', others]) assert.ok(!page.text().includes(label), label);
+    assert.ok(page.button('退出群聊') && labeled(page, '群名').isConnected);
+    assert.equal(page.all(n => 'aria-expanded' in n.attrs).length, 0, '不能收起');
+  };
+  shows('甲群', '乙群');
+  assert.match(page.text(), /已邀请1Carol/);
+  reads.b = snapshot({ groups: [first()] });
+  reads.a = snapshot({ groups: [first({ session: 's3' }), second] });
+  await click(page, '刷新');
+  shows('甲群', '乙群');
+  await page.context({ session: 's2' });
+  shows('乙群', '甲群');
+  await page.context({});
+  assert.match(page.text(), /我的群聊2.*拉黑名单/);
+});
+
+test('单群页：各台都读过仍对不上才说找不到，不退回整页；在成员行拉黑的结果看得到', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const late = deferred(), reads = { a: snapshot({ groups: [group('小组', { members: [member(BOB, 'Bob')] })] }), b: late.promise };
+  const page = await open(t, reads, { groupBlock: () => ({}) }, { args: { session: 's1' } });
+  assert.match(page.text(), /正在读取/);
+  assert.doesNotMatch(page.text(), /找不到这个群/);
+  late.resolve(snapshot());
+  await flush();
+  assert.match(page.text(), /找不到这个群，可能已退出或还没同步到这台电脑/);
+  assert.doesNotMatch(page.text(), /我的群聊|小组/);
+  reads.a.groups[0].session = 's1';
+  await click(page, '刷新');
+  await click(page, '拉黑');
+  assert.match(page.text(), /拉黑「Bob」.*已拉黑/);
+});
+
+test('共享两个群的人只在乙群申请过好友：单开甲群没有同意入口，单开乙群和整页都有', async t => {
+  const request = { requestId: 'r', expires: 4_000_000_000_000 }, bob = friend => ({ members: [member(ME, '我', { self: true }), member(BOB, 'Bob', { friend: { status: 'incoming', ...request, ...friend } })] });
+  const reads = { a: snapshot({ groups: [group('甲群', { session: 's1', ...bob({ group: SECOND }) }),
+    group('乙群', { group: SECOND, session: 's2', ...bob(), incoming: [{ ...request, requester: BOB, name: 'Bob', receivedAt: 1 }] })] }) };
+  const page = await open(t, reads, {}, { args: { session: 's1' } });
+  const entries = () => [page.all(n => n.tag === 'button' && n.textContent === '同意加好友').length, page.text().includes('对方申请加你')];
+  assert.match(page.text(), /甲群.*Bob/);
+  assert.deepEqual(entries(), [0, false]);
+  await page.context({ session: 's2' });
+  assert.deepEqual(entries(), [2, true]);
+  await page.context({});
+  await openGroup(page, '甲群');
+  assert.deepEqual(entries(), [2, true]);
 });

@@ -1,7 +1,7 @@
 // 群同步的传输：本机那条 friend-chat/group-sync@1 记录（key `local`）上对相邻的直连好友开的三条窄流，与经好友通道拨对端同三条流的出站同步
 // （半双工：POST 发完整请求体再读回答，GET 长读 ndjson）。这里只管入站解析与回答、出站开流、按对端机器记的游标、长读的订阅与唤醒、
 // 连接的重试、中止与释放；放不放行、谁在籍、入账、邀请验收与入群证明都交给群引擎共用的账本与身份（成员见 group-engine.mjs 的 startGroupEngine）：
-// - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`，形状对了交给引擎验收，通过只记为待处理邀请；
+// - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`，形状对了交给引擎验收，通过就当场入群；
 // - `POST sync`：`pull` 按游标分页补齐（双方都须是活跃成员），`push` 推送事件；来访者还不是成员时整批交给引擎的自证入群窄通道；
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
 // 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，

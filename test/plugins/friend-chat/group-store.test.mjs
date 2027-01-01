@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, mock, test } from 'node:test';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
-import { GROUP, KA, KB, KX, MA, MB, MX, T0, chain } from './group-fixtures.mjs';
+import { GROUP, KA, KB, MA, MB, T0, chain } from './group-fixtures.mjs';
 
 const SELF = KA, A1 = { author: KA, machine: MA };
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -29,11 +29,11 @@ test('重启恢复：重放 events.ndjson 与 state.json 后消息游标、成�
   // 乱序喂入：入账顺序（logSeq）由级联决定，重启后必须一模一样。
   await store.ingest(GROUP, items(records.toReversed()));
   await store.ingest(GROUP, items([b.neighbors([A1]), c.sign('profile', { title: '新名' }), c.sign('text', { text: 'c2' })]));
-  await store.setMeta(GROUP, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } } });
+  await store.setMeta(GROUP, { peerCursors: { [KB]: '7' } });
   const before = await snapshot(store);
   assert.equal(before.info.title, '新名');
   assert.deepEqual(before.info.neighbors.map(one => one.author), [KB]);
-  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
+  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingLeavePeers: [] });
   const reopened = createGroupStore(stateDir, SELF);
   assert.deepEqual(await snapshot(reopened), before);
   // 重启后接着收：消息按签名排序，已有的不重复。
