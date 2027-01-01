@@ -989,7 +989,8 @@ test('Claude\'s questions are a plain form: a choice per question, one of them t
   const asking = c.query.options.canUseTool('AskUserQuestion', input, { signal: new AbortController().signal, toolUseID: 'ask-1' });
   const request = await c.asked('elicitation/create');
   const choices = [{ const: 'A', title: 'A — 第一种' }, { const: 'B', title: 'B' }, { const: OTHER, title: '其他（写在下面）' }];
-  assert.deepEqual(request.params, { sessionId: c.sessionId, toolCallId: 'ask-1', mode: 'form', message: 'Claude 需要你的回答', requestedSchema: { type: 'object', properties: {
+  assert.deepEqual(request.params, { sessionId: c.sessionId, toolCallId: 'ask-1', mode: 'form', message: 'Claude 需要你的回答', _meta: { coda: { supplement: { images: true } } },
+    requestedSchema: { type: 'object', properties: {
     q0: { title: '选一个', description: '方式', type: 'string', oneOf: choices }, q0_other: { type: 'string', title: '其他' },
     q1: { title: '选多个', description: '', type: 'array', items: { anyOf: [{ const: 'X', title: 'X' }, { const: 'Y', title: 'Y' }, { const: OTHER, title: '其他（写在下面）' }] }, minItems: 1 },
     q1_other: { type: 'string', title: '其他' } }, required: ['q0', 'q1'] } });
@@ -1012,6 +1013,194 @@ test('a declined question tells Claude the host\'s reason as it is; a decline wi
     { behavior: 'deny', message: '  契约开发运行期间不找用户。\n自己定。' });
   assert.deepEqual(await ask({ action: 'decline', _meta: { coda: { reason: '' } } }, 'r-2'), { behavior: 'deny', message: '用户取消了问答' });
   assert.deepEqual(await ask({ action: 'cancel', _meta: { coda: { reason: '不该用' } } }, 'r-3'), { behavior: 'deny', message: '用户取消了问答' });
+  // What Coda says of a card the user did not answer and said why of.
+  assert.deepEqual(await ask({ action: 'decline', _meta: { coda: { reason: '用户没有回答，原因：先别做' } } }, 'r-4'), { behavior: 'deny', message: '用户没有回答，原因：先别做' });
+});
+
+test('a picture in an option\'s preview is shown with the option; the value handed back stays its label', async t => {
+  const c = await setup(t); await c.open();
+  const options = [
+    { label: '只有图', preview: '布局草图：\n\n![草图](/tmp/a.png)\n![第二张](/tmp/b.png)' },
+    { label: '有说明', description: '左右分栏', preview: '![分栏](</tmp/two words/c.jpg> "分栏")' },
+    { label: '说明里有图', description: '![已有](/tmp/d.png)', preview: '![草图](/tmp/a.png)' },
+    { label: '名字里有图 ![名](/tmp/e.webp)', preview: '![草图](/tmp/a.png)' },
+    { label: '说明里是网页图', description: '![网](https://example.com/w.png)', preview: '![草图](/tmp/a.png)' },
+    { label: '没有本机图', description: '纯文字', preview: '```\n+---+\n```\n![网](https://example.com/w.png) `![引](/tmp/q.png)` ![文](/tmp/notes.txt) ![相](sketch.png)' },
+  ];
+  const titles = ['只有图 — ![草图](/tmp/a.png)', '有说明 — 左右分栏 ![分栏](</tmp/two words/c.jpg> "分栏")', '说明里有图 — ![已有](/tmp/d.png)',
+    '名字里有图 ![名](/tmp/e.webp)', '说明里是网页图 — ![网](https://example.com/w.png) ![草图](/tmp/a.png)', '没有本机图 — 纯文字'];
+  const input = { questions: [{ question: '选一个', options, multiSelect: false }, { question: '选多个', options, multiSelect: true }] };
+  for (const context of [{}, { agentID: 'agent-1' }]) {
+    const { request, answered } = await asks(c, input, context);
+    const choices = [...options.map(({ label }, i) => ({ const: label, title: titles[i] })), { const: OTHER, title: '其他（写在下面）' }];
+    assert.deepEqual(request.params.requestedSchema.properties.q0.oneOf, choices);
+    assert.deepEqual(request.params.requestedSchema.properties.q1.items.anyOf, choices);
+    c.answer(request.id, { action: 'accept', content: { q0: '只有图', q1: ['有说明', '没有本机图'] } });
+    assert.deepEqual((await answered).updatedInput.answers, { 选一个: '只有图', 选多个: '有说明, 没有本机图' });
+  }
+});
+
+// What the user adds to an answer (`_meta.coda.supplement`): text, written with the last question, and pictures, a message into
+// the turn that asked.
+const ONE = { questions: [{ question: '选一个', options: [{ label: 'A' }, { label: 'B' }], multiSelect: false }] };
+const TWO = { questions: [...ONE.questions, { question: '选多个', options: [{ label: 'X' }], multiSelect: true }] };
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const picture = { type: 'image', mimeType: 'image/png', data: PIXEL };
+const added = (note, ...blocks) => ({ _meta: { coda: { supplement: [{ type: 'text', text: note }, ...blocks] } } });
+const accepted = (more = {}) => ({ action: 'accept', content: { q0: 'A', q1: ['X'] }, ...more });
+// The message the pictures went in as, as Claude Code is given it.
+const pictured = m => Array.isArray(m.message.content) && m.message.content.some(block => block.type === 'image');
+const IMAGE = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PIXEL } };
+async function asks(c, input = ONE, context = {}) {
+  const answered = c.query.options.canUseTool('AskUserQuestion', input, { signal: new AbortController().signal, toolUseID: 'ask', ...context });
+  return { request: await c.asked('elicitation/create'), answered };
+}
+// A turn at a tool call that goes on until `.finish-tool`, asking while it does.
+async function askingTurn(t) {
+  const c = await setup(t); await c.open();
+  const prompt = c.prompt('tool-round');
+  await until(() => c.updates().some(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'tool-round'));
+  return { c, prompt };
+}
+const own = c => c.waits().filter(w => w.title === 'Claude 自主继续');
+
+test('the text added to an answer is the note of the last question, said to be of the whole card where there are several', async t => {
+  const c = await setup(t); await c.open();
+  for (const [input, note, notes] of [
+    [ONE, '先别动数据库\n- /tmp/a.log', { 选一个: { notes: '先别动数据库\n- /tmp/a.log' } }],
+    [TWO, '按这个来', { 选多个: { notes: '对整张卡的补充（不只这一题）：按这个来' } }],
+  ]) {
+    const { request, answered } = await asks(c, input);
+    c.answer(request.id, accepted(added(note)));
+    const { behavior, updatedInput } = await answered;
+    assert.equal(behavior, 'allow');
+    assert.deepEqual(updatedInput.annotations, notes);
+    assert.equal(updatedInput.answers['选一个'], 'A');
+  }
+  const { request, answered } = await asks(c);
+  c.answer(request.id, accepted());
+  assert.deepEqual((await answered).updatedInput, { ...ONE, answers: { 选一个: 'A' } });
+  assert.equal(c.query.received.length, 0, 'text alone sends no message');
+});
+
+test('a subagent\'s question takes text alone: a message would go to the main thread', async t => {
+  const c = await setup(t); await c.open();
+  const { request, answered } = await asks(c, ONE, { agentID: 'agent-1' });
+  assert.deepEqual(request.params._meta, { coda: { supplement: {} } });
+  c.answer(request.id, accepted(added('看这个', picture)));
+  await answered;
+  assert.equal(c.query.received.length, 0);
+});
+
+test('pictures added to an answer go into the turn that asked, which takes them at its tool round and ends as usual', async t => {
+  const { c, prompt } = await askingTurn(t);
+  const { request, answered } = await asks(c);
+  c.answer(request.id, accepted(added('看这张', picture, { type: 'image', mimeType: 'image/heic', data: 'AAAA' }, { type: 'image', mimeType: 'image/png' })));
+  assert.equal((await answered).updatedInput.annotations['选一个'].notes, '看这张');
+  await until(() => c.query.received.length === 2);
+  const [, sent] = c.query.received;
+  assert.equal(sent.priority, 'next');
+  // Those the Messages API does not take are left to their paths in the text.
+  assert.deepEqual(sent.message.content, [{ type: 'text', text: '用户回答提问时附上的图片：' }, IMAGE]);
+  await writeFile(join(c.cwd, '.finish-tool'), '');
+  assert.deepEqual((await prompt).result, { stopReason: 'end_turn' });
+  assert.ok(c.said().some(said => said.startsWith('插话：') && said.includes(PIXEL)), 'taken into the turn');
+  assert.deepEqual(c.updates().filter(u => u.sessionUpdate === 'user_message_chunk'), [], 'no message of the user\'s in Coda');
+  assert.equal(own(c).length, 0);
+  assert.deepEqual((await c.prompt('之后的一轮')).result, { stopReason: 'end_turn' });
+});
+
+test('pictures the turn ended before taking are waited for: the prompt is answered once they are taken', async t => {
+  const c = await setup(t); await c.open();
+  const prompt = c.prompt('until-end');
+  await until(() => c.said().includes('等着结束'));
+  const { request, answered } = await asks(c);
+  c.answer(request.id, accepted(added('', picture)));
+  await answered;
+  await until(() => c.query.received.some(pictured));
+  await writeFile(join(c.cwd, '.end-turn'), '');
+  assert.deepEqual((await prompt).result, { stopReason: 'end_turn' });
+  const ran = c.out.findIndex(m => m.params?.update?.content?.text === '看到了图片');
+  assert.ok(ran >= 0 && ran < c.out.findIndex(m => m.result?.stopReason === 'end_turn'), 'answered after the turn that took them');
+  assert.equal(own(c).length, 0);
+});
+
+test('a turn stopped takes the pictures not taken yet with it, and none are sent for an answer that comes after the stop', async t => {
+  const c = await setup(t); await c.open();
+  const prompt = c.prompt('hold');
+  await until(() => c.said().includes('holding'));
+  const first = await asks(c);
+  c.answer(first.request.id, accepted(added('', picture)));
+  await first.answered;
+  await until(() => c.query.received.some(pictured));
+  c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+  assert.deepEqual((await prompt).result, { stopReason: 'cancelled' });
+  assert.deepEqual(c.query.interrupts, [{ cancelQueued: true }]);
+  assert.deepEqual((await c.prompt('之后的一轮')).result, { stopReason: 'end_turn' });
+  assert.ok(!c.said().includes('看到了图片'), 'they never ran');
+  // Stopped with its card still open: the answer that crosses the stop sends nothing.
+  const held = c.prompt('hold');
+  await until(() => c.said().filter(said => said === 'holding').length === 2);
+  const second = await asks(c);
+  c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+  await until(() => c.query.interrupts.length === 2);
+  c.answer(second.request.id, accepted(added('', picture)));
+  await second.answered;
+  assert.deepEqual((await held).result, { stopReason: 'cancelled' });
+  assert.equal(c.query.received.filter(pictured).length, 1);
+});
+
+test('an answer with pictures is given once Claude Code has queued them: a stop meanwhile stops it, and it waits two seconds at most', async t => {
+  const { c, prompt } = await askingTurn(t);
+  const answering = async () => {
+    const { request, answered } = await asks(c), asked = { given: null };
+    asked.answered = answered.then(result => (asked.given = result));
+    const sent = c.query.received.filter(pictured).length;
+    c.answer(request.id, accepted(added('', picture)));
+    await until(() => c.query.received.filter(pictured).length > sent);
+    return asked;
+  };
+  // Claude Code is still at the pictures: the answer is not given, and is once they are queued.
+  let release = c.query.slowPictures();
+  const slow = await answering();
+  await delay(100);
+  assert.equal(slow.given, null, 'not given while the pictures are being processed');
+  release();
+  assert.equal((await slow.answered).behavior, 'allow');
+  assert.equal(c.query.inbox.filter(pictured).length, 1, 'queued by the time the answer is given');
+  // Nothing says they are queued: given all the same, after two seconds.
+  release = c.query.slowPictures();
+  const since = performance.now(), unsaid = await answering();
+  assert.equal((await unsaid.answered).behavior, 'allow');
+  assert.ok(performance.now() - since >= 1900, 'waited for, but not for ever');
+  release();
+  await until(() => c.query.inbox.filter(pictured).length === 2);
+  // Stopped while waiting: the wait ends there, and the answer is not given.
+  release = c.query.slowPictures();
+  const stopped = await answering(), at = performance.now();
+  c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+  assert.deepEqual(await stopped.answered, { behavior: 'deny', message: '问答已失效' });
+  assert.ok(performance.now() - at < 1500, 'at once');
+  release();
+  await writeFile(join(c.cwd, '.finish-tool'), '');
+  assert.deepEqual((await prompt).result, { stopReason: 'cancelled' });
+});
+
+test('asked in a turn of Claude\'s own, the pictures go into it; a stop drops those not taken and the next prompt is not held by them', async t => {
+  const c = await setup(t); await c.open();
+  const end = c.query.own();
+  await c.emit();
+  const { request, answered } = await asks(c);
+  c.answer(request.id, accepted(added('', picture)));
+  await answered;
+  await until(() => c.query.received.some(pictured));
+  c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+  await until(() => c.query.interrupts?.length);
+  assert.deepEqual(c.query.interrupts, [{ cancelQueued: true }]);
+  await until(() => c.session.steering.size === 0);
+  end();
+  assert.deepEqual((await c.prompt('之后的一轮')).result, { stopReason: 'end_turn' });
+  assert.ok(!c.said().includes('看到了图片'));
 });
 
 test('an MCP server\'s form passes as it is, and its link is a link', async t => {

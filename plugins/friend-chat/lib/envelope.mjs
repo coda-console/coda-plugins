@@ -2,6 +2,7 @@
 import { isAuthor } from '@coda-console/protocol/accord';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
+import { invalidInput, unsupported } from './errors.mjs';
 
 const MAX_BODY_BYTES = 60000, MAX_ID = 2048;
 const MEDIA = new Set(['audio', 'image', 'video', 'file']);
@@ -11,12 +12,6 @@ export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024, MAX_ATTACHMENTS = 9, MAX_
 export const MAX_VOICE_SECONDS = 60;
 // 一条消息里缩略图合计至多这么多；带附件的正文内容另给信封的其余字段留 1 KiB。
 const MAX_THUMBS_BYTES = 36 * 1024, MAX_CONTENT_BYTES = MAX_BODY_BYTES - 1024;
-
-export function invalidInput(message) {
-  return Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
-}
-
-export const unsupported = message => Object.assign(new Error(message), { code: 'unsupported', effects: 'none' });
 
 const isText = value => typeof value === 'string' && value.length > 0 && value.isWellFormed();
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);

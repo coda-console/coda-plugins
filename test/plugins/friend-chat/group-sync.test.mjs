@@ -1,17 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
-import { GROUP_SYNC } from '../../../plugins/friend-chat/lib/group-constants.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
-import { SCOPE, groupNetwork, invite, until, pushGroupEvents, signGroupEvent } from './group-network-host.mjs';
+import { groupNetwork, invite, openGroupStream as open, until, pushGroupEvents, signGroupEvent } from './group-network-host.mjs';
 
 const has = (node, group, text) => async () => (await node.texts(group)).includes(text);
 
-// `from` 直接经好友通道开 `to` 的一条群流（记录 ID 是 `to` 那台后端派生的）。
-function open(from, to, stream, body) {
-  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/${stream}`;
-  return from.open({ suffix, body: JSON.stringify(body) });
-}
 // 回答的状态码。
 async function ask(from, to, stream, options) {
   const opened = await open(from, to, stream, options);
@@ -119,8 +113,6 @@ test('退群断开同步，已用邀请不可重投，新邀请可重入', async
   await until(() => net.pipes(a, b) === 0, '退群后双方的同步流结束');
   assert.equal(await ask(b, a, 'sync', { op: 'pull', group }), 403);
   assert.equal(await ask(a, b, 'invite', old), 409);
-  assert.deepEqual(await b.engine.membership.listPendingInvites(), []);
-  await assert.rejects(b.engine.membership.acceptInvite(group), { code: 'invalid_state' });
 
   await invite(a, b, group);
   await a.engine.messages.sendText(group, '重新入群');

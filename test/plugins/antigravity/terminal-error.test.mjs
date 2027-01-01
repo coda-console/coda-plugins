@@ -51,6 +51,14 @@ async function turn(t, updates, { error } = {}) {
   return { p, messages, request, sessionId, prompt, seen: () => messages.map(label) };
 }
 
+test('a colon followed by end_turn finishes the original prompt without asking agy again', async t => {
+  const { prompt, seen, sessionId } = await turn(t, [chunk('请拍板议题 2 的方向'), chunk('：'), usage]);
+  const { result } = await prompt();
+  assert.equal(result.stopReason, 'end_turn');
+  assert.deepEqual(result.received, { sessionId, prompt: [{ type: 'text', text: 'go' }] });
+  assert.deepEqual(seen(), ['text:请拍板议题 2 的方向', 'text:：', 'usage_update']);
+});
+
 test('the notice is told from an agent message that is exactly that one line, with a 4xx or 5xx code', () => {
   const message = text => ({ method: 'session/update', params: { sessionId: 's', update: chunk(text) } });
   assert.equal(terminalErrorNotice(message(`\n⚠ ${NOT_FOUND}\n`)), NOT_FOUND);

@@ -28,10 +28,6 @@ export const withUsage = (error, usage) => ({ ...error, data: { ...error.data, _
 // What was used with no answer to tell it: a report of its own, of no wait (docs/agent-protocol.md「`_coda/wait`」).
 export const usageReport = (sessionId, usage) => ({ jsonrpc: '2.0', method: '_coda/wait', params: { sessionId, waitId: `coda-antigravity-usage-${randomUUID()}`, state: 'done', usage } });
 
-// agy's `usage` is of the one prompt it answers: the counts of the two add up, and one that only one of them has is kept.
-export const sum = (a, b) => a && b ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])]
-  .map(key => [key, typeof a[key] === 'number' && typeof b[key] === 'number' ? a[key] + b[key] : b[key] ?? a[key]])) : b ?? a;
-
 // What one prompt of agy's has used: `total` as last told, `marks` the same by the end of each ten minutes: ten minutes -> { at, counts }.
 export class PromptCounts {
   total = null; marks = new Map();
@@ -59,14 +55,6 @@ export class PromptCounts {
     return cells;
   }
 }
-export const joined = (a, b) => {
-  const cells = new Map(a);
-  for (const [slot, { at, counts }] of b) {
-    const before = cells.get(slot);
-    cells.set(slot, before ? { at: Math.max(at, before.at), counts: Object.fromEntries(COUNTS.map(field => [field, before.counts[field] + counts[field]])) } : { at, counts });
-  }
-  return cells;
-};
 
 // `usage` told at `now`, parted by the ten minutes of `cells` where some of it is of others than now's; else as it is.
 export function timed(usage, cells, asked, now) {
@@ -78,9 +66,9 @@ export function timed(usage, cells, asked, now) {
 }
 
 // What is used is told Coda as the turn goes, where its `initialize` takes that. `read(sessionId)`: what of the session is used and not written
-// to Coda yet; `settled(sessionId, report)`: an answer of it is, or a report with usage (`report`); `write` writes a message to Coda. A relay
-// tells it what Coda asks (`asked`) and, of each message, that it is written (`written`): right after a prompt's answer, or a report with
-// usage, what is left is told.
+// to Coda yet; `settled(sessionId)`: an answer of it is, or a report with usage; `write` writes a message to Coda. A relay tells it what
+// Coda asks (`asked`) and, of each message, that it is written (`written`): right after a prompt's answer, or a report with usage, what is
+// left is told.
 export function toldAsItGoes({ read, settled, write }) {
   const prompts = new Map(), live = new LiveUsage({ read, say: write });
   return {
@@ -90,7 +78,7 @@ export function toldAsItGoes({ read, settled, write }) {
       else if (method === 'session/prompt' && id !== undefined) prompts.set(id, params?.sessionId);
     },
     written({ method, id, params }) {
-      if (method === '_coda/wait' && params?.usage) { settled(params.sessionId, true); live.handed(params.sessionId); return; }
+      if (method === '_coda/wait' && params?.usage) { settled(params.sessionId); live.handed(params.sessionId); return; }
       if (method || !prompts.has(id)) return;
       const sessionId = prompts.get(id);
       prompts.delete(id); settled(sessionId); live.handed(sessionId);

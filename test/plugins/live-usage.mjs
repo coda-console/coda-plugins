@@ -50,6 +50,12 @@ export function audit(messages, prompts, sessionId) {
   return told;
 }
 
+// NODE_OPTIONS for an entry whose clock stands at CLOCK[0], and goes on ten minutes each time it has told what is used as the turn goes: of a turn
+// with two requests the first is of CLOCK[0]'s ten minutes, the second and the answer of CLOCK[1]'s, however long they take.
+export const CLOCK = ['2026-12-31T10:05:00.000Z', '2026-12-31T10:15:00.000Z'];
+export const CLOCKED = `--import=data:text/javascript,${encodeURIComponent(`let now = ${Date.parse(CLOCK[0])}; Date.now = () => now;
+  const { write } = process.stdout; process.stdout.write = function (data, ...rest) { if (String(data).includes('"liveUsage":{"')) now += 600_000; return write.call(this, data, ...rest); };`)}`;
+
 // What a turn lent is settled by, of its `usage` and the model its session is on (the backend's shared/domain/usage.mjs normalizeTurnUsage and
 // session-config/runtime-executions.mjs withModel, told again here): the counts by model, each model's added up whatever their times, named by
 // the session's model where the usage names none; and what the friends plugin charges for it.

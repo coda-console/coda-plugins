@@ -11,7 +11,7 @@ import { AgentProcess } from '../../helpers/agent.mjs';
 import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
-import { TAKES, audit, liveOf, settled, tokens, usageIn, validWait } from '../live-usage.mjs';
+import { CLOCK, CLOCKED, TAKES, audit, liveOf, settled, tokens, usageIn, validWait } from '../live-usage.mjs';
 import { Turns } from '../../../plugins/antigravity/agent/turns.mjs';
 import { toldAsItGoes } from '../../../plugins/antigravity/agent/usage.mjs';
 import { session as fakeSession } from './ids.mjs';
@@ -23,18 +23,18 @@ const usageUpdate = turnUsage => ({ sessionUpdate: 'usage_update', used: 10, siz
 const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
 
 // A relay as the ordinary entry is: what Coda asks, what agy says, what is written to Coda in order.
-function relay(t, { params = TAKES, model = MODEL, lent = false } = {}) {
+function relay(t, { params = TAKES, model = MODEL } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-31T10:05:00Z') });
-  const messages = [], prompts = [], asked = [], write = message => messages.push(message);
-  const turns = new Turns({ lent, input: () => ({ write: line => asked.push(JSON.parse(line)) }), warn() {}, changed: id => live.changed(id) });
-  const live = toldAsItGoes({ read: id => turns.unsaid(id), settled: (id, report) => turns.settled(id, report), write });
+  const messages = [], prompts = [], write = message => messages.push(message);
+  const turns = new Turns({ warn() {}, changed: id => live.changed(id) });
+  const live = toldAsItGoes({ read: id => turns.unsaid(id), settled: id => turns.settled(id), write });
   const coda = message => { turns.heard(message); live.asked(message); };
   const say = message => { const given = structuredClone({ jsonrpc: '2.0', ...message }), { before, keep } = turns.screen(given); for (const each of [...before, ...keep ? [given] : []]) { write(each); live.written(each); } };
   coda({ method: 'initialize', id: 'init', params });
   coda({ method: 'session/new', id: 'new', params: {} });
   say({ id: 'new', result: { sessionId: S, ...(model && { configOptions: [{ id: 'model', category: 'model', currentValue: model }] }) } });
   messages.length = 0;
-  return { turns, messages, coda, say, asked, settle() { for (const message of turns.settle()) { write(message); live.written(message); } }, tick: ms => t.mock.timers.tick(ms), told: () => audit(messages, prompts, S), update: update => say({ method: 'session/update', params: { sessionId: S, update } }),
+  return { messages, coda, say, tick: ms => t.mock.timers.tick(ms), told: () => audit(messages, prompts, S), update: update => say({ method: 'session/update', params: { sessionId: S, update } }),
     prompt(id) { prompts.push(id); coda({ method: 'session/prompt', id, params: { sessionId: S } }); turns.begin(id, S); },
     use(...args) { this.update(usageUpdate(used(...args))); }, answer(id, usage, more = {}) { say({ id, result: { stopReason: 'end_turn', ...(usage && { usage }), ...more } }); } };
 }
@@ -55,13 +55,10 @@ test('an agy that does not tell it has none told as the turn goes, and its answe
   c.prompt(1); c.update(usageUpdate()); c.tick(7 * 60_000); c.update(usageUpdate()); c.answer(1, used(100, 10));
   assert.deepEqual(c.told(), [['batch', used(100, 10)], ['live', null]]);
 });
-test('a first answer that says nothing of what it used is told none of, once agy goes on: as the answer to the two counts it', t => {
+test('an answer that says nothing of what it used goes on as it is, and none is left', t => {
   const c = relay(t);
-  c.prompt(1); c.use(100, 10); c.update(chunk('Next:')); c.answer(1); c.tick(7 * 60_000);
-  assert.equal(c.asked.length, 1);
-  c.use(7, 1); c.answer(c.asked[0].id, used(7, 1));
-  const batch = c.messages.find(message => message.id === 1).result.usage;
-  assert.deepEqual(batch, used(7, 1)); assert.deepEqual(c.messages.map(liveOf).at(-1), null);
+  c.prompt(1); c.use(100, 10); c.answer(1);
+  assert.deepEqual(c.messages.find(message => message.id === 1).result, { stopReason: 'end_turn' }); assert.equal(liveOf(c.messages.at(-1)), null);
 });
 test('a count told outside a turn, or of another session, is none\'s', t => {
   const c = relay(t);
@@ -114,13 +111,10 @@ test('an error whose data is a text goes on as it is, what was used told in a re
   assert.deepEqual([liveOf(left), answer, liveOf(still)], [null, { jsonrpc: '2.0', id: 1, error }, null]);
 });
 test('a turn that was stopped tells what agy says it used, as before', t => {
-  for (const lent of [false, true]) {
-    const c = relay(t, { lent });
-    c.prompt(1); c.use(100, 10); c.say({ id: 1, result: { stopReason: 'cancelled', usage: used(100, 10) } });
-    c.prompt(2); c.say({ id: 2, result: { stopReason: 'cancelled' } });
-    assert.deepEqual(c.messages.filter(message => message.id).map(message => message.result), [{ stopReason: 'cancelled', usage: used(100, 10) }, { stopReason: 'cancelled' }]);
-    t.mock.timers.reset();
-  }
+  const c = relay(t);
+  c.prompt(1); c.use(100, 10); c.say({ id: 1, result: { stopReason: 'cancelled', usage: used(100, 10) } });
+  c.prompt(2); c.say({ id: 2, result: { stopReason: 'cancelled' } });
+  assert.deepEqual(c.messages.filter(message => message.id).map(message => message.result), [{ stopReason: 'cancelled', usage: used(100, 10) }, { stopReason: 'cancelled' }]);
 });
 test('over ten minutes\' end both tell each its tokens at one time, on the model asked; the total stays agy\'s', t => {
   const c = relay(t);
@@ -152,32 +146,6 @@ test('the model is the session\'s as it was last told: chosen by Coda, or by agy
   c.update({ sessionUpdate: 'config_option_update', configOptions: option('c') });
   assert.deepEqual(asked(2), new Set(['c']));
 });
-test('a turn gone on with tells both of agy\'s prompts, with the times of both', t => {
-  const c = relay(t);
-  c.prompt(1); c.use(100, 10); c.update(chunk('先确认：')); c.answer(1, used(100, 10));
-  assert.equal(c.asked.length, 1); assert.equal(c.messages.some(message => message.id === 1), false);
-  c.tick(7 * 60_000); c.use(20, 2); c.tick(1000);
-  const parts = [at('2026-12-31T10:05:00.000Z', 100, 10), at('2026-12-31T10:12:00.000Z', 20, 2)], both = { ...used(120, 12), breakdown: parts };
-  assert.deepEqual(c.messages.map(liveOf).filter(Boolean).at(-1), both);
-  c.answer(c.asked[0].id, used(20, 2));
-  assert.deepEqual(c.told().slice(-2), [['batch', both], ['live', null]]);
-});
-test('of one that agy could not go on with both are told: in the answer, or where it may be lent, and settled by its answer, the second in a report before it', t => {
-  for (const lent of [false, true]) for (const end of [{ error: { code: -1, message: 'x' } }, 'exit', 'notice', 'notice, then exit']) {
-    const c = relay(t, { lent });
-    c.prompt(1); c.use(100, 10); c.update(chunk('先确认：')); c.answer(1, used(100, 10));
-    c.tick(7 * 60_000); c.use(20, 2); c.tick(1000);
-    if (String(end).startsWith('notice')) c.update(chunk('⚠ UNAVAILABLE (code 503): No capacity available for this model'));
-    if (end === 'notice') c.answer(c.asked[0].id, used(20, 2)); else if (typeof end === 'string') c.settle(); else c.say({ id: c.asked[0].id, ...end });
-    const first = at('2026-12-31T10:05:00.000Z', 100, 10), alone = { ...used(100, 10), breakdown: [first] }, both = { ...used(120, 12), breakdown: [first, at('2026-12-31T10:12:00.000Z', 20, 2)] };
-    assert.deepEqual(c.messages.findLast(message => message.id === 1).result, { stopReason: 'end_turn', usage: lent ? alone : both });
-    // What is told never falls (audit), and comes to both in the end.
-    assert.deepEqual(c.told().slice(lent ? -5 : -3), lent ? [['live', both], ['batch', used(20, 2)], ['live', alone], ['batch', alone], ['live', null]] : [['live', both], ['batch', both], ['live', null]]);
-    assert.equal(c.messages.filter(validWait).length, lent ? 1 : 0);
-    assert.equal(c.messages.some(message => message.params?.update?.content?.text?.startsWith('⚠')), false);
-    t.mock.timers.reset();
-  }
-});
 test('what is lent settles at the same counts, under the same name and for the same money, with its times or without', t => {
   const c = relay(t);
   let id = 0;
@@ -193,7 +161,7 @@ test('what is lent settles at the same counts, under the same name and for the s
 // ── The entries.
 const S1 = fakeSession(1), FIXTURE = fileURLToPath(new URL('./fixture.mjs', import.meta.url)), quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 const TURNS = [{ updates: [usageUpdate(used(10, 1)), usageUpdate(used(20, 2)), chunk('两个决策：')], result: { usage: used(20, 2) } },
-  { updates: [usageUpdate(used(5, 1)), chunk('好。')], result: { usage: used(5, 1) } }, { updates: [usageUpdate(used(3, 1))], error: { code: -32603, message: 'x' } }, { updates: [usageUpdate(used(6, 1)), chunk('hi')], exit: 3 }];
+  { updates: [usageUpdate(used(3, 1))], error: { code: -32603, message: 'x' } }, { updates: [usageUpdate(used(6, 1)), chunk('hi')], exit: 3 }];
 // A lending runner that runs the fake agy on its own standard streams.
 function runner(home, env) {
   const hash = data => createHash('sha256').update(data).digest('hex');
@@ -215,30 +183,31 @@ else {
   return layerFixture(path, hash(bytes));
 }
 const captured = p => { let said = ''; p.child.stdout.on('data', data => { said += data; }); return () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)); };
-async function entry(t, kind, params, turns = TURNS, ids = ['p1', 'p2', 'p3']) {
+async function entry(t, kind, params, { env, model } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'antigravity-live-')));
   mkdirSync(join(home, 'bin'));
   writeFileSync(join(home, 'bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FIXTURE)}\n`, { mode: 0o755 });
-  const fake = { FAKE_AGY_TURN: JSON.stringify(turns) }, { command, isolated } = manifest('antigravity').contributes.agents[0];
+  const fake = { FAKE_AGY_TURN: JSON.stringify(TURNS) }, { command, isolated } = manifest('antigravity').contributes.agents[0];
   const p = new AgentProcess({ command: kind === 'ordinary' ? command : isolated.command, cwd: home,
-    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, 'bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
+    env: { ...process.env, ...env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, 'bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
       ...(kind === 'ordinary' ? fake : { ...runner(home, fake), CODA_ISOLATED_DIR: home, CODA_ISOLATED_MCP: 'unused' }) } });
   const messages = captured(p);
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
   await p.request('initialize', params, { timeout: 5000, id: 'init' });
   await p.request('session/new', { cwd: '/work', mcpServers: [] }, { timeout: 5000, id: 'new' });
+  if (model) await p.request('session/set_config_option', { sessionId: S1, configId: 'model', value: model }, { timeout: 5000, id: 'set' });
   const ask = id => p.request('session/prompt', { sessionId: S1, prompt: [{ type: 'text', text: 'go' }] }, { timeout: 5000, id });
-  for (const id of ids.slice(0, -1)) await ask(id);
+  for (const id of ['p1', 'p2']) await ask(id);
   const ended = new Promise(resolve => p.child.once('close', resolve));
-  await ask(ids.at(-1)).catch(() => {}); // agy exits in it: the isolated entry leaves its end to Core
+  await ask('p3').catch(() => {}); // agy exits in it: the isolated entry leaves its end to Core
   await ended;
   return messages();
 }
 for (const kind of ['ordinary', 'isolated']) {
-  test(`the ${kind} entry tells it over its own output: a turn gone on with, one that failed and one agy exited in`, async t => {
+  test(`the ${kind} entry tells it over its own output: a turn that ended well, one that failed and one agy exited in`, async t => {
     const messages = await entry(t, kind, TAKES), seen = messages.map(message => message.method ? tokens(liveOf(message)) || (liveOf(message) === null ? 'none' : undefined) : `${message.id} ${tokens(usageIn(message))}`).filter(Boolean), batch = messages.findLast(usageIn);
     // A report is not the answer of a turn; what was told within a second of the last is not told apart.
-    assert.deepEqual(seen.filter(each => typeof each !== 'number'), ['init 0', 'new 0', 'p1 28', 'none', 'p2 4', 'none', ...(kind === 'ordinary' ? ['p3 7', 'none'] : ['none'])]);
+    assert.deepEqual(seen.filter(each => typeof each !== 'number'), ['init 0', 'new 0', 'p1 22', 'none', 'p2 4', 'none', ...(kind === 'ordinary' ? ['p3 7', 'none'] : ['none'])]);
     audit(messages, ['p1', 'p2', 'p3'], S1);
     assert.equal(tokens(usageIn(batch)), 7);
     if (kind === 'ordinary') assert.deepEqual([batch.error.data._meta.coda.failure, batch.error.code], [{ kind: 'session_ended' }, -32603]);
@@ -250,16 +219,10 @@ for (const kind of ['ordinary', 'isolated']) {
     const apart = message => message.method === '_coda/wait' ? { ...message, params: { ...message.params, waitId: '' } } : message;
     assert.deepEqual(without.map(apart), withIt.filter(message => liveOf(message) === undefined).map(apart));
   });
+  test(`the ${kind} entry tells a turn over ten minutes' end with the time of each part and the model the session is on, as it opened or as chosen`, async t => {
+    for (const [model, asked] of [[undefined, 'm'], ['xh', 'xh']]) {
+      const messages = await entry(t, kind, TAKES, { env: { NODE_OPTIONS: CLOCKED }, model }), { usage } = messages.find(message => message.id === 'p1').result;
+      assert.deepEqual(usage, { ...used(20, 2), breakdown: CLOCK.map(time => ({ ...at(time, 10, 1), asked })) });
+    }
+  });
 }
-test('the isolated entry hands over what the second part used before the answer of the first, where that part fails or agy exits in it; the answer is as it was', async t => {
-  const answer = JSON.stringify({ jsonrpc: '2.0', id: 'p1', result: { received: { sessionId: S1, prompt: [{ type: 'text', text: 'go' }] }, stopReason: 'end_turn', config: { model: 'm', thought_level: 'medium' },
-    usage: used(20, 2), _meta: { coda: { runtimeDiagnostics: { v: 1, substrate: 'nocturne', runnerVersion: 'test' } } } } });
-  await Promise.all([{ error: { code: -32603, message: 'x' } }, { exit: 3 }].map(async end => {
-    const second = [TURNS[0], { updates: [usageUpdate(used(5, 1)), chunk('好。')], ...end }];
-    const messages = await entry(t, 'isolated', TAKES, end.exit ? second : [...second, TURNS[3]], end.exit ? ['p1'] : ['p1', 'p2']);
-    const told = audit(messages, ['p1', 'p2'], S1), until = messages.findIndex(message => message.id === 'p1'), before = messages.slice(0, until).filter(usageIn);
-    assert.deepEqual(before.map(message => [validWait(message), message.params.state, message.params.usage]), [[true, 'done', used(5, 1)]]);
-    assert.equal(told.filter(([kind]) => kind === 'batch').slice(0, 2).reduce((sum, [, batch]) => sum + tokens(batch), 0), 28);
-    assert.equal(JSON.stringify(messages[until]), answer);
-  }));
-});

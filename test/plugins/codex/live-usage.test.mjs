@@ -3,10 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { codexUsage, toldAsItGoes } from '../../../plugins/codex/agent/usage.mjs';
@@ -116,28 +118,35 @@ async function entry(t, { sealed, params = TAKES, env }) {
   // What Codex was asked of each response: whether to tell of it, and what of it not to.
   const asked = async () => [JSON.parse((await readFile(join(root, 'threads.ndjson'), 'utf8')).split('\n').find(line => line.includes('thread/start'))).params.experimentalRawEvents,
     JSON.parse(await readFile(join(root, 'initialize.json'), 'utf8')).capabilities.optOutNotificationMethods];
-  return { peer, sessionId, asked, prompt: (text, id) => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, id), messages: () => said.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+  const messages = () => said.split('\n').slice(0, -1).map(line => JSON.parse(line));
+  // Until the last told as the turn goes has come to that many tokens (0: none is left).
+  const left = async total => { for (let i = 0; i < 2000; i++) { const last = messages().map(liveOf).findLast(value => value !== undefined); if (last !== undefined && tokens(last) === total) return; await delay(5); } assert.fail(`never told ${total}: ${said}`); };
+  return { peer, sessionId, asked, messages, left, let: name => writeFile(join(root, name), ''), prompt: (text, id) => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, id) };
 }
 for (const sealed of [false, true]) {
   const name = sealed ? 'the sealed entry' : 'the ordinary entry';
   test(`${name} tells it over its own output, a subagent's after the answer too, then hands that over as Codex ends`, async t => {
     const c = await entry(t, { sealed });
     await c.prompt('late children', 'p1');
-    await c.peer.exited;
-    await new Promise(resolve => setTimeout(resolve, 250));
-    assert.deepEqual(audit(c.messages(), ['p1'], c.sessionId).map(([kind, usage]) => [kind, usage && usage.totalTokens]), [['live', 30], ['batch', 60], ['live', null], ['batch', 30], ['live', null]]);
+    await c.left(0);
+    await c.let('answered');
+    await c.left(30);
+    const closed = once(c.peer.child, 'close');
+    await c.let('end');
+    await closed;
+    assert.deepEqual(audit(c.messages(), ['p1'], c.sessionId).map(([kind, usage]) => [kind, usage && usage.totalTokens]), [['live', 30], ['batch', 60], ['live', null], ['live', 30], ['batch', 30], ['live', null]]);
     assert.deepEqual(await c.asked(), [true, ['rawResponseItem/completed']]);
   });
   test(`${name} tells it of a prompt that failed`, async t => {
     const c = await entry(t, { sealed, env: { FAKE_CODEX_MODEL_ERROR: 'usageLimitExceeded' } });
     await c.prompt('task', 'p1');
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await c.left(0);
     assert.deepEqual(audit(c.messages(), ['p1'], c.sessionId).map(([kind, usage]) => [kind, usage && usage.totalTokens]), [['live', 30], ['batch', 60], ['live', null]]);
   });
   test(`${name} tells none to a client that does not take it`, async t => {
     const c = await entry(t, { sealed, params: { protocolVersion: 1, clientCapabilities: {} } });
     assert.equal((await c.prompt('task', 'p1')).result.usage.totalTokens, 60);
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await delay(100); // none comes after either
     assert.deepEqual(c.messages().map(liveOf).filter(value => value !== undefined), []);
     assert.deepEqual(await c.asked(), [undefined, undefined]);
   });

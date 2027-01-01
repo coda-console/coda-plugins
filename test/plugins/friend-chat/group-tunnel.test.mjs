@@ -1,18 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { stat } from 'node:fs/promises';
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { duplexPair } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { test } from 'node:test';
-import { groupNetwork, invite, until } from './group-network-host.mjs';
+import { groupNetwork, invite, routed, until } from './group-network-host.mjs';
 
 const ENDPOINT = { plugin: 'friend-chat', name: 'attachment' }, POLICY = 'friend-chat';
 
 const pinned = node => ({ author: node.root, machine: node.machine });
 const sorted = (...nodes) => nodes.map(node => node.root).sort();
 
-/** 菱形群：A 建群邀 B、D，B 邀 C；等到 A 看到四人的邻居快照都齐、首选路是 A-B-C。`extra` 给另外几端的名字（不入群）。 */
+/** 菱形群：A 建群邀 B、D，B 邀 C；等到四人都看到彼此的邻居快照、A 的首选路是 A-B-C。`extra` 给另外几端的名字（不入群）。 */
 async function diamond(t, { extra = [] } = {}) {
   const net = groupNetwork(t);
   const [a, c, p, q, ...others] = await Promise.all(['A', 'C', 'P', 'Q', ...extra].map(name => net.node(name)));
@@ -24,7 +22,7 @@ async function diamond(t, { extra = [] } = {}) {
   await invite(b, c, group);
   const expected = { [a.root]: sorted(b, d), [b.root]: sorted(a, c), [c.root]: sorted(b, d), [d.root]: sorted(a, c) };
   const settled = neighbors => Object.keys(expected).every(author => JSON.stringify(neighbors[author]) === JSON.stringify(expected[author]));
-  await until(async () => settled((await a.engine.membership.getGroup(group)).neighbors), 'A 看到四人的双向邻居快照');
+  for (const node of [a, b, c, d]) await until(async () => settled((await node.engine.membership.getGroup(group)).neighbors), `${node.name} 看到四人的双向邻居快照`);
   return { net, a, b, c, d, others, group };
 }
 
@@ -100,8 +98,7 @@ test('供应端退群即中止正在传的附件，重入也不再供应旧任�
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '附件' });
   await invite(a, b, group);
-  const routeReady = async () => (await a.engine.attachments.listGroupRoutes(group, b.root)).routes.some(one => one.route);
-  await until(routeReady, '双方在籍且能取附件');
+  await routed(a, b, group);
   const bytes = randomBytes(512 * 1024);
   const { sha256 } = await b.engine.attachments.registerGroupAttachment({ group, bytes });
   const options = { group, fromAuthor: b.root, sha256 };
@@ -120,7 +117,7 @@ test('供应端退群即中止正在传的附件，重入也不再供应旧任�
   }
   await until(async () => !(await a.engine.membership.getGroup(group)).members.some(one => one.author === b.root), 'A 收到退群');
   await invite(a, b, group);
-  await until(routeReady, '重入后路由已恢复');
+  await routed(a, b, group);
   await assert.rejects(a.engine.attachments.fetchGroupAttachment(options), { code: 'not_found' });
   const replacement = await b.engine.attachments.registerGroupAttachment({ group, bytes });
   assert.deepEqual((await a.engine.attachments.fetchGroupAttachment({ ...options, sha256: replacement.sha256 })).bytes, bytes);
@@ -152,6 +149,7 @@ async function cutHalfway(t) {
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
+  await routed(a, b, group);
   const { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes });
   const fetch = () => b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 });
   const held = async () => (await stat(join(b.dir, 'group-attachments', 'partial', sha256)).catch(() => null))?.size ?? 0;
@@ -165,7 +163,7 @@ async function cutHalfway(t) {
   return { net, a, b, group, bytes, sha256, size, fetch, left: await held() };
 }
 
-test('续传：断在半路留下已收的，下次从那里接着取；offset 不合法给 invalid_request，超过总长从 0 给；退群后本机照样读回', async t => {
+test('续传：断在半路留下已收的，下次从那里接着取；没带 offset 从 0 给，不合法或超过总长给 invalid_request；退群后本机照样读回', async t => {
   const { net, a, b, group, bytes, sha256, size, fetch, left } = await cutHalfway(t);
   assert.deepEqual(await fetch(), { sha256, size });
   const sent = net.tunnels.at(-1).trace.filter(([from, kind]) => from === 'target' && kind === 'data').reduce((sum, [, , n]) => sum + n, 0);
@@ -179,34 +177,40 @@ test('续传：断在半路留下已收的，下次从那里接着取；offset �
   };
   assert.deepEqual(await at(999_990), { head: { ok: true, sha256, size, offset: 999_990 }, body: bytes.subarray(999_990) });
   assert.deepEqual(await at(size), { head: { ok: true, sha256, size, offset: size }, body: Buffer.alloc(0) });
-  for (const offset of [size + 1, undefined]) assert.deepEqual((await at(offset)).head, { ok: true, sha256, size });
-  for (const bad of [-1, 1.5, '3', null]) assert.equal((await at(bad)).head.code, 'invalid_request');
+  for (const start of [undefined, 0]) assert.deepEqual(await at(start), { head: { ok: true, sha256, size }, body: bytes });
+  for (const bad of [size + 1, -1, 1.5, '3', null]) assert.equal((await at(bad)).head.code, 'invalid_request');
 
   await b.engine.membership.leaveGroup(group);
   assert.deepEqual((await b.engine.attachments.readGroupAttachmentChunk({ group, sha256, offset: 10, length: 20 })).bytes, bytes.subarray(10, 30));
 });
 
-test('续传：对端忽略 offset、从 0 给完整正文，取件端照样收全、摘要一致', async t => {
-  const { a, b, group, bytes, sha256, size, fetch, left } = await cutHalfway(t), { attachment } = a.tunnel.endpoints, asked = [];
-  a.tunnel.endpoints.attachment = {
-    ...attachment,
-    // 把请求里的 offset 去掉再交给端点。
-    async handle(peer, stream, options) {
-      const [mine, theirs] = duplexPair(), chunks = [];
-      for await (const chunk of stream.iterator({ destroyOnReturn: false })) chunks.push(chunk);
-      const { offset, ...request } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      asked.push(offset);
-      const served = attachment.handle(peer, theirs, options);
-      mine.end(`${JSON.stringify(request)}\n`);
-      await pipeline(mine, stream);
-      await served;
-    },
-  };
-  assert.ok(left > 0);
-  assert.deepEqual(await fetch(), { sha256, size });
-  assert.deepEqual(asked, [left], '带着非零 offset 去要，只要了一次');
-  const { createReadStream } = await b.engine.attachments.openAttachment({ context: group, sha256 });
-  assert.ok(Buffer.concat(await createReadStream().toArray()).equals(bytes));
+test('续传：本机留下的比整份还长，持有的人拒了就删掉，从头取全', async t => {
+  const net = groupNetwork(t), [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name))), bytes = randomBytes(1000);
+  net.befriend(a, b);
+  const { group } = await a.engine.membership.createGroup({ title: '群' });
+  await invite(a, b, group);
+  await routed(a, b, group);
+  const { sha256 } = await a.engine.attachments.registerGroupAttachment({ group, bytes }), partial = join(b.dir, 'group-attachments', 'partial');
+  await mkdir(partial, { recursive: true });
+  await writeFile(join(partial, sha256), randomBytes(1500));
+  assert.deepEqual(await b.engine.attachments.cacheGroupAttachment({ group, fromAuthor: a.root, sha256 }), { sha256, size: 1000 });
+  assert.deepEqual((await b.engine.attachments.readGroupAttachmentChunk({ group, sha256, offset: 0, length: 1000 })).bytes, bytes);
+  assert.deepEqual(await readdir(partial), []);
+});
+
+test('续传：响应头的 offset（没写就是 0）与请求的不一致给 integrity_error；从头取时没写照常取得', async t => {
+  const { a, b, group, bytes, sha256, size } = await cutHalfway(t), { attachment } = a.tunnel.endpoints;
+  for (const [offset, answered] of [[400_000, 0], [400_000, undefined], [0, 1], [0, undefined]]) {
+    a.tunnel.endpoints.attachment = { ...attachment, async handle(peer, stream) {
+      // 取的一方不收就断开，这头随之出错。
+      stream.on('error', () => {});
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) assert.ok(chunk.length);
+      stream.end(Buffer.concat([Buffer.from(`${JSON.stringify({ ok: true, sha256, size, offset: answered })}\n`), bytes.subarray(answered)]));
+    } };
+    const fetching = b.engine.attachments.fetchGroupAttachment({ group, fromAuthor: a.root, sha256, offset });
+    if (offset === (answered ?? 0)) assert.deepEqual((await fetching).bytes, bytes);
+    else await assert.rejects(fetching, { code: 'integrity_error', message: '附件响应头不合法' }, `${offset} → ${answered}`);
+  }
 });
 
 test('发带附件的消息：不收别的片段，群友照样读到代写文字', async t => {

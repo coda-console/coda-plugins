@@ -8,6 +8,7 @@ import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
 import { some, toldAsItGoes, withUsage } from './usage.mjs';
+import { Questions } from './questions.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
@@ -57,13 +58,12 @@ function track({ method, id, params }) {
   live.asked({ method, id, params });
   if (method === 'session/prompt') flush.push(...turns.begin(id, params?.sessionId));
 }
-// Upstream error notices are told as the turn's error, and a turn that stops at a colon is gone on with, as the ordinary entry does. The guest's
-// transcript is out of reach, so only what ACP says counts.
-const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
-const turns = new Turns({ input: () => !fault && input.writable ? input : null, changed: sessionId => live.changed(sessionId) });
+// The guest's transcript is out of reach, so only upstream error notices on ACP count.
+const turns = new Turns({ changed: sessionId => live.changed(sessionId) });
 // What a turn uses, told as it goes to a borrower that takes it (usage.mjs).
-const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: (sessionId, report) => turns.settled(sessionId, report), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
+const questions = new Questions(); // the text added to an answer, folded into agy's form
 let diagnostics; // for the project machine to read next to the answer, once the runner is started
 const output = new PassThrough();
 const OBJECT = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -82,18 +82,15 @@ function attach(message) {
 async function* replies() {
   try { yield* screening(); } finally { turns.clear(); }
 }
-async function* lines() {
-  yield* createInterface({ input: output });
-  yield* turns.settle().map(message => JSON.stringify(message));
-}
 async function* screening() {
-  for await (let line of lines()) {
+  for await (let line of createInterface({ input: output })) {
     const message = line.trim() && JSON.parse(line);
     yield* flush.splice(0).map(held => JSON.stringify(held) + '\n');
     const screened = turns.screen(message);
     for (const held of screened.before) { yield JSON.stringify(held) + '\n'; live.written(held); }
     if (!screened.keep) continue;
-    const kind = message.method ? undefined : pending.get(message.id); // by Coda's id, which Turns puts back
+    const asked = questions.fromAgy(message);
+    const kind = message.method ? undefined : pending.get(message.id);
     if (!message.method && opening.includes(kind) && message.result && !fault) {
       try { await replaceCredentialFile(bindingFile, JSON.stringify(located.identity), stop.signal); }
       catch { fault = '无法保存会话沙箱绑定'; }
@@ -106,9 +103,9 @@ async function* screening() {
     }
     if (kind === 'session/prompt' && diagnostics) attach(reply);
     // Turns may have changed the answer of a prompt; every other line goes on as it came.
-    if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
+    if (kind === 'session/prompt' || reply !== message || asked) line = JSON.stringify(reply);
     yield line + '\n';
-    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer, or a report of `settle`.
+    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer, or a report.
     live.written(reply);
   }
   // Core ends the prompts agy left unanswered itself: what they used is told apart.
@@ -142,15 +139,15 @@ async function* requests() {
       line = JSON.stringify(message);
     }
     track(message);
+    if (questions.fromCoda(message)) line = JSON.stringify(message);
     yield line + '\n';
   }
   closing = true;
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
-  output, input,
+  output, input: Readable.from(requests(), { objectMode: false }),
   onRuntime: runnerVersion => {
     diagnostics = { v: 1, substrate: 'nocturne', ...(runnerVersion && { runnerVersion }) };
-    Readable.from(requests(), { objectMode: false }).pipe(input);
   },
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;

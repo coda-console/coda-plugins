@@ -5,9 +5,9 @@
 //   前后两条边在群的双向邻接图里（前后跳因此都是本机实际绑定的直连好友），才放行并交出任期信号；
 // - 拨号：按双向图取确定性最短路，建链前可换路且 effects 明确为 none 的失败排除坏边（宿主没指明哪条边就排除试过的整条路）重选，
 //   至多 maxAttempts（1 到 3）次；建链后不重放。本机在该群的任期信号与调用方的 signal 一并管住换路、开通与交出的流，任一触发即销毁流；
-// - 附件端点：只认宿主端到端认证的 peer（不看中继身份），请求是一行 `{ v: 1, sha256, offset? }` 加写半边结束，回一行响应头
-//   `{ ok: true, sha256, size, offset? }` 再流式写从 offset 起的正文；请求超过 1 KiB 或带多余内容的，读到写半边结束后回
-//   invalid_request（超过 8 KiB 直接强拆）。旧版不认 offset，回的头里没有它，正文从 0 起；
+// - 附件端点：只认宿主端到端认证的 peer（不看中继身份），请求是一行 `{ v: 1, sha256, offset? }` 加写半边结束，
+//   回一行响应头 `{ ok: true, sha256, size, offset? }` 再流式写从 offset 起的正文，两头的 offset 为 0 时都不写；offset 超过总长、请求超过 1 KiB 或带多余内容的，
+//   读到写半边结束后回 invalid_request（超过 8 KiB 直接强拆）；
 // - 撤回：每次应答之前先等 `reclaim(group)` 把已生效的撤回落到附件存储上，没做成就断开、不给；正在传的由 `cutFile` 按（群, 摘要）断开。
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
@@ -78,24 +78,17 @@ export function createGroupTunnels(coda, { snapshot, attachments, reclaim, setTi
       const text = size <= MAX_REQUEST ? Buffer.concat(chunks).toString('utf8') : '';
       let request = null;
       if (text.endsWith('\n') && text.indexOf('\n') === text.length - 1) try { request = JSON.parse(text); } catch {}
-      const { offset = 0 } = request ?? {};
-      if (request?.v !== 1 || !isSha256(request.sha256) || !Number.isSafeInteger(offset) || offset < 0) {
-        stream.end(`${JSON.stringify({ ok: false, code: 'invalid_request', message: '请求不合法' })}\n`);
-        return;
-      }
+      const { offset = 0 } = request ?? {}, refuse = (code, message) => stream.end(`${JSON.stringify({ ok: false, code, message })}\n`);
+      if (request?.v !== 1 || !isSha256(request.sha256) || !Number.isSafeInteger(offset) || offset < 0) { refuse('invalid_request', '请求不合法'); return; }
       one.sha256 = request.sha256;
       // 先收回再登记、再打开：之后才生效的撤回，要么已经让它打不开，要么由 cutFile 断开它。
       await reclaim(group);
       serving.add(one);
       const file = await attachments.openShared({ group, termHash: term.termHash, sha256: one.sha256 });
-      if (!file) {
-        stream.end(`${JSON.stringify({ ok: false, code: 'not_found', message: '附件不存在或未授权给本群' })}\n`);
-        return;
-      }
-      // 对方留下的比整份还长，对不上，从头给。
-      const start = offset > file.size ? 0 : offset;
-      stream.write(`${JSON.stringify({ ok: true, sha256: file.sha256, size: file.size, ...(start ? { offset: start } : {}) })}\n`);
-      await pipeline(file.createReadStream({ start }), stream, { signal: cut });
+      if (!file) { refuse('not_found', '附件不存在或未授权给本群'); return; }
+      if (offset > file.size) { refuse('invalid_request', 'offset 超过附件总长'); return; }
+      stream.write(`${JSON.stringify({ ok: true, sha256: file.sha256, size: file.size, ...(offset ? { offset } : {}) })}\n`);
+      await pipeline(file.createReadStream({ start: offset }), stream, { signal: cut });
     } catch { stream.destroy(); } finally { serving.delete(one); cut.removeEventListener('abort', destroy); }
   }
 
@@ -147,8 +140,7 @@ export function createGroupTunnels(coda, { snapshot, attachments, reclaim, setTi
   }
 
   /**
-   * 在开好的端点流上取附件：从 `offset` 起要，先 `start(from)` 说对方从哪给起（`offset`，或 0：旧版不认 offset，也可能是对方认为对不上），
-   * 再按到达顺序逐段 `write(chunk)`（可返回 Promise，等它再读下一段）。只核对长度，给 `{ sha256, size }`；整份的摘要由调用方核对。
+   * 在开好的端点流上取附件：从 `offset` 起要，对方开始给了先 `start()`，再按到达顺序逐段 `write(chunk)`（可返回 Promise，等它再读下一段）。只核对长度，给 `{ sha256, size }`；整份的摘要由调用方核对。
    * 给了描述里写的 `size`，对方报的大小与它不符就是 integrity_error；对方一分钟没再给一个字节就断开，算 interrupted。
    */
   async function pull(stream, { sha256, size, offset = 0 }, { start, write }) {
@@ -170,8 +162,8 @@ export function createGroupTunnels(coda, { snapshot, attachments, reclaim, setTi
           if (at < 0) continue;
           head = responseHead(buffered.subarray(0, at), sha256, offset);
           if (head.size !== (size ?? head.size)) throw fail('integrity_error', '附件大小与描述不符');
-          received = head.offset ?? 0;
-          await start(received);
+          received = offset;
+          await start();
           data = buffered.subarray(at + 1);
         }
         if (!data.length) continue;
@@ -189,7 +181,7 @@ export function createGroupTunnels(coda, { snapshot, attachments, reclaim, setTi
     try { head = JSON.parse(line.toString('utf8')); } catch {}
     if (head?.ok === false) throw fail(ERROR_CODE.test(head.code) ? head.code : 'not_found', typeof head.message === 'string' ? head.message : '对方没有给出附件');
     if (head?.ok !== true || head.sha256 !== sha256 || !Number.isSafeInteger(head.size) || head.size < 1 || head.size > MAX_ATTACHMENT_BYTES
-      || ![0, offset].includes(head.offset ?? 0)) {
+      || (head.offset ?? 0) !== offset) {
       throw fail('integrity_error', '附件响应头不合法');
     }
     return head;

@@ -6,7 +6,7 @@ import { appendFile, cp, mkdir, readFile, readdir, rm, rmdir, writeFile } from '
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { answer, arrived, bytesOf, get, sha } from './attachment-fixtures.mjs';
-import { invite, until } from './group-network-host.mjs';
+import { invite, routed, until } from './group-network-host.mjs';
 import { byId, over, recall, talk } from './interaction-fixtures.mjs';
 
 const ENDPOINT = { plugin: 'friend-chat', name: 'attachment' }, NONE = { blobs: [], partial: [], uses: [] };
@@ -45,6 +45,7 @@ function files(chat, group) {
 }
 async function setup(t) {
   const chat = await talk(t);
+  await routed(chat.a, chat.b, chat.group);
   return { ...chat, ...files(chat, chat.group) };
 }
 /** 正文给到 `limit` 字节后停住不动，直到隧道断开。 */
@@ -244,6 +245,7 @@ test('同一份内容在别的对话里也用着：只收回撤回的那段对�
   const chat = await setup(t), { net, a, b, group, send, say } = chat, bytes = randomBytes(1_000_000), sha256 = sha(bytes);
   const { group: second } = await a.engine.membership.createGroup({ title: '另一个群' });
   await invite(a, b, second);
+  await routed(a, b, second);
   const crowd = over(second, [a, b]), shared = files(crowd, second);
   net.wire = stuckAt(400_000);
   const sent = await send(a, bytes), kept = await shared.send(a, bytes), [old] = await chat.blobs(b, sent), [blob] = await shared.blobs(b, kept);

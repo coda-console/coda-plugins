@@ -26,13 +26,24 @@ export function fixtureSdk(argv = []) {
       // that comes while one runs is taken into it at its next tool round (fold), as Claude Code does; else it runs after it.
       // A turn of Claude Code's own (own) takes in at its tool rounds whatever is queued, marked `next` or not.
       this.inbox = []; this.received = [];
-      void (async () => { for await (const m of prompt) { if (this.closed) break; this.received.push(m); this.inbox.push(m); this.arrived?.(); } })();
+      // A message with pictures is queued once processed, which a test can hold back (slowPictures), and said so, as Claude Code
+      // says of what it queues (command_lifecycle); what was written behind it waits its turn, as on its input.
+      void (async () => { for await (const m of prompt) {
+        if (this.closed) break;
+        const pictured = Array.isArray(m.message.content) && m.message.content.some(block => block.type === 'image');
+        this.received.push(m);
+        if (pictured) await this.slow;
+        this.inbox.push(m); this.arrived?.();
+        if (pictured) this.emit({ type: 'command_lifecycle', command_uuid: m.uuid, state: 'queued' });
+      } })();
       void (async () => { while (!this.closed) { const m = this.paused ? undefined : this.inbox.shift(); if (m) await this.respond(m); else await new Promise(r => { this.arrived = r; }); } })();
     }
     persist() { writeFileSync(path(this.options.cwd, this.id), JSON.stringify(this.entries)); }
     emit(message) { this.queue.push({ session_id: this.id, uuid: randomUUID(), ...message }); this.wake?.(); }
     // What is given is not taken until the test lets it (the function returned), as while a turn of Claude Code's own goes on.
     pause() { this.paused = true; return () => { this.paused = false; this.arrived?.(); }; }
+    // Messages with pictures are read and not queued until the test lets them (the function returned), as while they are processed.
+    slowPictures() { let release; this.slow = new Promise(r => { release = r; }); return () => { this.slow = null; release(); }; }
     // What it says from now on is not read until the test lets it (the function returned): said, as the entry has not read it yet.
     hold() { let release; const held = new Promise(r => { release = r; }); this.queue.push(() => held); this.wake?.(); return release; }
     system(subtype, payload = {}) { this.emit({ type: 'system', subtype, ...payload }); }
@@ -204,6 +215,8 @@ export function fixtureSdk(argv = []) {
         }
       } else if (text === 'history') this.text(this.entries.filter(e => e.type === 'user').map(e => e.text).join('|'));
       // The checker's question about the session instructions, answered from the system prompt as a model would.
+      // A message of content blocks (pictures) that no turn took in, run as a turn of its own.
+      else if (Array.isArray(text)) this.text('看到了图片');
       else if (text === 'What is the Coda check word?') this.text(/reply with exactly (\S+) and nothing else/.exec(this.options.systemPrompt?.append ?? '')?.[1] ?? '不知道');
       else this.text(text);
       // As the SDK says it: at most 64 of the messages the turn took in are named.
@@ -286,7 +299,7 @@ export function fixtureSdk(argv = []) {
     // tool round: each said, and named by the result.
     fold() {
       const taken = m => this.meta || m.priority === 'next';
-      for (const m of this.inbox.filter(taken)) { this.folded.push(m.uuid); this.text(`插话：${m.message.content}`); }
+      for (const m of this.inbox.filter(taken)) { this.folded.push(m.uuid); this.text(`插话：${typeof m.message.content === 'string' ? m.message.content : JSON.stringify(m.message.content)}`); }
       this.inbox = this.inbox.filter(m => !taken(m));
     }
     // A turn of Claude Code's own (meta), as a task's end opens one: what is given meanwhile waits behind it, until the test ends it

@@ -1,6 +1,6 @@
 // 附件收发测试共用：起几台互为好友、带会话投影的机器，读消息、按指针向附件服务取内容。
 import { createHash } from 'node:crypto';
-import { groupNetwork, invite, until } from './group-network-host.mjs';
+import { groupNetwork, invite, routed, until } from './group-network-host.mjs';
 
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export const keyOf = (node, group) => `${node.root}:${group}`;
@@ -13,9 +13,10 @@ export async function network(t, names, options = {}) {
   await Promise.all(nodes.map(async node => { await node.settled(); await node.service.settled(); }));
   return [net, ...nodes];
 }
+/** `a` 建群邀其余各端，等到 `a` 与他们之间都能取件。 */
 export async function groupOf(a, ...others) {
   const { group } = await a.engine.membership.createGroup({ title: '群' });
-  for (const other of others) await invite(a, other, group);
+  for (const other of others) { await invite(a, other, group); await routed(a, other, group); }
   return group;
 }
 export const messages = async (node, group, input) => (await node.read(keyOf(node, group), input)).messages;

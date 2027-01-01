@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
-import { TAKES, audit, liveOf, tokens } from '../live-usage.mjs';
+import { CLOCK, CLOCKED, TAKES, audit, liveOf, tokens } from '../live-usage.mjs';
 
 const entry = fileURLToPath(new URL('../../../plugins/antigravity/agent/entry.mjs', import.meta.url));
 const file = name => fileURLToPath(new URL(name, import.meta.url));
@@ -510,6 +510,16 @@ test('what a turn uses is told as it goes to a client that takes it (usage.mjs),
     const messages = said.split('\n').filter(Boolean).map(line => JSON.parse(line));
     if (params === hello) assert.equal(messages.some(message => liveOf(message) !== undefined), false);
     else assert.deepEqual(audit(messages, ['p1'], sessionId).map(([kind, usage]) => [kind, tokens(usage)]), [['live', 11], ['batch', 22], ['live', 0]]);
+  }
+});
+test('a turn over ten minutes\' end is told with the time of each part and the model the session is on, as it opened or as chosen', async t => {
+  for (const model of ['flash', 'pro']) {
+    const f = fixture(t), { ask, prompt } = f.start({ NODE_OPTIONS: CLOCKED });
+    await ask('initialize', TAKES);
+    await ask('session/new', f.params());
+    if (model !== 'flash') await ask('session/set_config_option', { sessionId, configId: 'model', value: model });
+    const { usage } = (await prompt('usage')).result;
+    assert.deepEqual(usage.breakdown, CLOCK.map(at => ({ asked: model, at, inputTokens: 10, outputTokens: 1, cachedReadTokens: 0, thoughtTokens: 0 })));
   }
 });
 test('a turn that failed, or that agy exited in, tells what it had used before in its error (turns.mjs)', async t => {

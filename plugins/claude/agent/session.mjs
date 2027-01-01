@@ -56,6 +56,8 @@ export function sessionInstructions(systemPrompt) {
 const text = content => typeof content === 'string' ? content : Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text).join('\n') : '';
 // The image types the Messages API takes.
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+// How long an answer with pictures waits for Claude Code to say it has them (attach).
+const PICTURES_WAIT_MS = 2000;
 // An ACP prompt as Claude's message content: the text joined as before, or, where it has images, its blocks in order; `said`
 // is its text alone, which is all the title is made of. An image without data, or of a type the API does not take, is refused
 // (invalid params), never sent without it.
@@ -189,6 +191,10 @@ export class ClaudeSession {
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
     this.steering = new Set(); this.held = null; this.ending = null; this.turning = false;
+    // How many times Coda has stopped what the session runs: an answer that crosses a stop sends no pictures (attach).
+    this.stops = 0;
+    // The pictures of an answer that Claude Code has not said it has (attach): by their message's uuid, what ends the wait.
+    this.sending = new Map();
     // The model chosen that the turn going runs as (system init): what its usage says it asked for on Claude's own models.
     this.turnAsked = null;
     // The models the turn's main thread said it ran on (its init, its own messages; never a subagent's), for that usage.
@@ -934,9 +940,44 @@ export class ClaudeSession {
     this.heard(said);
     return { outcome: 'injected' };
   }
+  // The pictures added to an answer (questions.mjs), as a message into the turn that asked, counted with what is steered in
+  // (steering), but no message of the user's in Coda. For both to be in the request that follows, Claude Code is to read the
+  // pictures ahead of the answer: it reads its input in order, and queues a message, pictures processed, before it reads on.
+  // The SDK writes what it takes from the input some microtasks after it is pushed, so an answer given at once goes first.
+  // Hence the promise returned, which the answer waits on: it resolves once Claude Code says something of the message
+  // (command_lifecycle), or after PICTURES_WAIT_MS, by when it is written all the same, and rejects where the turn is stopped
+  // meanwhile. Nothing is sent, and nothing returned, where the turn is stopped already (`stops`, as it was when asked) or
+  // ending; those the Messages API does not take are left to their paths in the note.
+  attach(images, stops) {
+    if (this.phase !== 'running' || this.ending || stops !== this.stops) return;
+    const pictures = images.filter(block => typeof block.data === 'string' && block.data && IMAGE_TYPES.has(String(block.mimeType).toLowerCase()));
+    if (!pictures.length) return;
+    const id = randomUUID();
+    this.steering.add(id);
+    const queued = new Promise((resolve, reject) => {
+      const done = stopped => {
+        clearTimeout(timer); this.sending.delete(id);
+        if (stopped) reject(new Error('这一轮已停止')); else resolve();
+      };
+      const timer = setTimeout(() => {
+        process.stderr.write(`Claude Code ${PICTURES_WAIT_MS / 1000} 秒内没有确认收到提问的图片，先交答案\n`);
+        done();
+      }, PICTURES_WAIT_MS);
+      this.sending.set(id, done);
+    });
+    this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, priority: 'next',
+      message: { role: 'user', content: promptInput([{ type: 'text', text: '用户回答提问时附上的图片：' }, ...pictures]).content } });
+    return queued;
+  }
+  // The answers waiting on their pictures go no further: their turn is stopped, or the session over.
+  dropSending() {
+    for (const done of this.sending.values()) done(true);
+  }
   // Coda stops what the session runs (session/cancel).
   cancel({ sessionId }) {
     if (sessionId !== this.sessionId) return;
+    this.stops += 1;
+    this.dropSending();
     if (this.pendingInputs) {
       // A turn already done is answered at once as it ended, its title given up.
       for (const wait of this.titleWaits) wait.abort();
@@ -948,8 +989,9 @@ export class ClaudeSession {
     }
     // While the session moves to another query there is none to interrupt: the turn waiting on the move is stopped there.
     if (this.rerouting) this.cancelling = true;
-    // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
-    if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
+    // Messages sent into the turn and not taken yet (steer, attach) are stopped with it: else Claude Code would run them
+    // after. With no prompt of Coda's to end (pictures into a turn of Claude's own), they are only dropped.
+    if (this.steering.size) { if (this.prompts.size) this.dropRest({ stopReason: 'cancelled' }); else this.dropQueued(); }
     // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
     // An isolated session's prompts wait here instead (advanceIsolated), and its compaction the CLI has not taken is dropped too.
     else if (this.compacting && (this.pendingInputs || this.prompts.size)) this.dropQueued();
@@ -978,6 +1020,7 @@ export class ClaudeSession {
   dropQueued() {
     void this.query?.interrupt({ cancelQueued: true }).then(receipt => {
       for (const id of receipt?.cancelled ?? []) {
+        this.steering.delete(id);
         const prompt = this.prompts.get(id);
         if (prompt) { this.prompts.delete(id); prompt.resolve({ stopReason: 'cancelled' }); }
       }
@@ -1089,9 +1132,10 @@ export class ClaudeSession {
     if (this.lent && !ASKING_TOOLS.has(toolName) && !held)
       return Promise.resolve(skipping ? { behavior: 'allow', updatedInput: input } : planned);
     if (this.lent && toolName === 'ExitPlanMode') return this.leavePlan(this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied));
-    return toolName === 'AskUserQuestion'
-      ? this.ask('elicitation/create', questionForm({ sessionId, toolCallId: context.toolUseID, input }), signal, { behavior: 'deny', message: '问答已失效' })
-      : this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied);
+    if (toolName !== 'AskUserQuestion') return this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied);
+    // A message goes to the main thread: a subagent's question takes no pictures.
+    const stops = this.stops, attach = context.agentID ? undefined : images => this.attach(images, stops);
+    return this.ask('elicitation/create', questionForm({ sessionId, toolCallId: context.toolUseID, input, attach }), signal, { behavior: 'deny', message: '问答已失效' });
   }
   // Claude Code would leave a plan it was started in for its own `default`, which asks about every tool.
   async leavePlan(asked) {
@@ -1116,10 +1160,13 @@ export class ClaudeSession {
     const withdrawn = new AbortController(), withdraw = () => withdrawn.abort();
     signal?.addEventListener('abort', withdraw, { once: true });
     this.withdrawals.set(withdrawn, params.sessionId);
+    const gone = new Promise(resolve => withdrawn.signal.addEventListener('abort', () => resolve(null), { once: true }));
     try {
-      const response = await Promise.race([this.client.request(method, params, { cancellationSignal: withdrawn.signal }),
-        new Promise(resolve => withdrawn.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
-      return withdrawn.signal.aborted ? fallback : answer(response);
+      const response = await Promise.race([this.client.request(method, params, { cancellationSignal: withdrawn.signal }), gone]);
+      if (withdrawn.signal.aborted) return fallback;
+      // An answer may be held back until it can be given (attach): a withdrawal ends that wait too.
+      const result = await Promise.race([answer(response), gone]);
+      return withdrawn.signal.aborted ? fallback : result;
     } catch { return fallback; } finally {
       signal?.removeEventListener('abort', withdraw);
       this.withdrawals.delete(withdrawn);
@@ -1173,6 +1220,7 @@ export class ClaudeSession {
     this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null; this.aside = [];
     this.execution = null;
     for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
+    this.dropSending();
     // Each prompt says whether the native session had its input, where that is known: the one a native turn of Coda's is running
     // (or whose turn ended with messages left to take) was taken, those queued behind it never ran. With no such turn going, an
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
@@ -1224,6 +1272,7 @@ export class ClaudeSession {
       case 'assistant': return this.assistant(m, parent);
       case 'user': return this.toolResults(m, parent);
       case 'result': return this.result(m);
+      case 'command_lifecycle': return this.sending.get(m.command_uuid)?.();
       case 'rate_limit_event':
         this.turnLimits = this.window = m.rate_limit_info;
         this.quota(m.rate_limit_info);

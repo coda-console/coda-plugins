@@ -3,7 +3,7 @@
 // 所以同一内容不论由本人哪台机器签都是同一条），version 是签发者写的签名时间（毫秒），body `{ v: 2, group, type, ... }`。没有编号，也不写设备。
 // - 资格事件：create（`nonce`，写了群名才有 `title`）、admit（`invitee`，只写人）、join（`admitHash` 引用邀请）、leave（`entryHash` 引用本人那次 create 或 join）；
 // - 内容事件（text/profile，及加好友的 friend-request/friend-invite）：`termHash` 引用本人这一期的 create 或 join。
-//   text 可另带附件描述 `attachments`（构造与逐项校验都在 envelope.mjs），这里不因它不合规而拒收整条；
+//   text 可另带附件描述 `attachments`（构造与逐项校验见 attachmentContent、cleanAttachments），这里不因它不合规而拒收整条；
 //   也可带 `replyTo`、`mentions`，或 `about: { message, change, value?, remove? }`（这条是撤回或回应，`text` 是一行说明），以及 `call`（签发者那次 post 调用的标记，
 //   重跑时认得出已签过），同样不在这里拒收；
 //   friend-request 是封给目标收件公钥的申请原件，friend-invite 是回给申请人的 EnvelopeV1 邀请，都不是聊天内容，不进消息投影。
@@ -12,7 +12,7 @@
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { canonicalJson } from './canonical-json.mjs';
-import { invalidInput } from './envelope.mjs';
+import { invalidInput } from './errors.mjs';
 import { REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, hasExactKeys, isExpiry, isRequestId, isX25519PublicKey, sealedRequestProblem } from './group-seal.mjs';
 
 export const GROUP_EVENT_KIND = 'friend-chat/group-event';
