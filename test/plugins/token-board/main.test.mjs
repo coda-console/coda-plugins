@@ -1893,11 +1893,11 @@ test('借用：借用记录写不进去时去掉它们再写一次，用量、�
   deactivate();
 });
 
-test('借用：执行记录太多没读全时照样汇总，记录标 incomplete、额度读数未知', async t => {
+test('借用：执行记录太多没读全时照样汇总，记录标 incomplete', async t => {
   freeze(t);
   const PAL = `ed25519:${'1'.repeat(64)}`, MINE = 'c0000000-0000-4000-8000-000000000002';
   const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
-  host.lendingEntries = [{ local: true, status: { lent: [{ authorizationId: 'g-1', friend: PAL, subject: 'rootAuthor', agent: 'x', agentId: 'codex', title: 'Codex', quota: { from: 0, to: now + 1, limit: 9 } }], borrowed: [] } }];
+  host.lendingEntries = [{ local: true, status: { lent: [{ authorizationId: 'g-1', friend: PAL, subject: 'rootAuthor', agent: 'x', agentId: 'codex', title: 'Codex' }], borrowed: [] } }];
   // 每页都说还有更多：读到上限就停。
   const query = host.coda.query;
   let pages = 0;
@@ -1912,7 +1912,6 @@ test('借用：执行记录太多没读全时照样汇总，记录标 incomplete
   await openAndSync(host);
   const [part] = host.written.filter(item => item.spec.record === 'lending');
   assert.equal(part.spec.body.incomplete, true);
-  assert.equal(part.spec.body.quotas[0].used, null);
   assert.equal(pages, 4000);
   deactivate();
 });
@@ -2026,8 +2025,8 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
   assert.equal(host.state().syncState, 'synced');
   assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${spec.id}`)));
   assert.ok(host.written.find(item => item.key === 'prices').spec.models['claude-opus-5-5'], '借用独有的型号也能对上价');
-  const { charity, begging } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
-  assert.deepEqual([charity.mine.totalTokens, begging.mine.totalTokens, begging.entries.map(entry => [entry.self, entry.totalTokens])], [0, 10, [[true, 10]]]);
+  const { lending } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
+  assert.deepEqual(lending.byModel.get('claude-opus-5-5').map(cell => [cell.dir, cell.friend, cell.totalTokens]), [['in', PAL_AUTHOR, 10]], '自己的页面看得到借自谁');
 });
 
 test('借用同步：本机执行记录读得到、近 32 天没有借用时，当前月照样发一条空汇总（真实的 0）；读不到（没权限、没装好友插件、瞬时错误）不生成记录，也不发假的 0', async t => {
@@ -2092,7 +2091,7 @@ test('借用同步：之后一次读失败，留着上次读到的汇总、不�
 
 test('借用同步：好友与自己别的设备的借用汇总照样镜像（本机自己的不镜像），同步也不撤好友和别的设备的', async t => {
   freeze(t);
-  const month = monthOf(now), body = { v: 1, models: ['opus'], rows: [[Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000, 1, 0, 5, 0, 0, 0, 1]], incomplete: false };
+  const month = monthOf(now), body = { v: 1, models: ['opus'], rows: [[Math.floor(now / 3_600_000) * 3_600_000 - 3_600_000, 0, 0, 5, 0, 0, 0, 1]], incomplete: false };
   const records = [
     { author: FRIEND, kind: lendingKind, id: `phone/${month}`, version: 2, local: false, body },
     { author: AUTHOR, kind: lendingKind, id: `tablet/${month}`, version: 1, local: false, body },
@@ -2106,8 +2105,8 @@ test('借用同步：好友与自己别的设备的借用汇总照样镜像（�
   await host.sync();
   assert.deepEqual(host.mirrored().filter(spec => spec.kind === lendingKind).map(spec => [spec.author === FRIEND ? 'friend' : 'me', spec.id, spec.version]).sort(),
     [['friend', `phone/${month}`, 2], ['me', `tablet/${month}`, 1]]);
-  const { charity } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
-  assert.deepEqual(charity.entries.map(entry => [entry.self, entry.totalTokens]).sort(), [[false, 5], [true, 5]], '好友一份、自己别的设备一份');
+  const { borrowed } = host.summary(startOfBucket(now) - 86_400_000, now + 1);
+  assert.deepEqual([...borrowed].map(([author, { models }]) => [author, models[0].totalTokens]), [[FRIEND, 5]], '点开好友看得到 TA 的借入');
   assert.deepEqual(retracts(host), [], '没有要清理的：好友与别的设备的记录一条也没撤');
   assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${sourceId}/${month}`)), '本机发过的借用块留在索引里');
 });
@@ -2324,7 +2323,7 @@ test('借用同步：某类用量发布暂停（paused）时收回 executions �
 });
 
 // 显式保留的带后缀名字（Magpie 把 p/m-free 映射成自身）：消耗榜、本机借用明细、同步的借用记录三处同一个型号键；本机映射只套本机 Magpie 的服务。
-test('借用执行项也套本机同型号映射：p/m-free 映射成自身时，消耗榜、本机借用明细、同步借用记录与页面借用榜全是 p/m-free；非本机服务的执行项不套；旧版 Magpie（没有 normalized）补做一次归并', async t => {
+test('借用执行项也套本机同型号映射：p/m-free 映射成自身时，消耗榜、本机借用明细、同步借用记录与页面借用明细全是 p/m-free；非本机服务的执行项不套；旧版 Magpie（没有 normalized）补做一次归并', async t => {
   freeze(t);
   const FOREIGN = 'coda://openai-responses/99999999-8888-7777-6666-555555555555', MAGPIE = 'coda://openai-responses/11111111-2222-3333-4444-555555555555';
   const at = startOfBucket(now), lendingKind = 'coda/token-lending';
