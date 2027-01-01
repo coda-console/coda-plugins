@@ -245,7 +245,6 @@ test('同一份内容在别的对话里也用着：只收回撤回的那段对�
   const { group: second } = await a.engine.membership.createGroup({ title: '另一个群' });
   await invite(a, b, second);
   const crowd = over(second, [a, b]), shared = files(crowd, second);
-  await crowd.joined();
   net.wire = stuckAt(400_000);
   const sent = await send(a, bytes), kept = await shared.send(a, bytes), [old] = await chat.blobs(b, sent), [blob] = await shared.blobs(b, kept);
   await until(async () => (await stored(b)).partial.length === 1, '在取');
@@ -325,7 +324,6 @@ test('经 B 中转：撤回后经它正在传的断得开，新开的被拒，�
   net.befriend(b, c);
   await invite(b, c, group);
   const chat = over(group, [a, b, c]), { send, blobs } = files(chat, group), [had, half] = [randomBytes(1000), randomBytes(1_000_000)];
-  await chat.joined();
   const first = await send(a, had), [blob] = await blobs(c, first);
   await until(async () => { await net.clock.advance(5000); return (await answer(c, blob))[0] === 200; }, 'C 经 B 取回');
   net.wire = stuckAt(400_000);

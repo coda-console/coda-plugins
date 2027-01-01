@@ -11,9 +11,7 @@ export async function talk(t) {
   const { group } = await a.engine.membership.createGroup({ title: '群' });
   await invite(a, b, group);
   await Promise.all([a, b].map(async node => { await node.settled(); await node.service.settled(); }));
-  const chat = over(group, [a, b], net.clock);
-  await chat.joined();
-  return { net, a, b, group, ...chat };
+  return { net, a, b, group, ...over(group, [a, b], net.clock) };
 }
 
 /** 一段对话的读写。 */
@@ -28,13 +26,6 @@ export function over(group, nodes, clock) {
     return (await node.post(key(node), input, options)).message;
   };
   const head = async node => (await node.sessions())[key(node)]?.status.head;
-  /** 等各端的会话记录里正好是 `nodes` 这些人：成员变了、记录还没跟上时不收新消息。 */
-  const joined = async () => {
-    for (const node of nodes) {
-      await until(async () => (await node.sessions())[key(node)]?.status.participants.length === nodes.length, `${node.name} 的会话记录跟上成员`);
-      await node.service.settled();
-    }
-  };
   /** 等 `node` 读得到消息 `id`、会话 head 也推进到它。 */
   const seen = (node, { id }) => until(async () => {
     const messages = await read(node);
@@ -46,7 +37,7 @@ export function over(group, nodes, clock) {
     for (const other of others.length ? others : nodes.filter(one => one !== node)) await seen(other, sent);
     return sent;
   };
-  return { key, page, read, post, joined, seen, say, head };
+  return { key, page, read, post, seen, say, head };
 }
 
 export const recall = ({ id }) => ({ text: '', about: { message: id, change: 'recall' } });

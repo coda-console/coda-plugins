@@ -69,7 +69,7 @@ test('合并本人各台的群、待办与拉黑名单，群资料和连接状�
 test('邀请自动交给有群且联系得上对方的机器', async t => {
   const reads = {
     a: snapshot({ groups: [group()] }),
-    b: snapshot({ groups: [group()], friends: [{ author: CAROL, name: 'Carol' }] }),
+    b: snapshot({ groups: [group()], friends: [{ author: CAROL, name: 'Carol' }, { author: BOB, name: 'Bob', outdated: true }] }),
   };
   const issued = [];
   const page = await open(t, reads, {
@@ -80,6 +80,11 @@ test('邀请自动交给有群且联系得上对方的机器', async t => {
     },
   });
   await openGroup(page, '小组');
+  const choose = author => { const select = labeled(page, '邀请的好友'); select.value = author; select.fire('change'); };
+  choose(BOB);
+  assert.match(page.text(), /要升级到 0\.13\.0 或更新才能入群/);
+  assert.ok(disabled(page.button('邀请入群')));
+  choose(CAROL);
   await click(page, '邀请入群');
   assert.match(page.text(), /邀请已签发/);
   assert.deepEqual(issued, [{ group: GROUP, author: CAROL }]);

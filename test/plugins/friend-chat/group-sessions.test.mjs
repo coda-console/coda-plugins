@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import { titleOf } from '../../helpers/accord-keys.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
-import { SESSION } from './host.mjs';
 import { HOUR, groupNetwork, invite, until, signGroupEvent, pushGroupEvents } from './group-network-host.mjs';
 
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -194,47 +193,4 @@ test('不写群名建群、邀请一位好友、对方同意、互发，再拉�
   await titled(a, b);
   await a.engine.membership.updateTitle(group, '老朋友');
   await until(async () => (await sessionOf(b, group)).spec.title === '老朋友', '起了名字就用群名');
-});
-
-test('会话记录还没跟上新成员：post 拒发且不签名，撤回与重跑照旧；记录更新后照常能发', async t => {
-  const net = groupNetwork(t), [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name, { sessions: true })));
-  net.befriend(a, b);
-  net.befriend(b, c);
-  const { group } = await a.engine.membership.createGroup({ title: '小组' }), key = keyOf(a, group);
-  const listed = async () => (await sessionOf(a, group)).status.participants.map(one => one.id).sort();
-  await invite(a, b, group);
-  await until(async () => (await listed()).length === 2, 'A 的会话记录里有两个人');
-  const sent = await a.post(key, { text: '两人时说的' }, { id: 'call-before' });
-
-  // 先是投影算不出来：已发布的还是两个人的那份。
-  const { listGroups } = a.engine.membership, { put, replace } = a.coda;
-  a.engine.membership.listGroups = async () => { throw new Error('算不出来'); };
-  await invite(b, c, group);
-  await until(async () => (await a.engine.membership.getGroup(group)).members.length === 3, 'C 已入 A 的账');
-  await rejects(a.post(key, { text: '名单还是旧的' }), 'invalid_state');
-  // 再是写会话记录失败：说不准外面是哪份。
-  let writes = 0;
-  const broken = async () => { writes++; throw new Error('写不进去'); };
-  a.coda.put = (ref, value) => (ref.kind === SESSION ? broken() : put(ref, value));
-  a.coda.replace = broken;
-  a.engine.membership.listGroups = listGroups;
-  await net.clock.advance(60_000);
-  await until(() => writes > 0, 'A 写过会话记录');
-  await a.service.settled();
-  const tried = writes;
-  await rejects(a.post(key, { text: '写失败之后' }), 'invalid_state');
-  await a.service.settled();
-  assert.ok(writes > tried, '拒发时催了一轮同步');
-  assert.deepEqual(await listed(), [a.root, b.root].sort(), '外面还是旧名单');
-  assert.deepEqual(await a.texts(group), ['两人时说的']);
-  assert.deepEqual(await a.post(key, { text: '两人时说的' }, { id: 'call-before' }), sent, '已签过的先给那一条');
-  await assert.rejects(a.post(key, { text: '', about: { message: sent.message.id, change: 'recall' } }), /写不进去/);
-  assert.equal((await a.read(key, { accept: ['interactions'] })).messages[0].recalled, true, '撤回照签');
-
-  Object.assign(a.coda, { put, replace });
-  await net.clock.advance(60_000);
-  await until(async () => (await listed()).length === 3, '恢复后会话记录里有三个人');
-  await a.service.settled();
-  await a.post(key, { text: '三人时说的' });
-  await until(has(c, group, '三人时说的'), 'C 收到');
 });

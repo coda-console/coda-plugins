@@ -66,6 +66,17 @@ test('提交时核对选中的邀请，不能拿新待办替换消失的旧邀�
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
   net.befriend(a, b);
   const { group } = await a.engine.membership.createGroup({ title: '小组' }), view = bridgeOf(b);
+  // 名片是 2（0.12.x）的好友算旧版：邀请被拒、不签发；名片到 3 就能邀请。
+  const card = async (groups, outdated) => {
+    net.cards.get('B').body.groups = groups;
+    net.touch(a);
+    await until(() => a.engine.membership.listInvitees()[0].outdated === outdated, `名片 ${groups}`);
+  };
+  assert.equal(net.cards.get('B').body.groups, 3);
+  await card(2, true);
+  await assert.rejects(a.engine.membership.inviteFriend(group, { author: b.root }), error => error.code === 'invalid_state' && error.effects === 'none' && /升级到 0\.13\.0/.test(error.message));
+  assert.equal((await a.engine.membership.getGroup(group)).size, 1, '没有签发 admit');
+  await card(3, false);
   const { admitHash } = await a.engine.membership.inviteFriend(group, { author: b.root });
   await until(async () => (await b.engine.membership.listPendingInvites()).length === 1, 'B 收到邀请');
   const second = await a.engine.membership.inviteFriend(group, { author: b.root });

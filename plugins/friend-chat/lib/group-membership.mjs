@@ -4,7 +4,7 @@ import { carriers, invitees } from './group-accord.mjs';
 import { deriveGroupId, eventHash, qualification, signerOf } from './group-events.mjs';
 import { isMember } from './group-identity.mjs';
 
-const OUTDATED = '对方的「好友对话」版本较旧，不支持现在的群聊，请让对方把插件升级到 0.12.0 或更新';
+const OUTDATED = '对方的「好友对话」版本较旧，不支持现在的群聊，请让对方把插件升级到 0.13.0 或更新';
 
 /** `ledger`、`identity`、`transport` 见 group-engine.mjs；`refresh()`：重读 Accord 并换上。 */
 export function createMembership(coda, { accord, now, ledger, identity, transport, delivery, sync, endpoint, presence, refresh }) {
