@@ -190,7 +190,11 @@ export function handler(base, port, gateway, ownerBase, box) {
       box?.finish(turn, { result: 'failed', toolsDelivered: false, message });
       return json(res, 409, { error: { message } });
     }
-    if (chat) busy = true;
+    if (chat) {
+      busy = true;
+      // 网页不给用量，答复里的数是估的：Coda 的模型服务入口见到这个头就不记账。
+      res.setHeader('x-coda-usage', 'estimated');
+    }
     const controller = new AbortController();
     res.on('close', () => controller.abort());
     let submitted = false, mark, input, beat;

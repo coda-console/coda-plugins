@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.21
+// @version      0.2.22
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*

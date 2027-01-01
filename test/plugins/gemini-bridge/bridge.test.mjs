@@ -37,7 +37,10 @@ test('SSE 工具帧分块，续轮保留正文、调用和对应结果，不传�
     res.write(bytes.subarray(0, split));
     setImmediate(() => res.end(bytes.subarray(split)));
   });
-  assert.equal(await (await app.chat({ ...prompt, tools })).text(), first);
+  const answer = await app.chat({ ...prompt, tools });
+  // 网页回复的用量是估的，告诉 Coda 的模型服务入口不要记账。
+  assert.equal(answer.headers.get('x-coda-usage'), 'estimated');
+  assert.equal(await answer.text(), first);
   const result = { role: 'tool', tool_call_id: call.id, content: '42' };
   const messages = [...prompt.messages, { role: 'assistant', content: '查', tool_calls: [call] }, result];
   assert.equal(await (await app.chat({ ...prompt, tools, messages })).text(), second);
@@ -71,7 +74,9 @@ test('拒绝图片和其他模型，普通 JSON 回复也可用', async t => {
   assert.equal((await app.chat({ ...prompt, model: 'other' })).status, 400);
   assert.equal((await app.chat({ ...prompt, messages: [{ role: 'user', content: [{ type: 'image_url' }] }] })).status, 400);
   assert.equal(app.calls.length, 0);
-  assert.deepEqual(await (await app.chat({ ...prompt, stream: false })).json(), reply);
+  const answer = await app.chat({ ...prompt, stream: false });
+  assert.equal(answer.headers.get('x-coda-usage'), 'estimated');
+  assert.deepEqual(await answer.json(), reply);
 });
 
 test('流中 error、缺结束原因、缺 DONE 均明确失败，限额和跳转不重试', async t => {
