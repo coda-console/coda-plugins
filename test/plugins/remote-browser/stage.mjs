@@ -7,13 +7,14 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
+import { mock } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as main from '../../../plugins/remote-browser/main.mjs';
 import { load } from '../../helpers/lifecycle.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
-import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { Unopened } from '../../../plugins/remote-browser/lib/failure.mjs';
+import { CANDIDATES, Launcher, located } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
-import { RESOURCE } from '../../../plugins/remote-browser/lib/resource.mjs';
 import { friendOf } from './fake.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -113,7 +114,6 @@ const exited = async (what, children, dir) => {
   }
 };
 
-// `starts`：启动时的检查至多等多久。
 export async function open(options) {
   // 开一样，记下怎么收；半路失败与用完关闭都倒着收一遍，一样没收成不耽误别的。
   const undo = [], close = async () => {
@@ -124,15 +124,14 @@ export async function open(options) {
   try { return Object.assign(await start(options, undo), { close }); }
   catch (error) { await close().catch(problem => console.error(`联调台没有收干净：${problem.message}`)); throw error; }
 }
-async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo) {
+async function start({ pages, port = 0, inject = bridge }, undo) {
   const remove = path => undo.push(() => rmSync(path, { recursive: true, force: true, maxRetries: 5 }));
   const dir = mkdtempSync(join(tmpdir(), 'remote-browser-view-')), snapName = `coda-${basename(dir)}`, children = [], leftovers = [];
-  let problem;
   remove(dir);
   remove(join(homedir(), 'snap/chromium/common', snapName));
   let plugin, service, incoming, ended, offline = false, closing = false, barrier = null, server;
   const coda = {
-    views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async (record, { spec }) => { if (record.kind === RESOURCE) problem = spec.resources[0].error; },
+    views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
     serve: async (id, handler) => { service = handler; }, stream: async (kind, name, handler, more) => { incoming = handler; ({ ended } = more); },
     async spawn(command, args, { env } = {}) {
       if (closing) throw new Error('联调台在关');
@@ -146,8 +145,6 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
         // 按进程退出算：Mac 版 Chrome 带起的更新程序会一直拿着错误输出，等不到它关。
         exited: new Promise((resolve, reject) => { child.once('exit', (code, signal) => { child.stderr.unref(); resolve({ code, signal }); }); child.once('error', reject); }) };
       if (starting) await barrier;
-      child.said = '';
-      child.stderr.on('data', chunk => { child.said = (child.said + chunk).slice(-1000); });
       return started;
     },
   };
@@ -184,13 +181,14 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   await once(server, 'listening');
   undo.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   undo.push(async () => { closing = true; await plugin?.stop(); await exited('浏览器进程都退出', children, dir); });
-  plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
-  // 启动时的检查会真的开一次浏览器，等它关了再开始。
-  const tried = join(dir, 'browsers.json');
-  await until('启动时的检查', () => children.length && !children.some(alive) && existsSync(tried), starts, () => [
-    `起过 ${children.length} 个进程，${children.filter(alive).length} 个没退；browsers.json：${existsSync(tried) ? readFileSync(tried, 'utf8') : '没写'}；检查报的错：${problem ?? '没有'}；能试的浏览器：${candidates.join('、')}`,
-    ...children.map(child => `PID ${child.pid}，${alive(child) ? '没退' : `退出 ${child.exitCode ?? child.signalCode}`}：${child.spawnargs.join(' ')}\n  错误输出末尾：${child.said.trim() || '没有'}`),
-  ].join('\n'));
+  // 等激活时已经发起的自检收尾，不占用界面等「连上」的时间。试开失败仍由实际连接判断。
+  const check = mock.method(Launcher.prototype, 'check');
+  try { plugin = await load(main, coda, { platform: 'linux', candidates, snapName }); }
+  finally { check.mock.restore(); }
+  await check.mock.calls[0].result.catch(error => {
+    if (!(error instanceof Unopened)) throw error;
+    console.warn(`远程浏览器自检：${error.message}`);
+  });
 
   const profile = mkdtempSync(join(tmpdir(), 'remote-browser-user-'));
   remove(profile);
