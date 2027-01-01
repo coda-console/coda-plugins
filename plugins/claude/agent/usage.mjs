@@ -33,6 +33,8 @@
 // (waits.mjs), or, with none, at once in one of its own (session.mjs tellUsage). A compaction Coda asked for moves the base and is not told, nor are its
 // responses (`forget`). A process that ends in a turn has no result: that turn is what its responses said (`known`), told on the
 // prompt it was running, or, with none, in such a report.
+// What is used and not handed over yet is told as the turn goes too (`unsaid`, live-usage.mjs): what is held and late, what is taken but
+// not written yet (`handing`), and what the responses heard say, told as their result will tell it. It is a reading alone.
 const FIELDS = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'];
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const total = counts => FIELDS.reduce((sum, field) => sum + (counts[field] ?? 0), 0);
@@ -179,6 +181,9 @@ const joined = (a, b) => {
   return cells;
 };
 
+// The SDK's canonical name of a model of Claude's own that no result has named yet: what answers may say its date (`-20251001`).
+const undated = name => bare(name)?.replace(/-\d{8}$/, '');
+
 // How many messages already told of are kept, for one said again to count only what it says more.
 const TOLD_LIMIT = 512;
 export class PromptUsage {
@@ -186,7 +191,8 @@ export class PromptUsage {
   // their ID; `streaming`: the ID of each thread's going; `names`: the models of the results, by the names they go by; `ran`: those
   // the query used; `ahead`: what was told of a model before its result said it; `chosen`: the session's model as last given.
   base = new Map(); held = new Spent(); late = new Spent(); requested = null; askedAs = null; chosen = null; query = 0;
-  messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map();
+  // `handing`: what is taken and not written yet, each as it was told and what it was, kept (`keeping`) for what is told as the turn goes.
+  messages = new Map(); streaming = new Map(); names = new Map(); ran = new Set(); ahead = new Map(); handing = []; keeping = false;
   constructor({ now = Date.now } = {}) { this.now = now; }
   // A query begins: a new session's from nothing, a resumed one's with its history (its first result says it). `requested`: on a model
   // service its `{ service, asked }` (`{ asked }` alone, the session's model as Coda has it, for one whose address gives no reference),
@@ -227,8 +233,9 @@ export class PromptUsage {
     message.counts = counts; message.outputs.set(slotOf(at), { at, output: counts.outputTokens });
   }
   // The responses heard and not told yet, taken: each counts from here only what it says more. Its input is of when it was first
-  // heard, whatever put that right since, and its output of each ten minutes it grew in, to what it said last at most.
-  samples() {
+  // heard, whatever put that right since, and its output of each ten minutes it grew in, to what it said last at most. `reading`: they
+  // are not taken.
+  samples(reading = false) {
     const samples = [];
     for (const [id, message] of this.messages) {
       const { parent, model, began, outputs, counts, told } = message, parts = new Map([[slotOf(began), { at: began, counts: { ...less(counts, told), outputTokens: 0 } }]]);
@@ -238,6 +245,7 @@ export class PromptUsage {
         parts.set(slot, { at, counts: { ...(parts.get(slot)?.counts ?? zero), outputTokens: upTo - said } }); said = upTo;
       }
       for (const { at, counts } of parts.values()) if (!none(counts)) samples.push({ parent, model, at, counts });
+      if (reading) continue;
       message.told = counts; outputs.clear();
       if (this.messages.size > TOLD_LIMIT && ![...this.streaming.values()].includes(id)) this.messages.delete(id);
     }
@@ -245,22 +253,23 @@ export class PromptUsage {
   }
   // The responses heard are not to be told (a compaction Coda asked for).
   forget() { this.samples(); }
-  // What a response of `model` is told as, null where it has no name to be told by. `main`: of the main thread.
-  labelOf({ model, main, asked, confirmed }) {
+  // What a response of `model` is told as, null where it has no name to be told by. `main`: of the main thread. `reading`: for what is
+  // told as the turn goes, by the name its result is to give it.
+  labelOf({ model, main, asked, confirmed, reading = false }) {
     const entry = this.names.get(bare(model));
     if (this.requested) return entry && bare(entry.key) !== bare(this.askedAs) ? { model: entry.key } : this.requested;
     if (entry && !entry.canonical) return { model: entry.key };
-    const served = entry?.canonical ?? bare(model);
+    const served = entry?.canonical ?? (reading ? undated(model) : bare(model));
     if (typeof served !== 'string' || !served) return null;
     return asked && (main || [asked, ...confirmed].map(bare).includes(bare(served))) ? { asked, served } : { served };
   }
   // What the responses heard say was used, where no result says it: as `measure`.
-  known(asked = null, confirmed = []) { return this.told(this.samples(), asked, confirmed); }
-  told(samples, asked, confirmed) {
-    const spent = new Spent(); this.chosen = asked ?? this.chosen;
+  known(asked = null, confirmed = []) { this.chosen = asked ?? this.chosen; return this.told(this.samples(), asked, confirmed); }
+  told(samples, asked, confirmed, reading) {
+    const spent = new Spent();
     try {
       for (const { parent, model, at, counts } of samples) {
-        const label = this.labelOf({ model, main: !parent, asked, confirmed }), cells = spread(counts, [{ at, counts }]);
+        const label = this.labelOf({ model, main: !parent, asked, confirmed, reading }), cells = spread(counts, [{ at, counts }]);
         if (label) spent.addModel(label, counts, cells, this.query); else spent.addLoose(counts, cells, null, this.query);
       }
     } catch {}
@@ -283,14 +292,8 @@ export class PromptUsage {
       const mainOf = entries => !this.requested && typeof asked === 'string' && asked ? entries.find(is([asked])) ?? entries.find(is([...confirmed])) : undefined;
       if (this.base === null) {
         if (entries.length) { this.base = new Map(entries.map(entry => [entry.key, entry.counts])); this.ahead.clear(); }
-        const main = samples.filter(({ parent }) => !parent), rest = samples.filter(({ parent }) => parent);
-        const counts = fromApiUsage(m.usage) ?? (main.length ? main.map(({ counts }) => counts).reduce(plus) : null);
-        if (counts) {
-          const entry = mainOf(entries), ran = main.at(-1)?.model ?? confirmed.at(-1);
-          spent.addLoose(counts, spread(counts, main), entry ? { asked, served: named(entry) } : this.labelOf({ model: ran, main: true, asked, confirmed }), this.query);
-        }
-        if (rest.length) { spent.merge(this.told(rest, asked, confirmed)); spent.parted = true; }
-        return spent;
+        const entry = mainOf(entries);
+        return this.resumed(samples, asked, confirmed, fromApiUsage(m.usage), entry && { asked, served: named(entry) });
       }
       // What each model used this turn (the results hold the whole query's totals, those of models idle now included), less what was
       // told before: off the model of its name, and what that leaves (a model service answers under names of its own) off the others,
@@ -320,6 +323,15 @@ export class PromptUsage {
     } catch {}
     return spent;
   }
+  // What a resumed query's first turn used, whose result says its history's: the main loop's `counts`, or what its responses said, under
+  // `label` where the result names it, and beside it its subagents'.
+  resumed(samples, asked, confirmed, counts, label, reading) {
+    const spent = new Spent(), main = samples.filter(({ parent }) => !parent), rest = samples.filter(({ parent }) => parent);
+    counts ??= main.length ? main.map(({ counts }) => counts).reduce(plus) : null;
+    if (counts) spent.addLoose(counts, spread(counts, main), label ?? this.labelOf({ model: main.at(-1)?.model ?? confirmed.at(-1), main: true, asked, confirmed, reading }), this.query);
+    if (rest.length) { spent.merge(this.told(rest, asked, confirmed, reading)); spent.parted = true; }
+    return spent;
+  }
   // The turn of a prompt of Coda's used this; told when the prompt is answered.
   hold(spent) { this.held.merge(spent); }
   // No prompt of Coda's used this: told in the next report, or answer, there is.
@@ -330,18 +342,35 @@ export class PromptUsage {
   // stays for the next.
   take() {
     try {
-      const usage = new Spent().merge(this.held).merge(this.late).report(this.requested, this.now(), this.query, this.chosen);
-      this.drop(); this.late = new Spent();
-      return usage;
+      const spent = new Spent().merge(this.held).merge(this.late), told = spent.report(this.requested, this.now(), this.query, this.chosen);
+      this.drop(); this.late = new Spent(); this.hand(spent, told.usage);
+      return told;
     } catch { return {}; }
   }
   // What is late alone, for the report of a wait.
   takeLate() {
     try {
-      const { usage } = this.late.report(this.requested, this.now(), this.query, this.chosen);
-      this.late = new Spent();
+      const spent = this.late, { usage } = spent.report(this.requested, this.now(), this.query, this.chosen);
+      this.late = new Spent(); this.hand(spent, usage);
       return usage;
     } catch { return undefined; }
   }
   drop() { this.held = new Spent(); }
+  hand(spent, usage) { if (this.keeping && usage) this.handing.push({ told: JSON.stringify(usage), spent }); }
+  // `usage`, taken before, has been written to Coda.
+  handed(usage) {
+    if (!usage || !this.handing.length) return;
+    const told = JSON.stringify(usage);
+    this.handing.splice(Math.max(0, this.handing.findIndex(each => each.told === told)), 1);
+  }
+  // What was used and is not written to Coda yet, as `usage` would tell it now, null for none: nothing is taken. `counting`: whether what
+  // the responses heard say is to be told (not a compaction's that Coda asked for).
+  unsaid(asked = null, confirmed = [], counting = true) {
+    const spent = new Spent();
+    for (const { spent: each } of this.handing) spent.merge(each);
+    spent.merge(this.held).merge(this.late);
+    const samples = counting ? this.samples(true) : [];
+    if (samples.length) spent.merge(this.base === null ? this.resumed(samples, asked, confirmed, null, null, true) : this.told(samples, asked, confirmed, true));
+    return spent.report(this.requested, this.now(), this.query, asked ?? this.chosen).usage ?? null;
+  }
 }
