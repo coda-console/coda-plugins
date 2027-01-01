@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough, Readable } from 'node:stream';
 import { acpArgs } from '../scripts/agy.mjs';
 import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
+import { toldAsItGoes } from './usage.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
@@ -52,12 +54,15 @@ const pending = new Map();
 function track({ method, id, params }) {
   turns.heard({ method, id, params });
   if (opening.includes(method) || method === 'session/prompt') pending.set(id, method);
+  live.asked({ method, id, params });
   if (method === 'session/prompt') flush.push(...turns.begin(id, params?.sessionId));
 }
 // Upstream error notices are told as the turn's error, and a turn that stops at a colon is gone on with, as the ordinary entry does. The guest's
 // transcript is out of reach, so only what ACP says counts.
 const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
-const turns = new Turns({ input: () => !fault && input.writable ? input : null });
+const turns = new Turns({ input: () => !fault && input.writable ? input : null, changed: sessionId => live.changed(sessionId) });
+// What a turn uses, told as it goes to a borrower that takes it (usage.mjs).
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
 let diagnostics; // for the project machine to read next to the answer, once the runner is started
 const output = new PassThrough();
@@ -102,9 +107,11 @@ async function* screening() {
     // Turns may have changed the answer of a prompt; every other line goes on as it came.
     if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
     yield line + '\n';
+    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer.
+    if (kind === 'session/prompt') live.written(reply);
   }
 }
-Readable.from(replies(), { objectMode: false }).pipe(process.stdout, { end: false });
+void (async () => { for await (const line of replies()) if (!process.stdout.write(line)) await once(process.stdout, 'drain'); })();
 // After the handshake, opening frames need the actual project environment.
 const started = Promise.withResolvers();
 let instructions;

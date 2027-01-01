@@ -10,11 +10,14 @@
 // The relay gives `background`, the Background it keeps for `_coda/wait`, or `home`, where agy keeps `.gemini` (undefined until the run has one):
 // then Turns makes a Background of its own that only reads the transcript (`waits` false, `observe` never called: no timer, nothing sent).
 // `input` gives the stream to agy, or null when nothing can be asked of it any more; the relay then tells `heard` what Coda says.
+// What agy tells a prompt has used so far is kept with the prompt (usage.mjs): its answer's `usage` is parted by time where the turn went over ten
+// minutes' end, and `unsaid` reads what of a session no written answer has told yet, `changed` called as that grows.
 // It never writes to stdout; what it says of itself goes to `warn(kind, text)`, a kind of NOTES.
 import { randomUUID } from 'node:crypto';
 import { Background } from './background.mjs';
 import { META_UPDATES, failedError, serverNotice, terminalErrorNotice } from './failure.mjs';
 import { retryNotice } from './retry.mjs';
+import { PromptCounts, joined, sum, timed } from './usage.mjs';
 
 const brief = text => String(text).replace(/\s+/g, ' ').trim().slice(0, 120);
 const NOTES = {
@@ -30,21 +33,25 @@ const COLON = /[:：][\s*_~]*$/;
 const GO_ON = '（这条消息由 Coda 自动发出，不是用户说的。）你上一条回复停在冒号就结束了，后面的内容没有发出来。请直接接着写完，不要重复已经写过的内容。'
   + '如果是要用户选择，请用提问工具；用不了提问工具，就把问题和选项写成文字。';
 
-// agy's `usage` is of the one prompt it answers: the counts of the two add up, and one that only one of them has is kept.
-const sum = (a, b) => a && b ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])]
-  .map(key => [key, typeof a[key] === 'number' && typeof b[key] === 'number' ? a[key] + b[key] : b[key] ?? a[key]])) : b ?? a;
+// The requests whose answer lists a session's options, the model Coda has it on among them (modelOf).
+const OPTIONS = ['session/new', 'session/load', 'session/resume', 'session/set_config_option'];
+const modelOf = value => (Array.isArray(value?.configOptions) ? value.configOptions.find(option => option?.category === 'model')?.currentValue : undefined) ?? value?.models?.currentModelId;
 
 export class Turns {
-  constructor({ background = null, home = () => undefined, input = () => null, warn = (kind, text) => console.warn(NOTES[kind](text)) } = {}) {
-    Object.assign(this, { home, input, warn });
+  constructor({ background = null, home = () => undefined, input = () => null, warn = (kind, text) => console.warn(NOTES[kind](text)), changed = () => {}, now = Date.now } = {}) {
+    Object.assign(this, { home, input, warn, changed, now });
     this.owned = !background; // the Background is this one's own, made when the run has a home, and ended with `clear`
     this.source = background;
-    // The prompts asked and not answered yet: request id -> { id, sessionId, tail, stopped, first }. `id` is Coda's, also of a prompt to go on;
-    // `tail` the end of the text it said last; `stopped` whether Coda stopped it; `first` the result agy gave before it was asked to go on.
+    // The prompts asked and not answered yet: request id -> { id, sessionId, tail, stopped, first, counts, before }. `id` is Coda's, also of a prompt to go on;
+    // `tail` the end of the text it said last; `stopped` whether Coda stopped it; `first` the result agy gave before it was asked to go on;
+    // `counts` what it has used as agy tells it, `before` when what `first` tells was used (usage.mjs cells).
     this.prompts = new Map();
     this.asks = new Set(); // the ids of agy's requests not answered yet
     this.tools = new Map(); // session -> { calls, agents }: the tool calls not ended, and whether a sub-agent was started
     this.held = new Map(); // session -> { message, text }: the final error notice of a running prompt
+    this.opens = new Map(); // request id -> session (undefined for a new one): the requests of Coda's whose answer says the model (OPTIONS)
+    this.models = new Map(); // session -> the model Coda has it on
+    this.answered = new Map(); // session -> { total, cells }: what answers not written to Coda yet tell
   }
 
   // The Background, or null while there is no home; whatever goes wrong with reading the transcript is the turn's own business, not the relay's.
@@ -65,14 +72,14 @@ export class Turns {
   begin(id, sessionId) {
     const released = this.letGo(sessionId);
     this.attempt(sessionId, (background, session) => background.begin(session));
-    this.prompts.set(id, { id, sessionId, tail: '', stopped: false, first: null });
+    this.prompts.set(id, { id, sessionId, tail: '', stopped: false, first: null, counts: new PromptCounts(), before: new Map() });
     return released;
   }
 
   abandon(id) { this.prompts.delete(id); }
 
   // The session is closed or deleted: what it held is dropped.
-  dropSession(sessionId) { this.held.delete(sessionId); this.tools.delete(sessionId); }
+  dropSession(sessionId) { this.held.delete(sessionId); this.tools.delete(sessionId); this.models.delete(sessionId); }
 
   // Coda's ids of the prompts agy has not answered.
   pendingIds() { return [...this.prompts.values()].map(turn => turn.id); }
@@ -82,13 +89,14 @@ export class Turns {
   // A message for agy: Coda's, or an answer the relay gives in its place.
   heard({ method, params, id }) {
     if (!method) this.asks.delete(id);
+    else if (OPTIONS.includes(method)) this.opens.set(id, params?.sessionId);
     else if (['session/cancel', 'session/close', 'session/delete'].includes(method)) for (const turn of this.running(params?.sessionId)) turn.stopped = true;
   }
 
   // Whether agy was asked to go on with `turn`, which it answered with `result`. Not one stopped, already gone on with, that the transcript
   // has end on an error (passed on as it is when the turn said something, background.mjs `finish`), or with anything
   // of the session still open: another prompt, a request of agy's, a tool call (a command in the background keeps its own open until it has ended), a sub-agent.
-  goOn({ id, sessionId, tail, stopped, first }, result) {
+  goOn({ id, sessionId, tail, stopped, first, counts }, result) {
     if (first || stopped || !COLON.test(tail) || this.asks.size || this.running(sessionId).length) return false;
     if (this.attempt(sessionId, (background, session) => background.failed(session))) return false;
     const tools = this.tools.get(sessionId);
@@ -99,7 +107,7 @@ export class Turns {
     if (!input) return false;
     const own = `coda-antigravity-go-on-${randomUUID()}`;
     this.begin(own, sessionId);
-    Object.assign(this.prompts.get(own), { id, first: result });
+    Object.assign(this.prompts.get(own), { id, first: result, before: result.usage ? counts.cells(result.usage) : new Map() });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: own, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: GO_ON }] } })}\n`);
     this.warn('goOn');
     return true;
@@ -115,12 +123,34 @@ export class Turns {
     Object.assign(message, { id, result: { ...first, ...result, ...(usage && { usage }), ...(_meta && { _meta }), ...(stopped && { stopReason: 'cancelled' }) } });
   }
 
+  // What the answer to Coda's prompt says was used is told with when; kept until it is written (`settled`). `own`: what agy's last
+  // answer alone said, none where that was an error.
+  tell({ sessionId, counts, before }, { result }, own) {
+    if (!result?.usage) return;
+    const cells = own ? joined(before, counts.cells(own)) : before, was = this.answered.get(sessionId);
+    this.answered.set(sessionId, { total: sum(was?.total, result.usage), cells: joined(was?.cells ?? [], cells) });
+    result.usage = timed(result.usage, cells, this.models.get(sessionId), this.now());
+  }
+
+  settled(sessionId) { this.answered.delete(sessionId); }
+
+  // What of the session agy has told was used and no answer written to Coda tells, as its answer would tell it now; null for none.
+  unsaid(sessionId) {
+    let { total, cells } = this.answered.get(sessionId) ?? { total: null, cells: new Map() };
+    for (const { first, counts, before } of this.running(sessionId)) {
+      if (!counts.total && !first) continue;
+      total = sum(sum(total, first?.usage), counts.total); cells = joined(joined(cells, before), counts.cells());
+    }
+    return total && cells.size ? timed(total, cells, this.models.get(sessionId), this.now()) : null;
+  }
+
   // agy ended: the answers of the prompts it was going on with, which it had answered before.
   settle() {
     return [...this.prompts].filter(([, turn]) => turn.first).map(([own, turn]) => {
       this.prompts.delete(own);
       const message = { jsonrpc: '2.0', error: { message: 'agy 已退出' } };
       this.conclude(turn, message);
+      this.tell(turn, message);
       return message;
     });
   }
@@ -131,7 +161,15 @@ export class Turns {
     this.held.clear();
     this.asks.clear();
     this.tools.clear();
+    this.opens.clear();
+    this.answered.clear();
     if (this.owned) { try { this.source?.closeAll(); } catch { /* nothing to end */ } this.source = null; }
+  }
+
+  // The model Coda has the session on, where `value` lists its options.
+  learn(sessionId, value) {
+    const model = modelOf(value);
+    if (sessionId && typeof model === 'string') this.models.set(sessionId, model);
   }
 
   // The held notice of a session, as a list of what is to be passed on (empty or the one message).
@@ -150,6 +188,10 @@ export class Turns {
   screen(message) {
     const { method, params, id } = message;
     if (!method) {
+      if (this.opens.has(id)) {
+        this.learn(this.opens.get(id) ?? message.result?.sessionId, message.result);
+        this.opens.delete(id);
+      }
       if (!this.prompts.has(id)) return { before: [], keep: true };
       const turn = this.prompts.get(id), { sessionId } = turn;
       const endTurn = !message.error && message.result?.stopReason === 'end_turn';
@@ -169,12 +211,18 @@ export class Turns {
         delete message.result;
         message.error = failedError(failure);
       }
+      const own = message.result?.usage;
       if (turn.first) this.conclude(turn, message);
       else if (endTurn && message.result && this.goOn(turn, message.result)) return { before, keep: false };
+      this.tell(turn, message, own);
       return { before, keep: true };
     }
     if (id !== undefined) this.asks.add(id);
     const update = params?.update;
+    if (method === 'session/update' && update?.sessionUpdate === 'config_option_update') this.learn(params.sessionId, update);
+    // agy runs a session's prompts one after another: what is used is the first one's.
+    if (method === 'session/update' && update?.sessionUpdate === 'usage_update'
+      && this.running(params.sessionId)[0]?.counts.told(update._meta?.antigravity?.turnUsage, this.now())) this.changed(params.sessionId);
     const before = this.held.has(params?.sessionId) && !(method === 'session/update' && META_UPDATES.has(update?.sessionUpdate)) ? this.letGo(params.sessionId) : [];
     const terminal = terminalErrorNotice(message);
     if (terminal !== null && typeof params.sessionId === 'string' && this.running(params.sessionId).length) {

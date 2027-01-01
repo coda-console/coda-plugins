@@ -16,6 +16,7 @@ import { connectCodaMcp } from './packaged-mcp.mjs';
 import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { cleanFiles, killSealed, launchSealed, layout, prepare, privateDirectory, readLogin, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './sealed-runtime.mjs';
+import { toldAsItGoes } from './usage.mjs';
 
 const MAX_BYTES = 16 * 1024 * 1024;
 const full = { id: 'full', name: '全部放行' };
@@ -23,7 +24,10 @@ const sessionKey = value => typeof value === 'string' && /^[a-zA-Z0-9][\w.-]{0,1
 const error = (message, code = -32603) => Object.assign(new Error(message), { rpcCode: code });
 const invalid = message => error(message, -32602);
 const respond = (id, reply) => { if (id !== undefined) emit({ ...rpc, id, ...reply }); };
-const emit = message => process.stdout.write(JSON.stringify(message) + '\n');
+const write = message => process.stdout.write(JSON.stringify(message) + '\n');
+const emit = message => { write(message); live.written(message); };
+// What the turn uses, told as it goes to a Coda that takes it (usage.mjs); each CLI has its own turns.
+const live = toldAsItGoes({ read: sessionId => active?.id === sessionId ? active.proc.turns.unsaid(sessionId) : null, settled: sessionId => active?.proc.turns.settled(sessionId), write });
 const report = (id, issue) => respond(id, { error: { code: issue.rpcCode ?? -32603, message: issue.rpcCode ? issue.message : 'Antigravity 封装运行暂不可用',
   ...(issue.data && { data: issue.data }) } });
 
@@ -96,6 +100,7 @@ async function login(signal) {
 async function native(directory, token, signal, mcp, receive = () => {}) {
   const run = { directory, signal, flush: [], workspaceMode: 'off' };
   run.turns = turnState(run);
+  run.turns.changed = sessionId => live.changed(sessionId);
   const pending = new Map();
   let next = 0, stderr = '', reading, ended = false;
   const kill = () => killSealed(run);
@@ -136,6 +141,7 @@ async function native(directory, token, signal, mcp, receive = () => {}) {
       if (ended) throw nativeFailure(method, { message: stderr });
       const id = ++next, got = Promise.withResolvers();
       pending.set(id, { ...got, method });
+      run.turns.heard({ method, id, params });
       using aborted = addAbortListener(requestSignal, () => got.reject(requestSignal.reason));
       got.promise.catch(() => {});
       try {
@@ -156,7 +162,7 @@ async function native(directory, token, signal, mcp, receive = () => {}) {
       } finally { pending.delete(id); }
     }
     return { cwd: run.cwd, call, cancel: sessionId => sendFrame(run.child.stdin, { ...rpc, method: 'session/cancel', params: { sessionId } }),
-      close, ended: reading };
+      close, ended: reading, turns: run.turns };
   } catch (issue) {
     await close();
     throw issue;
@@ -352,6 +358,7 @@ stop.signal.addEventListener('abort', interrupted, { once: true });
 try {
   for await (const { jsonrpc, method, id, params } of input) {
     if (jsonrpc !== '2.0' || typeof method !== 'string') continue;
+    if (method === 'initialize' || active?.id === params?.sessionId) live.asked({ method, id, params });
     const run = () => dispatch(method, params ?? {});
     const task = (method === 'session/cancel' || method === 'session/prompt' ? run() : enqueue(run))
       .then(result => respond(id, { result }), issue => { if (!stop.signal.aborted) report(id, issue); });

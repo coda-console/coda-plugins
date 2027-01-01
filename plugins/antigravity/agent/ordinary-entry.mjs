@@ -28,6 +28,8 @@
 // 9. Auto answers agy's permission request for verified host MCP once; the shim still delegates to Coda's socket.
 // 10. A turn agy ends well on a text that stops at a colon is gone on with once, by a prompt of the entry's own, before Coda's prompt is
 //    answered (turns.mjs).
+// 11. What a turn uses is told as it goes, for a Coda that declares `_meta.coda.liveUsage`; the answer of one that went over ten minutes' end
+//    says when each part was used (usage.mjs).
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { acpArgs, agyTool } from '../scripts/agy.mjs';
@@ -36,6 +38,7 @@ import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { describeExit, endedError } from './exit.mjs';
 import { Background } from './background.mjs';
 import { Turns } from './turns.mjs';
+import { toldAsItGoes } from './usage.mjs';
 import { deleteSession } from './delete.mjs';
 import { sessionInstructions, translateInstructions } from './instructions.mjs';
 import { identifyCodaMcp, isCodaMcpCall, reportsMode } from './mcp-policy.mjs';
@@ -62,7 +65,8 @@ const FULL_NAME = '全部放行';
 const FULL_DESCRIPTION = 'Approve everything without asking.';
 const catalog = createCatalog({ state: process.env.CODA_PLUGIN_STATE, binary });
 const probes = new Probes({ extraMode: { id: 'full', name: FULL_NAME, description: FULL_DESCRIPTION } });
-const answer = (id, reply) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...reply })}\n`);
+const write = message => { process.stdout.write(`${JSON.stringify(message)}\n`); live.written(message); };
+const answer = (id, reply) => write({ jsonrpc: '2.0', id, ...reply });
 let stopping = false;
 let waits = false; // Coda declared `_meta.coda.waits` in `initialize`
 const background = new Background({ waits: () => waits, send: params => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: '_coda/wait', params })}\n`) });
@@ -75,19 +79,20 @@ const NOTES = {
   goOn: () => 'agy 的回复停在冒号就答 end_turn，已自动请它接着写完\n',
   goOnFailed: text => `agy 接着写时出错，这一轮按原来的回答结束：${text}\n`,
 };
-const turns = new Turns({ background, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)) });
+const turns = new Turns({ background, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)), changed: sessionId => live.changed(sessionId) });
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(`${JSON.stringify(message)}\n`) });
 // Messages the turns let go of are told to Coda as they came.
-const tell = messages => { for (const message of messages) process.stdout.write(`${JSON.stringify(message)}\n`); };
+const tell = messages => { for (const message of messages) write(message); };
 
 // Only LF separates JSON messages; readline would also split literal Unicode line separators inside JSON strings.
 // A line that is not a JSON object passes through as it is. `change` returns false for a message that is not forwarded.
-function relay(from, to, change) {
+function relay(from, to, change, written = () => {}) {
   let rest = '';
   const take = text => {
     const lines = (rest + text).split('\n'); rest = lines.pop();
     for (const line of lines) {
       let message; try { message = JSON.parse(line); } catch { message = null; }
-      if (message && typeof message === 'object' && !Array.isArray(message)) { if (change(message) !== false) to.write(`${JSON.stringify(message)}\n`); } else to.write(`${line}\n`);
+      if (message && typeof message === 'object' && !Array.isArray(message)) { if (change(message) !== false) { to.write(`${JSON.stringify(message)}\n`); written(message); } } else to.write(`${line}\n`);
     }
   };
   from.setEncoding('utf8').on('data', take).on('end', () => take('\n'));
@@ -159,6 +164,7 @@ relay(process.stdin, agy.stdin, message => {
     });
     return false;
   }
+  live.asked(message);
   if (method === 'session/prompt' && 'id' in message) {
     tell(turns.begin(id, params?.sessionId));
   }
@@ -252,7 +258,7 @@ relay(agy.stdout, process.stdout, message => {
     agy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'selected', optionId: allow.optionId } } })}\n`);
     return false;
   }
-});
+}, live.written);
 const stop = () => {
   if (stopping) return;
   stopping = true; probes.clear(); catalog.abort(); agy.stdin.end(); agy.kill();

@@ -87,6 +87,14 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 | 模型列表何时重读 | `~/.gemini/antigravity-cli/settings.json` 变了时 |
 | 资源页 | 登录后显示一条「Antigravity」，读数是各模型组的每周、每 5 小时剩余比例与重置时间（如「Gemini 每周」「Claude and GPT 5 小时」，组与周期按报告动态给出），最后是 CLI 版本。额度来自官方的只读报告 `agy -p /usage --output-format json`（CLI 1.1.11 起支持，插件要求 1.5.20 及以上）：由 CLI 自己回答，不开会话、不花额度、不留对话，插件不读 token；这一次运行只设 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，在系统临时目录里跑。整次读取给自己 25 秒（宿主只给 30 秒）：版本和额度都只用剩下的时间并留 1 秒输出，剩下不到 3 秒就不再查额度，命令失败，原因是「暂时无法获取额度：读取超时」。读数最多 8 条：额度最多 7 条，CLI 版本始终在最后。读不到额度（退出非 0、超时、报告不是成功、没有可显示的桶）时命令以非零退出，标准错误的最后一行是「暂时无法获取额度：原因」（原因是 CLI stderr 的首行，没有才写退出码），Coda 保留上一份记录，资源页显示「更新失败：原因」；缺比例、不在 0–1 内或标了 `disabled` 的桶不显示。登录状态只查钥匙串条目在不在（macOS 用 `security find-generic-password -s gemini -a antigravity`，只查条目，不读内容），也不读邮箱；钥匙串问不出来时命令同样以非零退出并写明原因，不当作登出（Linux 的细节见下）。记录命令是 `scripts/resource.mjs`，不定时（没有 `every`），资源页打开、点「刷新」和每个操作之后运行；登录了却找不到 CLI（Coda 没有交来）时，记录照写：一行说明，登录与安装入口照常在；CLI 读不出版本则命令以非零退出。登录是操作 `sign-in`（`scripts/sign-in.mjs`）：运行 `agy acp --login`，把它打印的授权链接用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败；20 秒内没有链接就失败，原因是那时 CLI 说的最后一行），再用 `coda ask` 要授权码、写进 CLI 的标准输入；CLI 已退出就不再问，码交出后 CLI 说的话不传出 |
 
+### 用量
+
+回执 `usage` 由 agy 给出，`agent/turns.mjs` 在停在冒号自动续接时把两次 agy prompt 的相加。agy 1.6.1 起，每次模型请求后的 `usage_update` 另带 `_meta.antigravity.turnUsage`：这次 agy prompt 到此刻的累计（`inputTokens` 不含缓存），最后一次与回执相同。插件（1.28.0 起，`agent/usage.mjs`）拿它做两件事：
+- **按发生时间上报**：增量记在收到它的 UTC 10 分钟时段。有一笔落在回执以外的时段时，回执加 `breakdown`，每个时段一项，带 `at`（该时段最后一笔的时刻）和 `asked`（会话当前的型号 ID，与 Coda 记不带分项的合计是同一行）；没听到过的部分单列一项，不带 `at`。各项之和等于顶层，顶层仍是 agy 的原数，所以出借结算的计数、型号和金额不变。没跨时段、不知道型号时和以前一样。
+- **轮中的实时用量**（`agent/live-usage.mjs`，协议见 Coda 的 docs/agent-protocol.md「实时用量」）：`session/update` 的 `session_info_update` 带 `_meta.coda.liveUsage`，值是这个会话已经用掉、还没随回执报出去的总数，续接时含前一段；没有就是 `null`。客户端在 `initialize` 里声明 `clientCapabilities._meta.coda.liveUsage`（对象）时才发，没声明时输出与以前逐字节相同。同一会话每秒至多一条，只发最新的总数，最后一次变化一定发出；每个 prompt 有了答复（成败、带不带 `usage` 都算），紧接着再发一条准确的总数或 `null`，不受每秒一条限制，节流里没发的旧数作废。普通、封装和隔离入口都发。
+
+没有 `turnUsage` 的 agy（1.5.21 及更早）不报轮中用量，回执也不分时段。以错误结束的轮，agy 不给用量，回执照旧不带，轮中报过的随之变回 `null`。
+
 ## 封装会话
 
 1.11.4 起，终态报错块和会话记录中的上游错误去掉首尾空白后，若错误文字恰为 `NOT_FOUND (code 404): Requested entity was not found.`，入口按 5xx 同样的方式标记 `service_unavailable` 和 `input: accepted`，由 Coda 按 15、30、60 秒重试。其他 404 说明不触发这条规则。
