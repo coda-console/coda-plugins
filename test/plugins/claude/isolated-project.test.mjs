@@ -128,7 +128,7 @@ test('facts not given are left out, and a zone missing or not an ICU name is UTC
 // The locked CLI against a local model: what Claude Code says of its environment follows the project machine where it can.
 test('the locked Claude Code tells the project machine\'s zone and shell, and no memory folder of the lender\'s', { timeout: 120_000 }, async t => {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
-  const root = await scratch(t), config = join(root, 'config'), directory = join(root, 'lent');
+  const root = await mkdtemp(join(tmpdir(), 'claude-isolated-project-')), config = join(root, 'config'), directory = join(root, 'lent');
   await mkdir(config);
   const requests = [];
   const server = createServer(async (request, response) => {
@@ -158,6 +158,8 @@ test('the locked Claude Code tells the project machine\'s zone and shell, and no
     borrowed: { directory, isolated: { signal: new AbortController().signal },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { ...tokyo, timeZone: zone } } } }) } });
   t.after(() => session.close());
+  // Last: Claude Code writes under it until its session is closed, and a hook that throws keeps those after it from running.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   session.client = { notify: async () => {} };
   const dates = [today()];
   const { sessionId } = await session.open({ cwd: root, _meta: { coda: { providerMcpNames: [PROVIDER] } } });
