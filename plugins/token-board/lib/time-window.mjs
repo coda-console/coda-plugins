@@ -15,8 +15,8 @@ function monthStart(at, offset = 0) {
   return new Date(d.getFullYear(), d.getMonth() + offset, 1).getTime();
 }
 
-// 近 6 小时、近 24 小时的起点向前对齐到半小时：桶才和记录里的半小时槽重合，最后一个桶止于此刻。
-const alignedStart = (now, hours) => Math.floor((now - hours * HOUR_MS) / SLOT_MS) * SLOT_MS;
+// 近 6 小时、近 24 小时从不早于 6（24）小时前的第一个半小时起：桶和记录里的半小时槽重合，不算更早的用量，最后一个桶止于此刻。
+const alignedStart = (now, hours) => Math.ceil((now - hours * HOUR_MS) / SLOT_MS) * SLOT_MS;
 
 export function rangeWindow(range, now) {
   const to = now + 1;
@@ -43,9 +43,9 @@ export function shiftWindow(selection, dir, now) {
   const { from, to } = resolveWindow(selection, now);
   const unit = selection.unit ?? ({ today: 'day', yesterday: 'day', '6h': 'hour', '24h': 'hour' }[selection.range] ?? selection.range);
   if (unit === 'hour') {
-    // 整 6 或 24 小时一格，格子首尾相接；往后翻到离此刻不足一个桶的那格，就是相对范围本身。
+    // 整 6 或 24 小时一格，格子首尾相接；往后翻到不早于相对范围起点的那格，就是相对范围本身。
     const range = selection.range ?? (to - from === 6 * HOUR_MS ? '6h' : '24h'), span = (range === '6h' ? 6 : 24) * HOUR_MS, start = from + dir * span;
-    return start + span + SLOT_MS > now && dir > 0 ? relative(range) : absolute(start, start + span, unit);
+    return dir > 0 && start >= alignedStart(now, span / HOUR_MS) ? relative(range) : absolute(start, start + span, unit);
   }
   if (unit === 'custom') {
     const span = to - from, end = Math.min(now + 1, to + dir * span);

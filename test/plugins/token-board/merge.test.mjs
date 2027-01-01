@@ -379,6 +379,19 @@ test('趋势·近 6 小时跨整点时本人和好友都沿用曲线，不带入
   assert.equal(summarize([day, curve], { from: DAY + 2 * HOUR, to: now + 1 }).mine.totalTokens, 30, '超过半日但曲线已覆盖起点，仍只取槽位');
 });
 
+test('近 6 小时、近 24 小时不算窗口以前的用量：09:17 看，03:00（前一天 09:00）的槽不在内；合计、榜单与曲线终点一致', () => {
+  const now = DAY + 9 * HOUR + 17 * 60_000, edge = range => now - (range === '6h' ? 6 : 24) * HOUR;
+  for (const [range, before] of [['6h', DAY + 3 * HOUR], ['24h', DAY - 15 * HOUR]]) {
+    const rows = [bucket(before, 1000), bucket(DAY + 9 * HOUR, 100)];
+    const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: rows, now }), mirrorDay(Y, B, 'phone', rows), mirrorToday(Y, B, 'phone', rows, 1, now)];
+    const summary = trendIn('UTC', range, now, entries), exact = summarize(entries, { from: edge(range), to: now + 1 });
+    assert.deepEqual([summary.mine.totalTokens, summary.mine.turns], [100, 1], range);
+    assert.deepEqual(summary.board.entries.map(entry => [entry.totalTokens, entry.turns]), [[100, 1], [100, 1]]);
+    assert.deepEqual([exact.mine.totalTokens, exact.mine.turns], [100, 1], '与按起点不早于 now − 6（24）小时取的一样');
+    for (const author of [A, B]) assert.equal(lineOf(summary, author).at(-1), 100);
+  }
+});
+
 test('趋势·曲线没盖到现在：曲线里的槽照槽起点记，归档多出的部分补在曲线结束（10:30）那一桶，终点等于合计', () => {
   const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)];
   const summary = trendIn('UTC', 'today', LATE, entries);

@@ -26,16 +26,33 @@ test('八个相对范围按本地日历和实际小时取左闭右开区间，�
   }
 });
 
-test('近 6 小时、近 24 小时从半小时整点起、最后一桶止于此刻；前后翻的各格首尾相接、都是整 6 或 24 小时，翻回来就是原来的相对范围', () => {
+test('近 6 小时、近 24 小时从不早于 6（24）小时前的第一个半小时起，不收更早的槽，也没有空的末桶；刚好整半点就从那一刻起', () => {
+  const minute = 60_000, half = 30 * minute, base = at(3, 11, 14);
+  for (const [range, hours] of [['6h', 6], ['24h', 24]]) for (const [past, first] of [[0, 0], [1, half], [17 * minute, half], [half - 1, half], [half, half], [half + 1, hour], [47 * minute, hour]]) {
+    const now = base + past, { from, to } = rangeWindow(range, now), { starts } = trendBuckets({ granularity: 'slot' }, from, to);
+    assert.equal(from, base - hours * hour + first, `${range} 过了 ${past} 毫秒`);
+    assert.ok(from >= now - hours * hour && starts.at(-1) < now && starts.at(-1) + half >= now, '最后一桶止于此刻');
+  }
+});
+
+test('近 6 小时、近 24 小时前后翻：各格首尾相接、都是整 6 或 24 小时，翻回来就是相对范围；翻的时候时钟往前走了，也不漏掉中间的槽', () => {
   const minute = 60_000, now = at(3, 11, 14) + 17 * minute;
   for (const [range, hours] of [['6h', 6], ['24h', 24]]) {
-    const { from, to } = rangeWindow(range, now), { starts } = trendBuckets({ granularity: 'slot' }, from, to);
-    assert.equal(from, at(3, 11, 14) - hours * hour);
-    assert.equal(starts.length, hours * 2 + 1);
-    assert.equal(starts.at(-1), at(3, 11, 14), '最后一桶 14:00 起，止于 14:17');
     const past = shiftWindow(relative(range), -1, now), older = shiftWindow(past, -1, now);
-    assert.deepEqual([past.to, past.to - past.from, older.to, older.to - older.from], [from, hours * hour, past.from, hours * hour]);
+    assert.deepEqual([past.to, past.to - past.from, older.to, older.to - older.from], [rangeWindow(range, now).from, hours * hour, past.from, hours * hour]);
     assert.deepEqual(shiftWindow(shiftWindow(older, 1, now), 1, now), relative(range));
+    for (let later = 0; later <= 2 * hours * 60; later += 7) {
+      const at = now + later * minute;
+      let window = older;
+      for (let steps = 0; window.kind === 'absolute'; steps++) {
+        assert.ok(steps < 6 && canShiftForward(window, at));
+        const next = shiftWindow(window, 1, at);
+        const { from } = resolveWindow(next, at);
+        assert.ok(next.kind === 'absolute' ? from === window.to && next.to <= at : from <= window.to, `${range} 过了 ${later} 分钟：上一格止于 ${window.to}，下一格从 ${from} 起`);
+        window = next;
+      }
+      assert.deepEqual(window, relative(range));
+    }
   }
 });
 

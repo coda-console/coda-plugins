@@ -230,6 +230,9 @@ function exploration({ cube, board: ranking, mine }) {
   for (const filter of filters) {
     if (filter.dim === 'person' && !valid.length ? cube.members.has(filter.value) : sliceFacts(cube, [...valid, filter]).length) valid.push(filter);
   }
+  // 失效的条件等于被去掉：停在构成那一层的退回它原来的那一层。
+  const lost = filters.find(filter => !valid.includes(filter));
+  if (lost) ({ groupBy } = removeFilter(cube, [...valid, lost], lost.dim, groupBy));
   filters = valid;
   const q = queryCube(cube, { filters, groupBy, metric, pinned, topN: TOP_MODELS });
   groupBy = q.effGroupBy;
@@ -273,7 +276,7 @@ function exploration({ cube, board: ranking, mine }) {
   const local = !filters.length && groupBy === 'person' && (mine.models.length || borrowedOnly(mine.models, 'local').length)
     ? h('section', {}, mineTitle(mine.machines.map(shown)), modelList(mine.models, mine.totalTokens, 'local', showAll ? Infinity : TOP_MODELS)) : null;
   const noPeers = !ranking.friends && !ranking.entries.some(e => !e.self || e.apps?.length);
-  const list = q.rows.length || ranking.unshared ? usageList(q, lines, ranking, noPeers) : null;
+  const list = !(empty && filters.length) && (q.rows.length || ranking.unshared) ? usageList(q, lines, ranking, noPeers) : null;
   return [header, plot, list, detail, local, noPeers ? noFriends() : null];
 }
 

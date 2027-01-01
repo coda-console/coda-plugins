@@ -147,6 +147,19 @@ test('预编排跳过单值，删中间胶囊反转为跨成员比较', () => {
   assert.equal(removeFilter(cube, [me], 'person', 'agent').groupBy, 'person');
 });
 
+test('点开一个人总是先到型号，哪怕只有一个、或窗口里没有用量；型号再往下、先选别的再到人，单值的照旧跳过', () => {
+  const { cube } = read([stateOf(X, { author: A, friends: [B, C] }), ...local([row(100)]), mirrorToday(Y, B, 'b', [row(50)]), mirrorToday(Y, C, 'c', [row(9, { start: DAY - 86_400_000 })])]);
+  assert.deepEqual(queryCube(cube).rows.map(r => [r.key, r.nextDim]), [[A, 'model'], [B, 'model'], [C, 'model']]);
+  for (const person of [A, B, C]) assert.equal(nextGroupBy(cube, [], 'person', person), 'model');
+  const friend = queryCube(cube, { filters: [by('person', B)], groupBy: 'model' });
+  assert.deepEqual(friend.rows.map(r => [r.key, r.totalTokens, r.nextDim]), [['opus', 50, 'tokenPart']]);
+  assert.deepEqual(queryCube(cube, { filters: [by('person', C)], groupBy: 'model' }).rows, []);
+  assert.equal(nextGroupBy(cube, [opus], 'person', B), 'tokenPart', '型号已经选了');
+  assert.equal(nextGroupBy(cube, [by('agent', 'claude')], 'person', B), 'model');
+  assert.equal(nextGroupBy(cube, [by('person', B)], 'agent', 'claude'), 'tokenPart', '只有一个型号，从应用往下照旧跳过');
+  assert.equal(removeFilter(cube, [by('person', B), opus], 'model', 'tokenPart').groupBy, 'model');
+});
+
 test('多本机身份独立，签认回执按最新版融合、应用名映射，空应用归普通会话', () => {
   const receipt = (version, n) => resourceUsageOf(X, { author: A, kind: 'coda/resource-usage', id: 'prov/2026-11-20', version, sig: 'aa',
     body: { v: 1, provider: 'prov', day: '2026-11-20', unit: 'token', items: ['app', ''].map(app => ({ app, model: { a: 'opus' }, slots: [[DAY, n, 0, 0, 0]] })) } });

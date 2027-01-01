@@ -329,7 +329,7 @@ test('「我」多台设备共用一个型号才列设备小节，好友榜展�
   headOf(page, 'solo', mineList).fire('click');
   assert.equal(page.all(n => n.attrs.class === 'sect' && n.children[0].textContent === '设备').length, 1, '只有一台有用量的型号不列设备');
   rowButton(page, 1).click();
-  headOf(page, 'opus', page.all(n => n.attrs.class === 'detail')[0]).fire('click');
+  drill(page, 'opus');
   const friend = page.all(n => n.attrs.class === 'detail')[0];
   const detail = page.all(n => n.attrs.class === 'mdetail', friend)[0];
   assert.deepEqual(facts(page, friend), ['≈ $0.05 · 1 回合 · 占 100.0%']);
@@ -620,15 +620,14 @@ const detailOf = page => page.all(n => n.attrs.class === 'detail')[0];
 const lendFriends = (...rest) => [stateOf(X, { author: A, friends: [B, C, D, E], lastSyncAt: DAY + HOUR }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }),
   mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)]), mirrorToday(X, C, 'tab', [bucket(DAY + 3000, 10)]), ...rest];
 
-test('外层借用块已删：「我」卡片底部没有借用小字与展开块，榜单行展开后型号列表上方没有独立的借用块；展开直接是型号列表', async t => {
+test('外层借用块已删：「我」卡片底部没有借用小字与展开块，点开一个人直接是 TA 的型号，没有独立的借用块', async t => {
   const { page } = await open(t, friendsOf(lendingOfX()));
   for (const gone of ['mine-lend num', 'mine-lend', 'lend', 'lend open', 'lend-row', 'lend-title', 'lend-hint', 'dir in', 'dir out']) assert.equal(page.all(n => n.attrs?.class === gone).length, 0, gone);
   assert.ok(!page.text().includes('借自 1 位好友') && !page.text().includes('计入好友'));
   for (let i = 0; i < 2; i++) {
     rowButton(page, i).click();
-    const node = detailOf(page);
-    assert.equal(node.children[0].attrs.class, 'models', '展开后第一块就是型号列表');
-    assert.ok(!node.textContent.includes('TA 借给我') && !node.textContent.includes('我借给 TA'));
+    assert.deepEqual(rowsOf(page).map(node => page.all(n => n.attrs.class === 'truncate', node)[0].textContent), ['opus'], '点开就是型号');
+    assert.ok(!page.text().includes('TA 借给我') && !page.text().includes('我借给 TA'));
     page.button('重置').click();
   }
   assert.equal(page.all(n => n.attrs?.class === 'lend').length, 0);
@@ -643,8 +642,7 @@ test('消耗榜·型号下的借用子项：「我」卡片与只有一个本人
   assert.ok(agents[1].startsWith('Claude') && agents[1].includes('借自') && agents[1].includes('500') && agents[1].includes('2 回合'), agents[1]);
   assert.equal(sectOf(page, page.root, '其中已确认借入'), undefined, '对得齐就没有单列的一节');
   rowButton(page, 0).fire('click');
-  const own = detailOf(page);
-  headOf(page, 'opus', own).fire('click');
+  drill(page, 'opus');
   const rowAgents = sectOf(page, detailOf(page), 'Agent');
   assert.equal(rowAgents.length, 2, rowAgents.join('|'));
   assert.ok(rowAgents[0].startsWith('claude自用800') && rowAgents[1].includes('借自') && rowAgents[1].includes('500'), rowAgents.join('|'));
@@ -653,7 +651,7 @@ test('消耗榜·型号下的借用子项：「我」卡片与只有一个本人
 test('消耗榜·好友行：本机有 TA 借我的就拆进 Agent 一节标「借自我」、余量标「未分解」不标「自用」；TA 分享了这个型号的借入就写「其中借入」、含借自我，不推算「其他来源」', async t => {
   const { page } = await open(t, friendsOf(lendingOfX({ lent: 30 }), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
   rowButton(page, 1).fire('click');
-  headOf(page, 'opus', detailOf(page)).fire('click');
+  drill(page, 'opus');
   const opened = detailOf(page);
   const agents = sectOf(page, opened, 'Agent');
   assert.equal(agents.length, 2, agents.join('|'));
@@ -663,13 +661,13 @@ test('消耗榜·好友行：本机有 TA 借我的就拆进 Agent 一节标「�
   // 没有借自我的部分：只写原因，不再有「来源未分享」。
   const none = await open(t, friendsOf(mirrorLending(X, B, 'phone', [lrow(0, 80, 2)])));
   rowButton(none.page, 1).fire('click');
-  headOf(none.page, 'opus', detailOf(none.page)).fire('click');
+  drill(none.page, 'opus');
   assert.deepEqual(texts(none.page, 'lend-sum secondary num'), ['其中借入 80 · 版本较旧，未含对端明细']);
   assert.equal(none.page.all(n => n.attrs?.class === 'sect').length, 1, '只有 Agent 一节，没有借用子项');
   // 借用汇总里这个型号没有用量：不写。
   const zero = await open(t, friendsOf(mirrorLending(X, B, 'phone', [lrow(0, 0, 0)])));
   rowButton(zero.page, 1).fire('click');
-  headOf(zero.page, 'opus', detailOf(zero.page)).fire('click');
+  drill(zero.page, 'opus');
   assert.deepEqual(texts(zero.page, 'lend-sum secondary num'), []);
 });
 
@@ -685,7 +683,7 @@ test('消耗榜·对不齐：Agent 缺失或不够减时不静默丢弃也不硬
   // B 的 opus 只有 50 Token，借我的 200 不够减：不拆，单列；TA 分享的借入只有 80，借自我 200 已超过它，不写「其他来源」。
   ({ page } = await open(t, friendsOf(lendingOfX(), mirrorLending(X, B, 'phone', [lrow(0, 80, 2)]))));
   rowButton(page, 1).fire('click');
-  headOf(page, 'opus', detailOf(page)).fire('click');
+  drill(page, 'opus');
   const opened = detailOf(page);
   assert.deepEqual(sectOf(page, opened, 'Agent'), ['claude50 · ≈ $0.05 · 1 回合']);
   extra = sectOf(page, opened, '其中已确认借入');
@@ -700,7 +698,7 @@ test('消耗榜·两个本人身份：榜单上「我」那几行分不出借用
   assert.equal(page.all(n => n.attrs?.class === 'row me').length, 2);
   for (let i = 0; i < 2; i++) {
     page.all(n => n.attrs.class === 'row me')[i].children[0].click();
-    headOf(page, 'opus', detailOf(page)).click();
+    drill(page, 'opus');
     assert.doesNotMatch(detailOf(page).textContent, /借自|已确认借入/);
     page.button('重置').click();
   }
@@ -770,7 +768,7 @@ test('消耗榜·只有借用记录的型号：窗口里有已确认借入、却
   page.button('重置').click();
   rowButton(page, 1).fire('click');
   const friend = detailOf(page);
-  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', friend).map(head => head.children[0].textContent), ['opus50 · $0.05', 'gpt-5仅借用记录0', 'tiny仅借用记录0']);
+  assert.deepEqual(page.all(n => n.attrs?.class === 'bar-head', friend).map(head => head.children[0].textContent), ['gpt-5仅借用记录0', 'tiny仅借用记录0']);
   headOf(page, 'gpt-5', friend).fire('click');
   const fromMe = sectOf(page, detailOf(page), '其中已确认借入');
   assert.ok(fromMe.length === 1 && fromMe[0].startsWith('Codex借自我') && fromMe[0].includes('40'), fromMe.join('|'));
@@ -859,7 +857,7 @@ test('0 Token、非 0 回合的已确认借用关系：好友行写「含借自�
   const shared = mirrorLending(X, B, 'phone', [lrow(0, 0, 1), lrow(1, 0, 1)]);
   const { page } = await open(t, friendsOf(lending, shared));
   rowButton(page, 1).fire('click');
-  headOf(page, 'opus', detailOf(page)).fire('click');
+  drill(page, 'opus');
   assert.deepEqual(texts(page, 'lend-sum secondary num'), ['其中借入 0 · 版本较旧，未含对端明细 · 含借自我 1 回合']);
 });
 
@@ -889,7 +887,7 @@ test('消耗榜·unknown 占位与 0 Token 的借用：「我」卡片与好友�
   assert.deepEqual(rowsOf(page).map(r => r.children[0].textContent), rowsOf(plain.page).map(r => r.children[0].textContent), '榜单行不变');
   rowButton(page, 1).fire('click');
   assert.ok(!page.text().includes('unknown') && !page.text().includes('仅借用记录'), page.text());
-  assert.deepEqual(heads(page).map(head => head.children[0].textContent), ['opus50 · $0.05']);
+  assert.deepEqual([rowsOf(page).length, heads(page).length], [1, 0], '只有 opus 那一栏');
   // 窗口里没有用量：只有 unknown 与 0 Token 借用时不画型号列表。
   const empty = await open(t, [stateOf(X, { author: A, friends: [B] }), zeroNamed]);
   assert.ok(empty.page.text().includes('今天没有用量'));
@@ -1049,10 +1047,10 @@ const withPeers = (rows, peers, peerRows, over = {}) => ({ ...lendingBodyOf(rows
 const sharedBy = (body, who = B, device = 'phone') => mirrorLending(X, who, device, [], { body });
 const titleOf = author => identityTitles([author]).get(author);
 const friendRowIndex = page => rowsOf(page).findIndex(r => !r.attrs.class.includes('me'));
-// 点开好友 B 那一行，展开 opus。
+// 点开好友 B，再点 TA 的 opus。
 function openFriend(page) {
   rowButton(page, friendRowIndex(page)).fire('click');
-  headOf(page, 'opus', detailOf(page)).fire('click');
+  drill(page, 'opus');
   return detailOf(page);
 }
 const lines = (page, node, title) => sectOf(page, node, title);
@@ -1124,7 +1122,7 @@ test('直接对端命中本机的另一个身份也是「我」：两个本人�
   const { page } = await open(t, [...friendsOf(sharedBy(body)), stateOf(Y, { author: C, friends: [B] }), ...usageOf(Y, { author: C, sourceId: 'y2', buckets: [bucket(DAY + 2500, 10)] })]);
   const friend = rowsOf(page).findIndex(r => !r.attrs.class.includes('me'));
   rowButton(page, friend).fire('click');
-  headOf(page, 'opus', detailOf(page)).fire('click');
+  drill(page, 'opus');
   assert.deepEqual(lines(page, detailOf(page), '借自谁'), ['借自我80 · ≈ $0.08 · 2 回合']);
 });
 
@@ -1227,6 +1225,7 @@ test('消耗榜·接口名放宽后：请求来源的接口名清掉控制符与
     { app: 'foo', model: { a: 'app|foo' }, slots: [[SLOT, 500, 0, 0, 0]] }] } });
   const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), receipt]);
   page.all(n => n.tag === 'button', page.all(n => n.attrs?.class?.startsWith('row'))[0])[0].fire('click');
+  page.button('按构成').click();
   await flush();
   const appHead = () => page.all(n => n.tag === 'button' && n.attrs.class === 'bar-head' && n.textContent.startsWith('foo'))[0];
   const modelHead = () => page.all(n => n.tag === 'button' && n.attrs.class === 'bar-head' && n.textContent.startsWith('app|foo'))[0];
@@ -1273,6 +1272,50 @@ test('逐层下钻与反向删胶囊：本人按模型、应用、设备、构�
   page.button('我的模型 ›').click();
   selected('按模型');
   assert.match(crumbs(page)[0].textContent, /成员: 我/);
+});
+
+test('只有一个型号的人：点开先看到那一个型号，再点到构成；逐个去掉条件能原路退回', async t => {
+  const { page } = await open(t, friendsOf());
+  const selected = label => assert.equal(page.button(label).attrs['aria-pressed'], 'true', label);
+  rowButton(page, 1).click();
+  selected('按模型');
+  assert.deepEqual([rowsOf(page).length, texts(page, 'amt num')], [1, ['50']]);
+  assert.equal(page.button('按设备'), undefined);
+  drill(page, 'opus');
+  selected('按构成');
+  assert.deepEqual(crumbs(page).map(n => n.textContent.match(/: (\S+)/)[1]).at(-1), 'opus');
+  crumbs(page).at(-1).click();
+  selected('按模型');
+  assert.deepEqual(texts(page, 'amt num'), ['50']);
+  crumbs(page)[0].click();
+  selected('按成员');
+  assert.equal(rowsOf(page).length, 2);
+  // 先按型号、再到人：型号已经选了，直接到构成。
+  page.button('按模型').click();
+  drill(page, 'opus');
+  selected('按成员');
+  rowButton(page, 1).click();
+  selected('按构成');
+});
+
+test('窗口里没有用量的人：点开写明没有用量、不留空列表；换到有用量的窗口就是 TA 的型号，换窗后选中的型号不在了也退回型号那一层', async t => {
+  const yesterday = { ...bucket(DAY - 50_000_000, 70), model: 'mini' };
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B, C] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), mirrorToday(X, B, 'phone', [yesterday])]);
+  const selected = label => assert.equal(page.button(label).attrs['aria-pressed'], 'true', label);
+  rowButton(page, 1).click();
+  assert.match(page.text(), /今天没有用量/);
+  assert.equal(rowsOf(page).length, 0);
+  assert.equal(page.all(n => n.attrs.class === 'list').length, 0, '没有空的列表框');
+  preset(page, '昨天');
+  selected('按模型');
+  assert.deepEqual(texts(page, 'amt num'), ['70']);
+  drill(page, 'mini');
+  selected('按构成');
+  preset(page, '今天');
+  assert.match(page.text(), /今天没有用量/);
+  assert.equal(crumbs(page).length, 1);
+  preset(page, '昨天');
+  selected('按模型');
 });
 
 test('新增柱按高亮沉底，浮层小计随指标和模式切换；构成不画虚构的回合', async t => {

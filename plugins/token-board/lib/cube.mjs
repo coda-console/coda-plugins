@@ -37,8 +37,10 @@ function available(cube, facts, filters) {
   return dims;
 }
 
+// 点了 `filters` 最后那一项之后的下一层：跳过只有一个值的维度；点的是人，就总是先到 TA 的型号，哪怕只有一个。
 function nextDim(cube, facts, filters) {
   const dims = available(cube, facts, filters);
+  if (filters.at(-1).dim === 'person' && dims.model) return 'model';
   return DRILL_ORDER.find(dim => dims[dim] && facts.some(f => keyOf(f, dim) !== keyOf(facts[0], dim))) ?? 'tokenPart';
 }
 
