@@ -1337,15 +1337,19 @@ test('发布来源严格核验：GitHub 运行结束后才发布、npm 查不到
 });
 
 test('npm 异步处理宽限：发布时间可晚于运行结束最多 15 分钟（现场 70.4 秒、5 分 52 秒），下界与超出上界仍拒收，缺失或无效的结束时间不抛 RangeError', t => {
-  // 运行 2026-06-01 ~ 2026-07-02T00:00:00Z（published 默认）；每个用例用全新阶段，成功会落盘回执。
+  // 运行 2026-06-01 ~ 2026-07-02T00:00:00Z（published 默认）。
   const END = '2026-07-02T00:00:00Z', endMs = Date.parse(END), GRACE = 15 * 60_000;
   const at = ms => new Date(endMs + ms).toISOString();
+  // 只准备一次待发布的阶段。每次复制未收回执的初态，避免沿用成功回执而跳过核验。
+  const { f: initial, up } = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] }));
+  assert.equal(initial.run('hook-next').outputs.route, 'release');
+  const oid = initial.ledger().members[0].merge.oid;
+  initial.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
   const attempt = (time, { local = false, ...rest } = {}) => {
     const finishedAt = 'finishedAt' in rest ? rest.finishedAt : END; // 显式传 undefined 表示缺失，不套默认值
-    const { f, up } = releaseStage(t, up => ({ stages: [{ members: [up.runId], after: AFTER(up) }] }));
-    assert.equal(f.run('hook-next').outputs.route, 'release');
-    const oid = f.ledger().members[0].merge.oid;
-    f.files.npm['@acme/ui@2.0.0 dist.integrity'] = 'sha512-real';
+    const f = fixture(t);
+    fs.cpSync(initial.artifacts, f.artifacts, { recursive: true });
+    Object.assign(f.files, structuredClone(initial.files));
     f.files.npm['@acme/ui@2.0.0 time --json'] = JSON.stringify({ '2.0.0': time });
     if (local) f.files.runs['pub-1'] = { id: 'pub-1', local: true, project: 'p-ui', plugin: null, workflow: 'publish', state: 'succeeded',
       spec: { project: 'p-ui', workflow: 'publish', commit: oid }, status: { state: 'succeeded', startedAt: '2026-06-30T00:00:00Z', finishedAt } };
