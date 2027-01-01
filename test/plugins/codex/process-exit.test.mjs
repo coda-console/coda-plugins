@@ -2,6 +2,7 @@
 // mid-turn, through Coda's backend, stays in Coda.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -92,7 +93,9 @@ for (const sealed of [false, true]) test(`a Codex process that ends at rest tell
   const { result: { sessionId } } = await request('session/new', { cwd: root, mcpServers: [] });
   const reply = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'late children' }] });
   assert.equal(reply.result?.usage.totalTokens, 60, JSON.stringify(reply));
-  await peer.exited;
+  const closed = once(peer.child, 'close');
+  for (const name of ['answered', 'end']) await writeFile(join(root, name), '');
+  await closed;
   assert.deepEqual(reports, [['_coda/wait', 'done', sessionId, 30]]);
 });
 

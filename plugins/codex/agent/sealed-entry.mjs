@@ -35,7 +35,7 @@ import { services, servedCodexModels } from './providers.mjs';
 import { input, listen, relayedCodexStreams } from './relay.mjs';
 import { sealRuntime, sealedCodexAdapter } from './sealed-adapter.mjs';
 import { promptRequiredCodexSteering } from './steering.mjs';
-import { countedCodexUsage, usage } from './usage.mjs';
+import { countedCodexUsage, toldAsItGoes, usage } from './usage.mjs';
 import { CodexWaits } from './waits.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
@@ -278,7 +278,8 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
   const waits = new CodexWaits({ agentInfo: { name: 'codex', version }, say: message => say(message),
     workspaceAccess: mounted ? { mode: 'provider-mount', root: workspace } : undefined });
   const parse = line => { try { return JSON.parse(line); } catch { return null; } };
-  const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
+  const write = message => process.stdout.write(`${JSON.stringify(message)}\n`), live = toldAsItGoes(write);
+  const say = message => { for (const each of waits.toCoda(message)) { write(each); live.written(each); } };
   const toCodex = message => {
     const { agent, coda } = waits.fromCoda(message);
     for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
@@ -404,6 +405,7 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
       for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
       return;
     }
+    live.fromCoda(message);
     if (message.method === 'initialize') {
       message = { ...message, params: { protocolVersion: params.protocolVersion, clientInfo: params.clientInfo } };
       initializing = message.id;

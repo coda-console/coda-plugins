@@ -1,11 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { PassThrough, Readable } from 'node:stream';
 import { acpArgs } from '../scripts/agy.mjs';
 import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
+import { some, toldAsItGoes, withUsage } from './usage.mjs';
+import { Questions } from './questions.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
@@ -52,13 +55,15 @@ const pending = new Map();
 function track({ method, id, params }) {
   turns.heard({ method, id, params });
   if (opening.includes(method) || method === 'session/prompt') pending.set(id, method);
+  live.asked({ method, id, params });
   if (method === 'session/prompt') flush.push(...turns.begin(id, params?.sessionId));
 }
-// Upstream error notices are told as the turn's error, and a turn that stops at a colon is gone on with, as the ordinary entry does. The guest's
-// transcript is out of reach, so only what ACP says counts.
-const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
-const turns = new Turns({ input: () => !fault && input.writable ? input : null });
+// The guest's transcript is out of reach, so only upstream error notices on ACP count.
+const turns = new Turns({ changed: sessionId => live.changed(sessionId) });
+// What a turn uses, told as it goes to a borrower that takes it (usage.mjs).
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(JSON.stringify(message) + '\n') });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
+const questions = new Questions(); // the text added to an answer, folded into agy's form
 let diagnostics; // for the project machine to read next to the answer, once the runner is started
 const output = new PassThrough();
 const OBJECT = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -77,37 +82,40 @@ function attach(message) {
 async function* replies() {
   try { yield* screening(); } finally { turns.clear(); }
 }
-async function* lines() {
-  yield* createInterface({ input: output });
-  yield* turns.settle().map(message => JSON.stringify(message));
-}
 async function* screening() {
-  for await (let line of lines()) {
+  for await (let line of createInterface({ input: output })) {
     const message = line.trim() && JSON.parse(line);
     yield* flush.splice(0).map(held => JSON.stringify(held) + '\n');
     const screened = turns.screen(message);
-    for (const held of screened.before) yield JSON.stringify(held) + '\n';
+    for (const held of screened.before) { yield JSON.stringify(held) + '\n'; live.written(held); }
     if (!screened.keep) continue;
-    const kind = message.method ? undefined : pending.get(message.id); // by Coda's id, which Turns puts back
+    const asked = questions.fromAgy(message);
+    const kind = message.method ? undefined : pending.get(message.id);
     if (!message.method && opening.includes(kind) && message.result && !fault) {
       try { await replaceCredentialFile(bindingFile, JSON.stringify(located.identity), stop.signal); }
       catch { fault = '无法保存会话沙箱绑定'; }
     }
     let reply = message;
     if (!message.method && pending.delete(message.id) && fault) {
-      reply = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } };
+      const error = { code: -32603, message: fault }, used = message.result?.usage ?? message.error?.data?._meta?.coda?.usage;
+      reply = { jsonrpc: '2.0', id: message.id, error: kind === 'session/prompt' && some(used) ? withUsage(error, used) : error };
       fault = null;
     }
     if (kind === 'session/prompt' && diagnostics) attach(reply);
     // Turns may have changed the answer of a prompt; every other line goes on as it came.
-    if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
+    if (kind === 'session/prompt' || reply !== message || asked) line = JSON.stringify(reply);
     yield line + '\n';
+    // Read on only once the line is written (below): what is left of a session's usage is told right after its answer, or a report.
+    live.written(reply);
   }
+  // Core ends the prompts agy left unanswered itself: what they used is told apart.
+  if (lost) for (const report of turns.unanswered()) { yield JSON.stringify(report) + '\n'; live.written(report); }
 }
-Readable.from(replies(), { objectMode: false }).pipe(process.stdout, { end: false });
+void (async () => { for await (const line of replies()) if (!process.stdout.write(line)) await once(process.stdout, 'drain'); })();
 // After the handshake, opening frames need the actual project environment.
 const started = Promise.withResolvers();
 let instructions;
+let closing = false, lost = false; // Coda's input ended; agy ended while it had not
 async function* requests() {
   track(request);
   yield first;
@@ -131,14 +139,15 @@ async function* requests() {
       line = JSON.stringify(message);
     }
     track(message);
+    if (questions.fromCoda(message)) line = JSON.stringify(message);
     yield line + '\n';
   }
+  closing = true;
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
-  output, input,
+  output, input: Readable.from(requests(), { objectMode: false }),
   onRuntime: runnerVersion => {
     diagnostics = { v: 1, substrate: 'nocturne', ...(runnerVersion && { runnerVersion }) };
-    Readable.from(requests(), { objectMode: false }).pipe(input);
   },
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;
@@ -146,6 +155,7 @@ const { code, readiness, preflight } = await runLend(adapter, { located, directo
     started.resolve();
   },
   onLog: log => console.error(log.message) });
+lost = !closing && !stop.signal.aborted;
 output.end();
 if (readiness?.installed === false) {
   const message = readiness.catalog.reason;

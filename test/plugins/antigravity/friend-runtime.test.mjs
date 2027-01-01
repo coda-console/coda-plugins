@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -13,9 +13,11 @@ import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { candidate, layerFixture, probe } from '../../helpers/nocturne-fixture.mjs';
 import { workspaceExample } from './lend-example.mjs';
+import { release } from './release.mjs';
 import { locate, runLend } from '../../../plugins/antigravity/agent/lend.mjs';
 import { LIMITS } from '../../../plugins/antigravity/agent/catalog.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
+import { AgentProcess } from '../../helpers/agent.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
 const kind = 'antigravity/friend-runtime@1';
@@ -79,25 +81,6 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"token":{"access_token":"x"}}'), null);
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
-
-// A version probe with all features or a single missing requirement; `run` is the shell that stands for `nocturne-lend run`.
-async function release(dir, missing, run) {
-  const hash = data => createHash('sha256').update(data).digest('hex');
-  const features = ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'linux-native', 'exec-read',
-    'startup-files', 'mcp-forward'].filter(name => name !== missing);
-  const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
-  const script = run ? `if [ "$1" = run ]; then ${run}; fi\n` : '';
-  const binary = `#!/bin/sh\n${script}echo '${JSON.stringify(version)}'\n`;
-  const artifacts = [];
-  for (const [name, data] of [['nocturne', 'nocturne'], ['nocturne-lend', binary]]) {
-    await writeFile(join(dir, name), data, { mode: 0o700 });
-    artifacts.push({ name, path: name, size: Buffer.byteLength(data), sha256: hash(data) });
-  }
-  const path = join(dir, 'manifest.json');
-  const bytes = JSON.stringify({ schema: 'nocturne-release@1', artifacts });
-  await writeFile(path, bytes);
-  return { path, sha256: hash(bytes) };
-}
 
 async function refused(t, missing, message) {
   t.mock.property(process, 'platform', 'darwin');
@@ -207,6 +190,34 @@ test('the friend catalog reuses models across login changes but rejects a tamper
 });
 
 const FIXTURE = fileURLToPath(new URL('fixture.mjs', import.meta.url));
+
+test('a borrowed prompt ending in a colon is delivered once, with the runner diagnostics', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-borrowed-prompt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const text = '请拍板议题 2 的方向：';
+  const turn = { updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }] };
+  const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
+  const layer = await release(dir, undefined, [
+    'echo \'{"jsonrpc":"2.0","method":"state","params":{"phase":"running"}}\' >&4',
+    `export FAKE_AGY_TURN=${quote(JSON.stringify(turn))}`,
+    `exec ${quote(process.execPath)} ${quote(FIXTURE)} acp`,
+  ].join('\n'));
+  const messages = [];
+  const child = new AgentProcess({ command: manifest.contributes.agents[0].isolated.command, cwd: dir,
+    env: { ...layerFixture(layer.path, layer.sha256), HOME: dir, CODA_ISOLATED_DIR: dir, CODA_ISOLATED_MCP: 'unused',
+      CODA_NODE: process.execPath, CODA_PLUGIN_PATH: fileURLToPath(new URL('../../../plugins/antigravity/', import.meta.url)),
+      CODA_TOOLS: JSON.stringify({ agy: process.execPath }) }, onMessage: message => messages.push(message) });
+  t.after(async () => { await child.terminate(1500); child.kill(); });
+  const request = async (method, params) => (await child.request(method, params, { timeout: 5000 })).result;
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await request('session/new', { cwd: '/work', mcpServers: [] });
+  const params = { sessionId, prompt: [{ type: 'text', text: 'go' }] };
+  const result = await request('session/prompt', params);
+  assert.equal(result.stopReason, 'end_turn');
+  assert.deepEqual(result.received, params);
+  assert.deepEqual(messages.map(m => m.params.update.content.text), [text]);
+  assert.equal(result._meta.coda.runtimeDiagnostics.runnerVersion, '6ca095a');
+});
 
 function bind(coda, agy = process.execPath) {
   coda.spawn = (command, args) => {

@@ -2,7 +2,7 @@
 // its ACP passed on a message at a time both ways, but for its models, which it groups by provider (groups.mjs), and a
 // model service's long wait, which ends the turn instead (retries.mjs), the category of its failures (errors.mjs), native
 // child sessions (children.mjs), Coda's four permission modes as agents with their compact names (modes.mjs, mode-config.mjs,
-// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs), the output of a running command among them (shell-output.mjs), with their stop (runtime-stop/server.mjs).
+// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), when it was used, what one that failed had used and what is used as the turn goes (steps.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs), the output of a running command among them (shell-output.mjs), with their stop (runtime-stop/server.mjs).
 // It ends as OpenCode ends, once what it said has reached Coda; when OpenCode ends on its own (not as Coda's input closing or a
 // signal to this process stops it) with a non-zero exit code, a signal or a prompt unanswered, the log and the prompts still
 // waiting say how (exit.mjs).
@@ -16,6 +16,7 @@ import { classifyOpenCodeError } from './errors.mjs';
 import { OpenCodeChildren } from './children.mjs';
 import { OpenCodeShells } from './shells.mjs';
 import { RequestedModels, foldThoughtIntoOutput } from './usage.mjs';
+import { TurnSteps } from './steps.mjs';
 import { describeExit, endedError } from './exit.mjs';
 import { sessionFlagsEnvironment, shellChannel, shellEnvironment } from './shell-channel.mjs';
 import { modeEnvironment } from './mode-config.mjs';
@@ -35,8 +36,9 @@ const services = chosenServices(), names = serviceNames(services);
 const parse = line => { try { const value = JSON.parse(line); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; } catch { return null; } };
 // The ids of the prompts Coda has asked and OpenCode has not answered yet.
 const prompts = new Set();
-const say = message => { if ('id' in message && !('method' in message)) prompts.delete(message.id); process.stdout.write(`${JSON.stringify(message)}\n`); }, tell = message => cli.stdin.write(`${JSON.stringify(message)}\n`);
-const children = new OpenCodeChildren(), requested = new RequestedModels(services), sessions = new ModeSessions();
+const write = message => process.stdout.write(`${JSON.stringify(message)}\n`);
+const say = message => { if ('id' in message && !('method' in message)) prompts.delete(message.id); write(message); steps.written(message); }, tell = message => cli.stdin.write(`${JSON.stringify(message)}\n`);
+const children = new OpenCodeChildren(), requested = new RequestedModels(services), sessions = new ModeSessions(), steps = new TurnSteps({ requested, say: write });
 const callId = (sessionId, id) => children.children.has(sessionId) ? `${sessionId}:${id}` : id;
 const shells = new OpenCodeShells({ owns: id => children.roots.has(id) || children.children.has(id),
   isChild: id => children.children.has(id), rootOf: id => children.children.get(id)?.root, callId, say, interrupt: (source, sessionId) => channel.interrupt(source, sessionId),
@@ -53,6 +55,7 @@ const channel = await shellChannel({
         reports.forEach(say);
       }
     }
+    steps.event(event);
     shells.event(event, source);
   },
   register: (message, source) => shells.register({ ...message, toolCallId: callId(message.sessionId, message.toolCallId) }, source),
@@ -81,6 +84,7 @@ readLines(process.stdin).on('line', line => {
   const next = children.fromCoda(message);
   if (next.coda) { say(next.coda); return; }
   retries.toAgent(next.agent);
+  steps.toAgent(next.agent);
   if (shells.fromCoda(next.agent)) return;
   tell(next.agent);
 }).on('close', () => { stopping = true; cli.stdin.end(); });
@@ -88,17 +92,18 @@ readLines(cli.stdout).on('line', line => {
   const message = parse(line);
   // Modes are tracked after `children` has given a native child's permission request to the child, so that it is the
   // child's own mode, not its root's, that decides whether "always allow" is offered.
-  if (message) for (const reported of children.fromAgent(requested.fromAgent(foldThoughtIntoOutput(classifyOpenCodeError(retries.fromAgent(message)))))) {
+  if (message) for (const reported of children.fromAgent(steps.fromAgent(requested.fromAgent(foldThoughtIntoOutput(classifyOpenCodeError(retries.fromAgent(message))))))) {
     say(opencodeDisplayNames(groupedModels(shells.fromAgent(sessions.fromAgent(reported)), names)));
   }
 });
 let ended = false;
 const end = code => { if (ended) return; ended = true; void channel.close().then(() => process.stdout.write('', () => process.exit(code))); };
-cli.on('close', (code, signal) => {
+cli.on('close', async (code, signal) => {
   if (!stopping && (code !== 0 || prompts.size)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
-    for (const id of [...prompts]) say({ jsonrpc: '2.0', id, error: endedError(message) });
+    await channel.drained(); // what its last steps used may still be on the socket
+    for (const id of [...prompts]) say(steps.fromAgent({ jsonrpc: '2.0', id, error: endedError(message) }));
   }
   end(code ?? 1);
 });

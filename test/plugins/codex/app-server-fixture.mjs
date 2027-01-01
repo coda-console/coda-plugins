@@ -22,6 +22,9 @@
 // (`legacy-first`), after it (`legacy-last`), or alone (`legacy-only`); `compaction-failed` starts it and ends the turn failed.
 // One that names `printing command` runs a command that prints two lines, a piece each, and completes.
 // One that names `command-approval` asks to approve a command (`item/commandExecution/requestApproval`) and completes once it is answered.
+// One that names `plan-question` asks the questions of FAKE_CODEX_USER_INPUT as `request_user_input` does
+// (`item/tool/requestUserInput`, `autoResolutionMs` of FAKE_CODEX_AUTO_RESOLUTION_MS) and completes once it is answered.
+// FAKE_CODEX_STEER_MS answers a steer that late; `order.ndjson` says in which order steers and that request were answered.
 import { existsSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -55,7 +58,10 @@ function tokens(turn) {
   writeFileSync(kept, JSON.stringify({ total, turnId: turn.id }));
 }
 let terminals = [], instructions = '', loaded = false;
-let sleeping = null, approving = null;
+let sleeping = null, approving = null, asking = null, heardOut = null;
+// Goes on once the test has written the file `name` in the state directory.
+const once = (name, next) => { const wait = setInterval(() => { if (existsSync(join(process.env.FAKE_CODEX_STATE, name))) { clearInterval(wait); next(); } }, 10); };
+const happened = what => appendFileSync(join(process.env.FAKE_CODEX_STATE, 'order.ndjson'), JSON.stringify(what) + '\n');
 let buffer = '';
 process.stdin.on('data', chunk => {
   buffer += chunk;
@@ -65,13 +71,28 @@ process.stdin.on('data', chunk => {
     if (approving && message.id === 'approval-1' && !message.method) {
       send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...approving, status: 'completed' } } }); approving = null;
     }
+    if (asking && message.id === 'input-1' && !message.method) {
+      happened('answered');
+      send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...asking, status: 'completed' } } }); asking = null;
+    }
+    if (heardOut && message.id === 'heard-out' && !message.method) { heardOut(); heardOut = null; }
     if (message.id === undefined || !message.method) continue;
+    if (message.method === 'initialize') writeFileSync(join(process.env.FAKE_CODEX_STATE, 'initialize.json'), JSON.stringify(message.params));
     if (message.method === 'turn/steer') appendFileSync(join(process.env.FAKE_CODEX_STATE, 'steers.ndjson'), JSON.stringify(message.params) + '\n');
     if (sleeping && ['turn/steer', 'turn/interrupt'].includes(message.method)) {
       const { turn, item } = sleeping; sleeping = null;
       send({ id: message.id, result: message.method === 'turn/steer' ? { turnId: turn.id } : {} });
       if (message.method === 'turn/steer') send({ method: 'item/completed', params: { threadId: thread.id, turnId: turn.id, item } });
       send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, status: message.method === 'turn/steer' ? 'completed' : 'interrupted' } } });
+      continue;
+    }
+    if (asking && message.method === 'turn/interrupt') {
+      send({ id: message.id, result: {} });
+      send({ method: 'turn/completed', params: { threadId: thread.id, turn: { ...asking, status: 'interrupted' } } }); asking = null;
+      continue;
+    }
+    if (message.method === 'turn/steer' && process.env.FAKE_CODEX_STEER_MS) {
+      setTimeout(() => { happened('steered'); send({ id: message.id, result: {} }); }, Number(process.env.FAKE_CODEX_STEER_MS));
       continue;
     }
     if (message.method === 'turn/start') appendFileSync(join(process.env.FAKE_CODEX_STATE, 'prompts.ndjson'), JSON.stringify(message.params) + '\n');
@@ -162,6 +183,12 @@ process.stdin.on('data', chunk => {
         command: 'npm test', cwd: '/', commandActions: [], availableDecisions: ['accept', 'decline'] } });
       continue;
     }
+    if (input.includes('plan-question') && !message.params.outputSchema) {
+      asking = turn;
+      send({ id: 'input-1', method: 'item/tool/requestUserInput', params: { threadId: thread.id, turnId: turn.id, itemId: 'plan-call',
+        questions: JSON.parse(process.env.FAKE_CODEX_USER_INPUT), autoResolutionMs: Number(process.env.FAKE_CODEX_AUTO_RESOLUTION_MS) || null } });
+      continue;
+    }
     if (input.includes('unrecognized') && !message.params.outputSchema) {
       const said = (method, item) => send({ method, params: { threadId: thread.id, turnId: turn.id, item } });
       for (const [id, text] of [['foo-1', '新东西'], ['foo-2', '又一个新东西']]) {
@@ -229,17 +256,19 @@ process.stdin.on('data', chunk => {
       send(told(3));
       send({ method: 'turn/completed', params: { threadId: child, turn: { ...childTurn, status: 'completed' } } });
     }
-    // A subagent that has another turn after its parent's: it tells its count once that is answered, and then the app-server ends.
+    // A subagent that has another turn after its parent's: it tells its count once the test has the parent's answer (`answered` in the state directory), and the
+    // app-server ends once the test lets it (`end` there) and the entry has read that count: it answers a request sent after it.
     if (input.includes('late children')) {
       const child = 'late-child', childTurn = { id: `child-${turn.id}`, items: [], status: 'inProgress', error: null };
       send({ method: 'item/started', params: { threadId: thread.id, turnId: turn.id, item: { type: 'subAgentActivity', id: 'activity-1', agentThreadId: child, agentPath: '/root/late_check', kind: 'started' } } });
       for (const [method, status] of [['turn/started', 'inProgress'], ['turn/completed', 'completed']]) send({ method, params: { threadId: child, turn: { ...childTurn, status } } });
-      setTimeout(() => {
+      once('answered', () => {
         childTurn.id += '-again';
         send({ method: 'turn/started', params: { threadId: child, turn: childTurn } });
         send({ method: 'thread/tokenUsage/updated', params: { threadId: child, turnId: childTurn.id, tokenUsage: { last: count, total: count, modelContextWindow: 1000 } } });
-        setTimeout(() => process.exit(7), 200);
-      }, 200);
+        heardOut = () => once('end', () => process.exit(7));
+        send({ id: 'heard-out', method: 'item/tool/bar', params: { threadId: child, turnId: childTurn.id } });
+      });
     }
     // The checker's question about the session instructions, answered from the developer instructions as a model would.
     if (input.includes('What is the Coda check word?')) {

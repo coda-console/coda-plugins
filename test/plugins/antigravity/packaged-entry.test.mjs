@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
+import { CLOCK, CLOCKED, TAKES, audit, liveOf, tokens } from '../live-usage.mjs';
 
 const entry = fileURLToPath(new URL('../../../plugins/antigravity/agent/entry.mjs', import.meta.url));
 const file = name => fileURLToPath(new URL(name, import.meta.url));
@@ -495,4 +496,44 @@ test('a temporary fallback is removed on exit and a symlink cannot redirect the 
   const refused = await f.start({ CODA_SESSION_TMP: dirname(f.root) }).ask('initialize', hello);
   assert.equal(refused.error.code, -32603);
   assert.equal(readFileSync(configFile(f.home), 'utf8'), '{"mcpServers":{"external":{}}}');
+});
+
+test('what a turn uses is told as it goes to a client that takes it (usage.mjs), its answer right before what is left', async t => {
+  for (const params of [TAKES, hello]) {
+    const f = fixture(t), { p, ask } = f.start();
+    let said = '';
+    p.child.stdout.on('data', data => { said += data; });
+    await ask('initialize', params);
+    assert.equal((await ask('session/new', f.params())).error, undefined);
+    await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'usage' }] }, { timeout: 5000, id: 'p1' });
+    await delay(100);
+    const messages = said.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    if (params === hello) assert.equal(messages.some(message => liveOf(message) !== undefined), false);
+    else assert.deepEqual(audit(messages, ['p1'], sessionId).map(([kind, usage]) => [kind, tokens(usage)]), [['live', 11], ['batch', 22], ['live', 0]]);
+  }
+});
+test('a turn over ten minutes\' end is told with the time of each part and the model the session is on, as it opened or as chosen', async t => {
+  for (const model of ['flash', 'pro']) {
+    const f = fixture(t), { ask, prompt } = f.start({ NODE_OPTIONS: CLOCKED });
+    await ask('initialize', TAKES);
+    await ask('session/new', f.params());
+    if (model !== 'flash') await ask('session/set_config_option', { sessionId, configId: 'model', value: model });
+    const { usage } = (await prompt('usage')).result;
+    assert.deepEqual(usage.breakdown, CLOCK.map(at => ({ asked: model, at, inputTokens: 10, outputTokens: 1, cachedReadTokens: 0, thoughtTokens: 0 })));
+  }
+});
+test('a turn that failed, or that agy exited in, tells what it had used before in its error (turns.mjs)', async t => {
+  for (const [text, data] of [['usage-fail', { service: 1 }], ['usage-exit', {}]]) for (const params of [TAKES, hello]) {
+    const f = fixture(t), { p, ask } = f.start();
+    let said = '';
+    p.child.stdout.on('data', data => { said += data; });
+    await ask('initialize', params);
+    await ask('session/new', f.params());
+    const { error } = await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, { timeout: 5000, id: 'p1' });
+    await delay(100);
+    const { usage, failure } = error.data._meta.coda, messages = said.split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.deepEqual([usage, error.data.service, failure], [{ inputTokens: 20, outputTokens: 2, cachedReadTokens: 0, thoughtTokens: 0, totalTokens: 22 }, data.service, text === 'usage-exit' ? { kind: 'session_ended' } : undefined]);
+    if (params === hello) assert.equal(messages.some(message => liveOf(message) !== undefined), false);
+    else assert.deepEqual(audit(messages, ['p1'], sessionId).slice(-2).map(([kind, usage]) => [kind, tokens(usage)]), [['batch', 22], ['live', 0]]);
+  }
 });

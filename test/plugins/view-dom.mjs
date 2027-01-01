@@ -40,7 +40,7 @@ export async function openPage(t, path, coda) {
   const root = Object.assign(new FakeNode('div'), { isRoot: true }), target = new EventTarget(), intervals = [];
   const saved = Object.fromEntries(['window', 'document', 'addEventListener', 'removeEventListener', 'setInterval'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   Object.assign(globalThis, {
-    window: { coda }, document: { head: new FakeNode('head'), getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible', activeElement: null,
+    window: { coda }, document: { head: new FakeNode('head'), getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible', hidden: false, activeElement: null, addEventListener: (...args) => target.addEventListener(...args),
       querySelector: selector => { const [, key, value] = /^\[([\w-]+)="(.*)"\]$/.exec(selector) ?? []; return key ? all(n => n.attrs[key] === value && n.isConnected)[0] ?? null : null; } },
     addEventListener: (...args) => target.addEventListener(...args), removeEventListener: (...args) => target.removeEventListener(...args), setInterval: fn => { intervals.push(fn); return 0; },
   });

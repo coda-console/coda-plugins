@@ -26,8 +26,10 @@
 //    read. Nothing else of the relay changes.
 // (The state of 5 and 8 — the prompts, the held chunk, the retry notices, the transcript — is turns.mjs, also used by the packaged entry.)
 // 9. Auto answers agy's permission request for verified host MCP once; the shim still delegates to Coda's socket.
-// 10. A turn agy ends well on a text that stops at a colon is gone on with once, by a prompt of the entry's own, before Coda's prompt is
-//    answered (turns.mjs).
+// 10. A form of agy's questions takes the text the user adds to the answer, folded into the last question's own field
+//     (questions.mjs).
+// 11. What a turn uses is told as it goes, for a Coda that declares `_meta.coda.liveUsage`; the answer of one that went over ten minutes' end
+//     says when each part was used, and the error of one that failed what it had used (usage.mjs).
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { acpArgs, agyTool } from '../scripts/agy.mjs';
@@ -36,6 +38,8 @@ import { PREFIX, Probes, probeMark } from './probe.mjs';
 import { describeExit, endedError } from './exit.mjs';
 import { Background } from './background.mjs';
 import { Turns } from './turns.mjs';
+import { toldAsItGoes } from './usage.mjs';
+import { Questions } from './questions.mjs';
 import { deleteSession } from './delete.mjs';
 import { sessionInstructions, translateInstructions } from './instructions.mjs';
 import { identifyCodaMcp, isCodaMcpCall, reportsMode } from './mcp-policy.mjs';
@@ -62,7 +66,8 @@ const FULL_NAME = '全部放行';
 const FULL_DESCRIPTION = 'Approve everything without asking.';
 const catalog = createCatalog({ state: process.env.CODA_PLUGIN_STATE, binary });
 const probes = new Probes({ extraMode: { id: 'full', name: FULL_NAME, description: FULL_DESCRIPTION } });
-const answer = (id, reply) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...reply })}\n`);
+const write = message => { process.stdout.write(`${JSON.stringify(message)}\n`); live.written(message); };
+const answer = (id, reply) => write({ jsonrpc: '2.0', id, ...reply });
 let stopping = false;
 let waits = false; // Coda declared `_meta.coda.waits` in `initialize`
 const background = new Background({ waits: () => waits, send: params => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: '_coda/wait', params })}\n`) });
@@ -72,22 +77,22 @@ const NOTES = {
   held: text => `agy 答 end_turn，但这一轮以一条上游错误提示收尾，提示不转给 Coda，改作这一轮的错误：${text}\n`,
   transcript: text => `agy 答 end_turn，但会话记录里这一轮最后一步是上游错误，改作这一轮的错误：${text}\n`,
   retry: text => `agy 重试模型请求，提示不转给 Coda：${text.trim()}\n`,
-  goOn: () => 'agy 的回复停在冒号就答 end_turn，已自动请它接着写完\n',
-  goOnFailed: text => `agy 接着写时出错，这一轮按原来的回答结束：${text}\n`,
 };
-const turns = new Turns({ background, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)) });
+const turns = new Turns({ background, warn: (kind, text) => process.stderr.write(NOTES[kind](text)), changed: sessionId => live.changed(sessionId) });
+const live = toldAsItGoes({ read: sessionId => turns.unsaid(sessionId), settled: sessionId => turns.settled(sessionId), write: message => process.stdout.write(`${JSON.stringify(message)}\n`) });
+const questions = new Questions();
 // Messages the turns let go of are told to Coda as they came.
-const tell = messages => { for (const message of messages) process.stdout.write(`${JSON.stringify(message)}\n`); };
+const tell = messages => { for (const message of messages) write(message); };
 
 // Only LF separates JSON messages; readline would also split literal Unicode line separators inside JSON strings.
 // A line that is not a JSON object passes through as it is. `change` returns false for a message that is not forwarded.
-function relay(from, to, change) {
+function relay(from, to, change, written = () => {}) {
   let rest = '';
   const take = text => {
     const lines = (rest + text).split('\n'); rest = lines.pop();
     for (const line of lines) {
       let message; try { message = JSON.parse(line); } catch { message = null; }
-      if (message && typeof message === 'object' && !Array.isArray(message)) { if (change(message) !== false) to.write(`${JSON.stringify(message)}\n`); } else to.write(`${line}\n`);
+      if (message && typeof message === 'object' && !Array.isArray(message)) { if (change(message) !== false) { to.write(`${JSON.stringify(message)}\n`); written(message); } } else to.write(`${line}\n`);
     }
   };
   from.setEncoding('utf8').on('data', take).on('end', () => take('\n'));
@@ -120,7 +125,7 @@ function probe(id) {
 
 relay(process.stdin, agy.stdin, message => {
   const { method, params, id } = message;
-  turns.heard(message);
+  questions.fromCoda(message);
   if (method === 'session/new' && probeMark(params) !== undefined) {
     if (!('id' in message)) return false;
     if (!probeMark(params)) answer(id, { error: { code: -32602, message: '_meta.coda.probe 只能为 true' } });
@@ -159,6 +164,8 @@ relay(process.stdin, agy.stdin, message => {
     });
     return false;
   }
+  turns.heard(message);
+  live.asked(message);
   if (method === 'session/prompt' && 'id' in message) {
     tell(turns.begin(id, params?.sessionId));
   }
@@ -189,10 +196,11 @@ relay(process.stdin, agy.stdin, message => {
   }
 });
 relay(agy.stdout, process.stdout, message => {
+  const { method, params, id } = message;
   const screened = turns.screen(message);
   tell(screened.before);
   if (!screened.keep) return false;
-  const { method, params, id } = message; // the answer of a prompt may have changed its id
+  questions.fromAgy(message);
   if (!method) {
     if (initializing.delete(id) && message.result?.agentCapabilities) {
       const capabilities = message.result.agentCapabilities;
@@ -248,11 +256,10 @@ relay(agy.stdout, process.stdout, message => {
     if (!full.has(params?.sessionId) && !trustedAuto) return;
     const allow = params.options?.find(option => option?.kind === 'allow_once');
     if (!allow) return;
-    turns.heard({ id });
     agy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'selected', optionId: allow.optionId } } })}\n`);
     return false;
   }
-});
+}, live.written);
 const stop = () => {
   if (stopping) return;
   stopping = true; probes.clear(); catalog.abort(); agy.stdin.end(); agy.kill();
@@ -262,15 +269,14 @@ agy.stdin.on('error', () => {});
 agy.on('error', () => process.exit(1));
 agy.on('close', (code, signal) => {
   const exitCode = stopping ? 0 : code ?? 1; // as agy ended: Coda's input closing during the drain below does not make it a stop
-  tell(turns.settle());
   const pending = turns.pendingIds();
-  turns.clear();
   if (!stopping) background.closeAll();
   if (!stopping && (code !== 0 || pending.length)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
-    for (const id of pending) answer(id, { error: endedError(message) });
+    for (const id of pending) write(turns.lost(id, endedError(message)));
   }
+  turns.clear();
   catalog.abort(); // agy may end by itself, with Coda's input still open: a collection still running is stopped, and so is its wait
   catalog.drain().then(() => process.stdout.write('', () => process.exit(exitCode)));
 });

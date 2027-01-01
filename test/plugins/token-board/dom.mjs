@@ -1,5 +1,5 @@
 // 本插件的页面保留节点、只改变了的部分，共用的假 DOM（../view-dom.mjs）之外还用到挪动、移除节点与文本节点，在这里补上。
-import { FakeNode, deferred, flush, openPage } from '../view-dom.mjs';
+import { FakeNode, deferred, flush, openPage as open } from '../view-dom.mjs';
 
 class FakeText extends FakeNode {
   constructor(text) { super('#text'); this._text = String(text); }
@@ -21,5 +21,32 @@ Object.assign(FakeNode.prototype, {
     this.parentNode = undefined;
   },
 });
+
+Object.defineProperty(FakeNode.prototype, 'lastChild', { get() { return this.children.at(-1); } });
+
+// 页面开的记录流由测试来答：`page.streams` 按先后是每次的 `{ url, signal, send(...帧), end(), fail(状态码) }`，没答之前一直等着。
+async function openPage(t, path, coda) {
+  const streams = [], real = globalThis.fetch;
+  globalThis.fetch = (url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason));
+    let body;
+    const answer = () => { if (!body) resolve(new Response(new ReadableStream({ start: controller => { body = controller; signal.addEventListener('abort', () => { try { controller.error(signal.reason); } catch {} }); } }))); };
+    streams.push({ url, signal, send(...frames) { answer(); for (const frame of frames) body.enqueue(new TextEncoder().encode(frame === null ? '\n' : `${JSON.stringify(frame)}\n`)); }, end() { answer(); body.close(); }, fail: status => resolve(new Response('{}', { status })) });
+  });
+  const page = { streams };
+  // 页面看得见、看不见。一个用例开了几页时，收尾的时候全局的 document 已经不是这一页的，先换回来。
+  let own;
+  page.see = visible => {
+    const now = globalThis.document;
+    globalThis.document = own;
+    own.hidden = !visible;
+    page.dispatch('visibilitychange');
+    globalThis.document = now;
+  };
+  t.after(() => { page.see(false); globalThis.fetch = real; });   // 看不见了，页面自己关掉流，不再重连
+  Object.assign(page, await open(t, path, coda));
+  own = globalThis.document;
+  return page;
+}
 
 export { FakeNode, deferred, flush, openPage };
