@@ -56,9 +56,9 @@ test('准备面板：未决前一个按钮，忙碌时只剩禁用的「正在�
   assert.deepEqual(unknown.map(row => row[0]), ['note', 'close', 'prepare'], '先核对、后重试');
   assert.deepEqual(unknown.slice(1), [['close', '知道了'], ['prepare', '核对并重试准备']], '重试的按钮写明是重试准备');
   assert.equal(unknown[0][2], '结果不明（等了很久没有回音）：可能已经提交，请先看 Coda 的信箱。「核对并重试准备」会先查待签：有可复用的就沿用那一条；'
-    + '读不到待签就不提议；目录仍缺且没有可复用的，会提交一条新的待签提议。只有你本人在信箱里批准后才会创建管家目录。');
-  assert.match(unknown[0][2], /目录仍缺且没有可复用的，会提交一条新的待签提议/, '点之前就知道可能新提一条');
-  assert.match(unknown[0][2], /只有你本人在信箱里批准后才会创建管家目录/, '提议不是批准');
+    + '读不到待签就不提议；目录仍缺且没有可复用的，会重新发起一次：有授权盖住就直接创建，没有就等你在信箱里批准。');
+  assert.match(unknown[0][2], /目录仍缺且没有可复用的，会重新发起一次/, '点之前就知道可能新提一条');
+  assert.match(unknown[0][2], /有授权盖住就直接创建，没有就等你在信箱里批准/, '点之前就写明什么时候会直接创建');
   assert.doesNotMatch(unknown[0][2], /没有待签/, '读不到待签不说成没有待签');
   assert.deepEqual(shown({ kind: 'rejected', text: '没有权限', force: false }), [['note', 'note err', '控制面拒绝了：没有权限。可以重试。'], ['prepare', '准备管家目录']]);
   assert.deepEqual(shown({ kind: 'error', text: '没发出去', force: false }), [['note', 'note err', '没发出去'], ['prepare', '准备管家目录']]);

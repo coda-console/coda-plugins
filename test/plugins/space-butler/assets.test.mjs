@@ -102,8 +102,8 @@ test('管家 Skill 有合法的 frontmatter，并写明现场硬查、控制面�
   assert.match(match[1], /^description: .+/m);
   for (const needle of ['control_console_machines', 'control_console_protocols', 'control_console_list', 'control_console_get', 'control_console_query', '不信记忆']) assert.ok(text.includes(needle), needle);
   for (const needle of ['control_console_invoke', 'pending', '用户本人']) assert.ok(text.includes(needle), needle);
-  assert.equal(text.split('mode: "propose"').length - 1, 2, '普通写操作与 create-thread 两处都明确传 mode: "propose"');
-  assert.ok(!text.includes('可复用'), '不复用限时授权直接执行');
+  assert.ok(!/mode/.test(text), 'invoke 没有 mode：有授权就直接做，没有就等用户批准');
+  for (const needle of ['有盖住它的限时授权就立刻做', '没有就等用户批准']) assert.ok(text.includes(needle), needle);
   const pending = text.split('\n').filter(line => line.includes('返回 `pending`'));
   assert.equal(pending.length, 2);
   for (const line of pending) for (const needle of ['runId', '卡片', '信箱']) assert.ok(line.includes(needle), `${needle}：${line}`);
@@ -121,5 +121,5 @@ test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全�
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://creativecommons.org/licenses/by/4.0/'));
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://github.com/springtiger07/codex-chibi-girl-pets'));
   for (const file of ['main.mjs', 'view', 'skills']) assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.4.0');
 });
