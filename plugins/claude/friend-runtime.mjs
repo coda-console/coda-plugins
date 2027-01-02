@@ -210,7 +210,7 @@ export async function openIsolated({ directory, layout, signal, stop, forward, l
       async initializeProvider(server, params) {
         const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'initialize', params });
         const response = await forward({ method: 'POST', server, headers: { 'content-type': 'application/json' }, body },
-          AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 5000))]));
+          AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 15_000))]));
         if (response.status === 200) return JSON.parse(response.body).result;
       }, isolated: { signal } }, onEnded: ended });
   const connection = session.connect({ readable: input.readable, writable: output.writable });
@@ -316,7 +316,7 @@ async function loopback(hasServer, forward) {
       const body = Buffer.concat(parts).toString('utf8');
       const startup = request.method === 'POST' && STARTUP.has(rpcMethod(body));
       // One deadline holds all the tries: a try in flight and the waits between them end with it.
-      const deadline = startup ? AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 5000))]) : signal;
+      const deadline = startup ? AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 15_000))]) : signal;
       let result;
       for (let wait = 100; ; wait *= 2) {
         try {

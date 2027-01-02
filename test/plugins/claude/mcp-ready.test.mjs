@@ -557,3 +557,135 @@ for (const status of ['empty', 'refused', 'malformed', 'paged']) test(`legacy wo
   assert.equal(error, undefined);
   assert.deepEqual(servers(launches[0]), status === 'paged' ? ['controller'] : []);
 });
+
+// The default budgets, waited out on a clock of the test's own: every `AbortSignal.timeout` ends as `elapse` reaches it, and
+// `CODA_MCP_RETRY_BUDGET_MS` is unset, or `budget`. The global timers stay real: fetch keeps handles to them across tests.
+function clock(t, budget) {
+  const set = process.env.CODA_MCP_RETRY_BUDGET_MS;
+  if (budget === undefined) delete process.env.CODA_MCP_RETRY_BUDGET_MS; else process.env.CODA_MCP_RETRY_BUDGET_MS = budget;
+  t.after(() => { if (set === undefined) delete process.env.CODA_MCP_RETRY_BUDGET_MS; else process.env.CODA_MCP_RETRY_BUDGET_MS = set; });
+  const deadlines = [];
+  let now = 0;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const over = new AbortController();
+    deadlines.push({ at: now + ms, over });
+    return over.signal;
+  });
+  return { get now() { return now; },
+    // On by `ms`, then a moment of real time for what that ends to be over.
+    async elapse(ms) {
+      now += ms;
+      for (const { at, over } of deadlines) if (at <= now) over.abort(new DOMException('timeout', 'TimeoutError'));
+      await delay(50);
+    },
+  };
+}
+// The controller, as the loopback or a handshake asks it: each request is held until the test answers it (`answer`) or its
+// deadline ends it (`signal`).
+function held() {
+  const requests = [];
+  return { requests, forward: ({ server, body }, signal) => new Promise((resolve, reject) => {
+    const { id, method } = JSON.parse(body);
+    requests.push({ server, method, signal, answer: result => resolve(id === undefined ? { status: 202, body: '' } : ok(id, result)) });
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }) };
+}
+function watched(promise) {
+  const state = { settled: false };
+  promise.then(() => { state.settled = true; }, () => { state.settled = true; });
+  return Object.assign(promise, { state });
+}
+
+// Opening a borrowed session whose server is connected from `up` (ms) on.
+async function waited(t, { budget, up = Infinity }) {
+  const directory = await scratch(t);
+  const time = clock(t, budget);
+  let asked = 0;
+  const { sdk } = planned([query => { asked++; return listed(query, { coda: time.now >= up ? 'connected' : 'pending' }); }]);
+  const opened = session(t, { sdk, env: { ...process.env, CODA_AGENT_POLICY: undefined }, borrowed: borrowed(directory) });
+  const opening = watched(opened.open({ cwd: directory, ...friendMcp }));
+  await until(() => asked);
+  return { time, opening };
+}
+
+test('by default a restricted session waits 30 seconds for its servers, and CODA_MCP_RETRY_BUDGET_MS sets it otherwise', async t => {
+  for (const [name, budget, up, wait] of [['up late', undefined, 29_000, 30_000], ['never up', undefined, Infinity, 30_000], ['set', '2000', Infinity, 2000]]) {
+    await t.test(name, async t => {
+      const { time, opening } = await waited(t, { budget, up });
+      await time.elapse(wait - 1);
+      if (up < wait) return assert.ok((await opening).sessionId);
+      assert.equal(opening.state.settled, false);
+      await time.elapse(1);
+      await assert.rejects(opening, error => assert.deepEqual(error.data, unavailableAtOpening) === undefined);
+    });
+  }
+});
+
+test('by default the loopback gives a server\'s start 15 seconds, and CODA_MCP_RETRY_BUDGET_MS sets it otherwise', async t => {
+  for (const [name, budget, took, wait] of [['6s answer', undefined, 6000, 15_000], ['16s answer', undefined, 16_000, 15_000], ['set', '1000', 6000, 1000]]) {
+    await t.test(name, async t => {
+      const time = clock(t, budget), controller = held();
+      const { launches, request } = await isolated(t, controller.forward);
+      assert.equal((await request('session/new', { cwd: '/project', ...friendMcp })).error, undefined);
+      const url = JSON.parse(readFileSync(launches[0].options.extraArgs['mcp-config'], 'utf8')).mcpServers.coda.url;
+      const started = post(url, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await until(() => controller.requests.length);
+      const [sent] = controller.requests;
+      await time.elapse(Math.min(took, wait - 1));
+      assert.equal(sent.signal.aborted, false);
+      if (took < wait) {
+        sent.answer({ protocolVersion: '2025-06-18' });
+        assert.equal((await started).status, 200);
+      } else {
+        await time.elapse(1);
+        assert.equal(sent.signal.aborted, true);
+        assert.equal((await started).status, 502);
+      }
+      assert.equal(controller.requests.length, 1);
+    });
+  }
+});
+
+test('by default a provider\'s handshake is given 15 seconds, and CODA_MCP_RETRY_BUDGET_MS sets it otherwise', async t => {
+  for (const [name, budget, took, wait] of [['6s answer', undefined, 6000, 15_000], ['16s answer', undefined, 16_000, 15_000], ['set', '1000', 6000, 1000]]) {
+    await t.test(name, async t => {
+      const time = clock(t, budget), controller = held();
+      const { launches, request } = await isolated(t, controller.forward);
+      await request('initialize', { protocolVersion: 1, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
+      const opening = request('session/new', { cwd: '/project', ...friendMcp });
+      await until(() => controller.requests.length);
+      const [sent] = controller.requests;
+      await time.elapse(Math.min(took, wait - 1));
+      assert.equal(sent.signal.aborted, false);
+      if (took < wait) sent.answer({ _meta: { coda: { projectEnvironment: { machineName: 'build-box' } } } });
+      else await time.elapse(1);
+      assert.equal(sent.signal.aborted, took >= wait);
+      assert.equal((await opening).error, undefined);
+      // Told of the project machine only if the handshake came in time.
+      assert.equal(launches[0].options.systemPrompt.append.includes('build-box'), took < wait);
+    });
+  }
+});
+
+test('by default the workspace is looked for within 30 seconds, and CODA_MCP_RETRY_BUDGET_MS sets it otherwise', async t => {
+  // Its three requests (`initialize`, `notifications/initialized`, `tools/list`), each answered `took` after it comes.
+  for (const [name, budget, took, wait] of [['three 9s answers', undefined, 9000, 30_000], ['three 11s answers', undefined, 11_000, 30_000], ['set', '2000', 900, 2000]]) {
+    await t.test(name, async t => {
+      const time = clock(t, budget), controller = held();
+      const { request } = await isolated(t, controller.forward);
+      const opening = watched(request('session/new', { cwd: '/project' }));
+      for (let i = 0; i < 3 && took * (i + 1) <= wait; i++) {
+        await until(() => controller.requests.length > i);
+        await time.elapse(took);
+        assert.equal(controller.requests[i].signal.aborted, false);
+        controller.requests[i].answer({ protocolVersion: '2025-03-26', tools: [] });
+      }
+      if (took * 3 <= wait) return assert.equal((await opening).error, undefined);
+      await until(() => controller.requests.length === Math.floor(wait / took) + 1);
+      await time.elapse(wait - 1 - time.now);
+      assert.equal(opening.state.settled, false);
+      await time.elapse(1);
+      assert.deepEqual((await opening).error.data, unavailableAtOpening);
+    });
+  }
+});
