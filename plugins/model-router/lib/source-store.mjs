@@ -18,7 +18,7 @@ export class SourceStore {
     this.file = join(dir, 'sources.json');
     this.secrets = join(dir, 'source-secrets');
     this.sources = new Map();   // id → { ...规整后的配置, configRevision, updatedAt, incarnation }（incarnation 见 save）
-    this.retired = new Map();   // 小写 id → 已删来源的最高 configRevision：同 id 重建从它往上续，旧确认卡不会撞上新来源的版本号
+    this.retired = new Map();   // 小写 id → 已删来源的最高 configRevision：同 id 重建从它往上续，旧表单不会撞上新来源的版本号
   }
 
   load() {

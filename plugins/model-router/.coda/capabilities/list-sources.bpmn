@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 只读列出空间里装了 model-router 的各台持有机与它们的模型来源（非密摘要：不含 API Key、完整地址、请求头与 extraBody），供 Agent 在 save-source 之前确认目标机与现状。 -->
+<!-- 只读列出空间里装了 model-router 的各台持有机与它们的模型来源（非密摘要：不含 API Key、完整地址、请求头与 extraBody），供 Agent 在新建、修改来源之前确认目标机与现状。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/model-router" id="list-sources-definitions">
   <process id="list-sources" name="查看模型来源" isExecutable="true" coda:inline="true">
     <extensionElements>

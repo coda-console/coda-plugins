@@ -1,5 +1,5 @@
-// 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
-// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、管理服务 source-admin、
+// 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的四个操作（及 self 的 source-list）与 model-router/models@1 的 names，
+// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts、update 操作、固定直连流 direct、管理服务 source-admin、
 // 打开了「作为空间模型服务提供」的经 coda.modelServices.provide 登记、经路由器的 /sources/<id> 入口转发）。
 import { WebChat } from './webchat.mjs';
 import { LeafMetadata } from './metadata.mjs';
@@ -8,7 +8,7 @@ import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
 import { SOURCE, modalitiesOf } from './protocols.mjs';
 import { revisionOf } from './revision.mjs';
 import { sourceAdmin } from './source-admin.mjs';
-import { SourceOps, serveSourceOps } from './source-ops.mjs';
+import { SourceOps } from './source-ops.mjs';
 import { SourceService } from './source-service.mjs';
 import { PolicySync } from './sync.mjs';
 import { runAll } from './teardown.mjs';
@@ -24,8 +24,8 @@ const sourceLeaf = ({ id, spec, status, local, owner, location }, offline) => ({
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
-  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs = 30_000, sourceOpsTimeouts } = {}) {
-    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs, sourceOpsTimeouts });
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs = 30_000 } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs });
     this.leaves = []; this.physical = []; this.sourceRecords = new Map(); this.machineRecords = new Map(); this.handles = new Map(); this.disposables = []; this.stopped = false;
     this.refreshing = null; this.again = false; this.failures = 0; this.retry = null; this.machineTimer = null;
   }
@@ -43,13 +43,15 @@ export class ModelRouter {
       summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: policy => { this.policyChanged(policy); this.revise(); this.metadata.kick(); },
     });
     this.sources = new SourceService(coda, { dir: coda.plugin.state, now: this.now, log: this.log, machine: () => this.sync.machineName, owner: () => this.sync.machineId, listing: this.listing, maxBodyBytes: this.maxBodyBytes });
-    this.sourceOps = new SourceOps(this, this.sourceOpsTimeouts);
+    this.sourceOps = new SourceOps(this);
     this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, callSource: (leaf, request, options) => this.callSource(leaf, request, options), serveSource: (id, request, signal) => this.sources.serveProvided(id, request, signal), cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits, stateDir: coda.plugin.state });
     try {
       this.disposables.push(
         coda.handle(POLICY, 'status', () => this.status()),
         coda.handle(POLICY, 'models', input => this.models(input)),
         coda.handle(POLICY, 'save', input => this.sync.save(input)),
+        coda.handle(POLICY, 'create-source', input => this.sourceOps.create(input)),
+        coda.handle(SOURCE, 'update', (input, { record }) => this.sourceOps.update(input, record)),
         coda.handle(MODELS, 'names', () => this.names()),
         coda.handle(SOURCE, 'models', (input, { record }) => this.sourceModels(record)),
         coda.handle(SOURCE, 'receipt', ({ requestId }, { record }) => ({ receipt: this.sources.receipts.get(record.id, requestId) })),
@@ -60,11 +62,8 @@ export class ModelRouter {
           return { id: record?.id ?? null };
         }),
         coda.self.handle('source-list', input => this.sourceOps.list(input)),
-        coda.self.handle('source-get', input => this.sourceOps.get(input)),
-        coda.self.handle('source-save', input => this.sourceOps.save(input)),
       );
       this.disposables.push(await coda.stream(SOURCE, 'direct', (request, ctx) => this.sources.direct(request, ctx)));
-      this.disposables.push(await coda.stream(POLICY, 'source-ops', serveSourceOps(this.sources, this.log)));
       await this.sync.start();
       await this.sources.start();
       this.disposables.push(await coda.serve('source-admin', sourceAdmin(this.sources, this.log, () => this.server.webChat?.status() ?? 'off')));
