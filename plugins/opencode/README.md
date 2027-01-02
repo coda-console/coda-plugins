@@ -41,6 +41,8 @@ OpenCode 从收件箱取走 prompt（`session.inbox.delivered`）之后的步才
 
 用户停止的轮，OpenCode 的答复自带 `usage`（2.4.3 实测，等于各步合计，含被打断的那一步），照常转给 Coda，还没用掉就停的不带。
 
+**开会话的答复等配置生效**（`agent/late-options.mjs`）：OpenCode 开会话时最多等自己的插件 5 秒，机器忙时会先用不含配置的选项作答，Coda 的四档权限模式和所选模型服务都不在里面，随后（多在 0.1 秒内）才用 `config_option_update` 补齐。Coda 照答复设置权限和型号，会因此让这一轮失败。所以答复里四档权限模式一档都没有时，入口先扣住它，等更新里有了权限模式（选了模型服务的还要有服务的型号）再用更新里的选项作答，期间这个会话的其他消息按原顺序跟在后面。最多等 10 秒，到时间就按最后一次说的选项交出去。
+
 模型服务的上下文与输出上限由 `agent/providers.mjs` 的 `serviceProvider` 从 `/models` 读：上下文依次取 `context_length`、`context_window`、`max_model_len`、`max_input_tokens`（不读 `meta.n_ctx_train`：训练窗口不是实际服务窗口），输出依次取 `max_output_tokens`、`max_completion_tokens`、`max_tokens`、`max_output_length`，只认正的安全整数，前一个缺失或无效就看下一个。都没有时上下文取 128000、输出取 16384（不超过上下文的一半）；不用 32768 之类的小兜底，因为 OpenCode 在上下文不小于 32000 时固定保留 16000 token，会让自动整理几乎每轮触发。上限在 OpenCode 进程启动时写入，已运行的进程需重启后才生效。
 
 ## 后台命令

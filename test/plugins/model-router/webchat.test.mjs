@@ -110,7 +110,11 @@ test('每轮只发一次，断开给出指引，重启换址、流中取消和�
   assert.match(new TextDecoder().decode((await partial.body.getReader().read()).value), /partial/);
   controller.abort();
   await waitFor(() => aborted, '上游取消');
-  assert.equal(await (await send(url, '新回复')).text(), 'data: 新回复\n\ndata: [DONE]\n\n');
+  const reply = await send(url, '新回复');
+  // 网页回复的用量是估算的：成功的答复带标记，让 Coda 的模型服务入口不记。
+  assert.equal(reply.headers.get('x-coda-usage'), 'estimated');
+  assert.equal(failed.headers.get('x-coda-usage'), null);
+  assert.equal(await reply.text(), 'data: 新回复\n\ndata: [DONE]\n\n');
   assert.equal((await send(url, 'redirect')).status, 422);
   h.bind(decoy.url + '/v1');
   assert.equal((await send(url, 'wrong service')).status, 422);

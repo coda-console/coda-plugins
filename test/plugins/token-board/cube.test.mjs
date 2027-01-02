@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DIMENSIONS, DRILL_ORDER, TOKEN_PARTS, curvePoints, nextGroupBy, queryCube, removeFilter } from '../../../plugins/token-board/lib/cube.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
-import { A, B, C, X, Y, DAY, NOW, bucket, stateOf, usageOf, mirrorDay, mirrorToday, resourceUsageOf, pluginsOf } from './boards.mjs';
+import { recoverBuckets } from '../../../plugins/token-board/lib/usage.mjs';
+import { A, B, C, X, Y, DAY, NOW, bucket, meteredOf, stateOf, usageOf, mirrorDay, mirrorToday, resourceUsageOf, pluginsOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
 const slot = 1_800_000;
@@ -21,7 +22,7 @@ function reconcile({ cube, board, mine }) {
   for (const [key, member] of cube.members) {
     const target = member.author ? board.entries.find(e => e.author === member.author) : mine;
     const { summary } = queryCube(cube, { filters: [by('person', key)] });
-    for (const k of [...TOKEN_PARTS, 'totalTokens', 'turns', 'cost', 'unpricedTokens']) assert.equal(summary[k], target[k], k);
+    for (const k of [...TOKEN_PARTS, 'totalTokens', 'turns', 'reportedTurns', 'cost', 'unpricedTokens']) assert.equal(summary[k], target[k], k);
   }
 }
 function conserve(cube, filters = []) {
@@ -210,4 +211,45 @@ test('自定义历史窗口按 UTC 日中点对称取舍，本地和好友、各
       }
     }
   }
+});
+
+test('没报用量的回合：换型号归因、归档配曲线、多台设备、离线补算与回执对账之后都守恒，不为负、不翻倍，按应用列出', () => {
+  const silent = (turns, reportedTurns = 0, over = {}) => row(0, { turns, reportedTurns, ...over });
+  const missing = ({ cube }, filters = []) => {
+    assert.ok(cube.facts.every(f => f.reportedTurns >= 0 && f.reportedTurns <= f.turns), JSON.stringify(cube.facts));
+    const { summary, unreported } = queryCube(cube, { filters });
+    assert.equal(unreported.reduce((sum, [, n]) => sum + n, 0), summary.turns - summary.reportedTurns);
+    return unreported;
+  };
+  const states = [stateOf(X, { author: A, friends: [B] })];
+  // 请求行只有回合，Token 在另一行：回合连同没报的一起归过去；两台各算各的。
+  const request = { model: null, asked: 'alias' }, served = row(100, { ...request, served: 'opus', turns: 0, reportedTurns: 0 });
+  const devices = read([...states, ...local([silent(4, 3, request), served, silent(2, 0, { agent: 'pi' })]), ...local([silent(1, 0, { agent: 'pi' }), silent(1, 0, { agent: 'kimi' })], Y)]);
+  reconcile(devices);
+  assert.deepEqual(missing(devices), [['pi', 3], ['claude', 1], ['kimi', 1]]);
+  assert.deepEqual(missing(devices, [me, opus]), [['pi', 3], ['claude', 1], ['kimi', 1]]);
+  assert.deepEqual(missing(devices, [me, by('machine', Y.id)]), [['kimi', 1], ['pi', 1]]);
+  assert.deepEqual(missing(devices, [me, by('tokenPart', 'input')]), [], '构成分不出回合');
+  // 曲线停在归档之前，两份里报了的数不一样：逐槽配完仍等于归档。
+  for (const [archive, curve, left] of [[[3, 1], [1, 0], 2], [[3, 3], [3, 1], 0], [[2, 1], [2, 2], 1], [[1, 0], [4, 4], 1]]) {
+    const result = read([...states, mirrorDay(X, B, 'phone', [row(9, { turns: archive[0], reportedTurns: archive[1] })]),
+      mirrorToday(X, B, 'phone', [row(5, { turns: curve[0], reportedTurns: curve[1] })], 1, DAY + slot)]);
+    reconcile(result);
+    assert.equal(missing(result).reduce((sum, [, n]) => sum + n, 0), left, JSON.stringify([archive, curve]));
+  }
+  // 补算回一个，就少一个。
+  const before = { ...silent(3, 1, { model: null, asked: 'opus', agent: 'kimi', person: A }), service: null, served: null };
+  const counts = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 3, reportedTurns: 1 };
+  const recovery = { sourceId: 'x', buckets: [{ start: DAY, person: A, agent: 'kimi', service: null, asked: 'opus', served: null, before: counts, recovered: 1, input: 50, output: 0, cacheRead: 0, cacheWrite: 0 }] };
+  assert.deepEqual(missing(read([...states, ...local(recoverBuckets([before], 'x', recovery))])), [['kimi', 1]]);
+  // 访客的轮次按本机记账算一次，同一笔的回执不带回合，不多出也不抵掉没报的。
+  const guest = row(70, { person: C, agent: 'guide', model: null, asked: 'opus', turns: 2, reportedTurns: 1 });
+  const receipt = resourceUsageOf(X, { author: C, kind: 'coda/resource-usage', id: 'x/2026-11-20', version: 1, sig: 'aa',
+    body: { v: 1, provider: 'x', day: '2026-11-20', unit: 'token', items: [{ app: '', model: { a: 'opus' }, slots: [[DAY, 70, 0, 0, 0]] }] } });
+  assert.deepEqual(missing(read([...states, ...meteredOf(X, { author: A, sourceId: 'x', buckets: [guest] }), receipt])), [['guide', 1]]);
+  // 好友的记录写着报过的比回合还多：当作都报了，不去抵别的行。
+  assert.deepEqual(missing(read([...states, mirrorToday(X, B, 'phone', [silent(1, 9, { agent: 'odd' }), silent(1, 0, { agent: 'pi' })])])), [['pi', 1]]);
+  // 说不出型号、又没报用量的回合也是用了的：列出来；报了 0 的占位行照旧不列。
+  const unnamed = read(local([silent(2, 0, { model: 'unknown' }), silent(1, 1, { model: 'unknown', agent: 'pi' })]));
+  assert.deepEqual(queryCube(unnamed.cube, { groupBy: 'model' }).rows.map(r => [r.label, r.turns]), [['未知型号', 2]]);
 });

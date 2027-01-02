@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友公开）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.23.0",
+  "version": "0.24.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -35,13 +35,13 @@
       {
         "name": "token-board/usage@1",
         "title": "Token 用量与分享状态",
-        "description": "各台机器的本机用量（月块日归档与 48 小时曲线）、本机记账的访客与插件用量、分享状态、型号价格，以及从好友网关镜像来的好友与自己别的设备的签名记录；Token 消耗榜页面读它们，不逐台发消息。",
+        "description": "各台机器的本机用量（月块日归档与 48 小时曲线）、本机记账的访客与插件用量、好友用本机模型服务的用量、分享状态、型号价格，以及从好友网关镜像来的好友与自己别的设备的签名记录；Token 消耗榜页面读它们，不逐台发消息。",
         "spec": {
           "type": "object",
           "required": ["record"],
           "additionalProperties": false,
           "properties": {
-            "record": { "enum": ["usage", "state", "mirror", "prices", "lending", "resource-usage", "plugins", "metered"] },
+            "record": { "enum": ["usage", "state", "mirror", "prices", "lending", "resource-usage", "plugins", "metered", "friend-use"] },
             "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-lending", "coda/resource-usage"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
@@ -184,6 +184,25 @@
                     "provider": { "type": "string" },
                     "day": { "type": "string" },
                     "person": { "type": ["string", "null"] },
+                    "items": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              },
+              "propertyNames": { "enum": ["record", "author", "sourceId", "body"] }
+            },
+            {
+              "title": "好友用了我的模型",
+              "description": "好友用了这台分享出去的模型服务（只在本机目录里，不发给好友，不算进任何人的用量；宿主声明 friendScope 才有）。记录体同本机记账：person 是那位好友的根身份，各项没有应用也没有 Agent，回合恒为 0。",
+              "required": ["record", "author", "sourceId", "body"],
+              "properties": {
+                "record": { "const": "friend-use" },
+                "body": {
+                  "required": ["v", "provider", "day", "person", "items"],
+                  "properties": {
+                    "v": { "const": 1 },
+                    "provider": { "type": "string" },
+                    "day": { "type": "string" },
+                    "person": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
                     "items": { "type": "array", "items": { "type": "object" } }
                   }
                 }

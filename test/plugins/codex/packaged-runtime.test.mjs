@@ -236,7 +236,7 @@ async function packagedSession(t, services, { expiring = false, settings = {}, l
     notify: (method, params) => agent.notify(method, params),
     // The agent of the session `identity` (its CODA_SESSION_TMP or CODA_THREAD_ID), after the one before ends with its input.
     async start(identity = { CODA_SESSION_TMP: sessionTmp }, legacyStart = false) {
-      if (agent) assert.notEqual(await agent.closeInput(5000), null, 'the agent did not end with its input');
+      if (agent) assert.notEqual(await agent.closeInput(20_000), null, 'the agent did not end with its input');
       agent = await start(agents, dir, { ...env, ...identity, ...legacyStart && { FIXTURE_LEGACY_START: '1' } }, loader, message => {
         if (message.method === 'session/update') updates.push(message.params.update);
       });

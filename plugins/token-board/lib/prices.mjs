@@ -13,7 +13,7 @@ export const PRICE_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main
 
 /**
  * 一批记录里出现过的型号名 → Token 用量：本机用量或镜像的记录（`{ kind, id, body }`，含 coda/token-lending），
- * 和这台自己的 `lending` 记录（`{ record: 'lending', body }`，见 lending.mjs 的 lendingBody）、本机记账（`{ record: 'metered', body }`）；只出现在借用里的型号也要能对价。
+ * 和这台自己的 `lending` 记录（`{ record: 'lending', body }`，见 lending.mjs 的 lendingBody）、本机记账（`{ record: 'metered', body }`）、好友用本机模型服务的（`{ record: 'friend-use', body }`）；只出现在借用里的型号也要能对价。
  */
 export function usedModels(records) {
   const used = new Map();
@@ -29,8 +29,9 @@ export function usedModels(records) {
       for (const row of readLendingRecord(record)?.rows ?? []) note(row.model, row.input + row.output + row.cacheRead + row.cacheWrite);
       continue;
     }
-    if (record.kind === RESOURCE_USAGE_KIND || record.record === 'metered') {
-      for (const row of ((record.record === 'metered' ? readMeteredRecord(record) : readResourceUsageRecord(record))?.items ?? []).flatMap(item => item.rows)) note(modelName(row), row.input + row.output + row.cacheRead + row.cacheWrite);
+    const metered = ['metered', 'friend-use'].includes(record.record);
+    if (record.kind === RESOURCE_USAGE_KIND || metered) {
+      for (const row of ((metered ? readMeteredRecord(record) : readResourceUsageRecord(record))?.items ?? []).flatMap(item => item.rows)) note(modelName(row), row.input + row.output + row.cacheRead + row.cacheWrite);
       continue;
     }
     const rows = record.kind === DAY_ARCHIVE_KIND ? (readArchiveRecord(record)?.days ?? []).flatMap(day => day.rows)

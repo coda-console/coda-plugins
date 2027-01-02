@@ -8,11 +8,13 @@ import { readLines } from './lines.mjs';
 import { assertPiVersion, envForPiCommand, findPi, piVersion } from './pi-command.mjs';
 import { PiRpc } from './pi-rpc.mjs';
 import { stopChildren } from './shutdown.mjs';
+import { TurnUsage, providerServices, answeredWith, failedWith } from './turn-usage.mjs';
 
 const { CODA_ISOLATED_DIR: root, CODA_ISOLATED_MCP: callback } = process.env;
 if (!root || !callback) throw new Error('缺少 Core 隔离运行时环境');
 const settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}');
 const piCommand = findPi(settings);
+const services = providerServices();
 const cwd = join(root, 'workspace');
 const env = envForPiCommand({
   HOME: join(root, 'home'), PI_CODING_AGENT_DIR: join(root, 'agent'), PI_OFFLINE: '1',
@@ -29,6 +31,7 @@ let session, providers, servers = [], busy = false, closing = false;
 function event(s, record) {
   const turn = s.turn;
   if (!turn) return;
+  turn.usage.record(record, s.currentModelValue);
   const update = update => emit({ method: 'session/update', params: { sessionId: s.sessionId, update } });
   const { toolCallId, toolName, result, assistantMessageEvent: chunk } = record;
   switch (record.type) {
@@ -131,9 +134,14 @@ async function prompt(s, blocks) {
   // No extension commands, templates or skills are loaded. Only the literal prompt RPC is reachable.
   const message = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n');
   const images = blocks.filter(block => block.type === 'image').map(({ mimeType, data }) => ({ type: 'image', mimeType, data }));
-  const turn = s.turn = Promise.withResolvers();
+  const turn = s.turn = { ...Promise.withResolvers(), usage: new TurnUsage(services) };
   s.pi.send('prompt', { message, images }).catch(turn.reject);
-  try { return await turn.promise; }
+  try { return answeredWith(await turn.promise, turn.usage.take()); }
+  catch (error) {
+    const used = turn.usage.take();
+    if (used) error.data = failedWith(error.data, used);
+    throw error;
+  }
   finally { s.turn = null; }
 }
 

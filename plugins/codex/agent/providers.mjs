@@ -3,7 +3,8 @@
 // lists (`<地址>/models`) join Codex's own, a group of the service's each (Coda's docs/agent-protocol.md「模型的分组」). Codex
 // binds a thread to one model provider, so a turn on another provider's model first moves the session there the way
 // codex-acp moves it for ACP's `providers/set` and `providers/disable`: its app-server starts again with that service as the
-// provider of its OpenAI slot (or without one), and the session's thread is resumed on it. The machine's Codex
+// provider of its OpenAI slot (or without one), and the session is resumed on it, in a fork of its thread where the provider is
+// another to Codex (threads.mjs; the sealed sessions are on the one slot throughout, sealed-entry.mjs). The machine's Codex
 // configuration is not touched.
 import { existsSync, readFileSync } from 'node:fs';
 import { carriedInstructions } from './instructions.mjs';
@@ -67,9 +68,10 @@ export async function serviceModels({ ref, title, url, key }, fetcher = fetch, s
 export class ServiceModels {
   // `on`: the service the session runs on, null on Codex's own (where it opens), undefined when a move to one or another
   // failed partway: codex-acp sets its gateway before the thread is resumed on it, so that is no sign of either, and keeps
-  // its old client, closed, when the app-server it started again does not start.
+  // its old client, closed, when the app-server it started again does not start; and for one opened on a service that is gone.
+  // `moving`: the session a turn waits on the move of; `wanted`: the service it moves to, null for Codex's own.
   // `state`: the plugin's state directory, where what each service last listed is kept.
-  constructor(services = chosenServices(), fetcher = fetch, state = null) { Object.assign(this, { services, fetcher, state }); this.models = []; this.on = null; }
+  constructor(services = chosenServices(), fetcher = fetch, state = null) { Object.assign(this, { services, fetcher, state }); this.models = []; this.on = null; this.moving = null; this.wanted = null; }
   // Theirs in the order the services are chosen: none of one that cannot list them now and never did.
   list(signal) {
     return this.listed ??= Promise.all(this.services.map(service => serviceModels(service, this.fetcher, this.state, signal)
@@ -127,7 +129,7 @@ export class ServiceModels {
       const { thread } = await client.threadRead({ threadId: sessionId });
       if (thread.path && !existsSync(thread.path)) await client.threadSetName({ threadId: sessionId, name: firstWords(prompt) });
     }
-    this.on = undefined;
+    this.on = undefined; this.wanted = wanted;
     await carriedInstructions(() => service ? server.setProvider({ providerId: 'openai', apiType: 'openai', baseUrl: service.url,
       headers: service.key ? { Authorization: `Bearer ${service.key}` } : {} }) : server.disableProvider({ providerId: 'openai' }));
     this.on = wanted;

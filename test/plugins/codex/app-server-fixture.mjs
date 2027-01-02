@@ -5,10 +5,15 @@
 // FAKE_CODEX_MODEL_ERROR instead returns a model-service error of that kind (`codexErrorInfo`) on that first turn.
 // FAKE_CODEX_RPC_ERROR_METHOD fails that native method before it starts, with FAKE_CODEX_RPC_ERROR as its explanation;
 // FAKE_CODEX_FAIL_ONCE (`<method>` or `<method>#<n>`) fails that method the first (or n-th) time it is asked in the state
-// directory, across the app-servers started there. A turn on a thread this app-server has not started or resumed fails as
+// directory, across the app-servers started there. FAKE_CODEX_DIE_ON ends the app-server with code 7 as it is asked that method,
+// once in the state directory. A turn on a thread this app-server has not started or resumed fails as
 // Codex fails it: the thread is not loaded.
-// What thread/start, thread/resume and thread/name/set are asked goes to threads.ndjson in the state directory, each turn/start to
-// prompts.ndjson. FAKE_CODEX_HOLD=thread/read holds the answer to thread/read, saying so by `held` in the state directory,
+// What thread/start, thread/resume, thread/fork, thread/name/set, thread/settings/update, thread/archive and thread/unarchive are asked goes to
+// threads.ndjson in the state directory, each turn/start to prompts.ndjson.
+// A thread is bound to the model provider it was started on (kept in providers.json there, with what was archived), as the locked
+// Codex binds it: resumed on another, or on one its configuration does not have, it is refused; forked, it is a new thread, of a new
+// ID, on the provider given, with the count of the thread it was forked from (FAKE_CODEX_FORK_TOKENS=anew: counted from 0 again).
+// Resumed, it says the model of its last turn. An archived one is neither resumed nor forked, and a turn names the thread that is loaded. FAKE_CODEX_HOLD=thread/read holds the answer to thread/read, saying so by `held` in the state directory,
 // until `release` is there. The thread is written down (rollout.jsonl there, its `path`, as thread/start and thread/resume
 // answer it) once it is named or has a turn; a turn gives the model the tools of FAKE_CODEX_TOOLS (`additional_tools` there).
 // config/read gives the configured developer instructions from developer_instructions.txt there, when there is one.
@@ -33,6 +38,18 @@ const [failing, failingAt = '1'] = (process.env.FAKE_CODEX_FAIL_ONCE ?? '').spli
 const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 // FAKE_CODEX_THREAD: the thread's ID, for an entry that takes only Codex's own kind (a UUID).
 const thread = { id: process.env.FAKE_CODEX_THREAD ?? 'fake-thread', turns: [], historyMode: 'paginated', path: rollout };
+const bound = join(process.env.FAKE_CODEX_STATE, 'providers.json');
+const threads = existsSync(bound) ? JSON.parse(readFileSync(bound, 'utf8')) : {};
+const bind = (id, fields) => { threads[id] = { ...threads[id], ...fields }; writeFileSync(bound, JSON.stringify(threads)); };
+const providerOf = id => threads[id]?.provider ?? 'openai';
+// Why the locked Codex does not resume or fork the thread, in its words; null when it does.
+function refusal(method, { threadId, modelProvider, config }) {
+  if (threads[threadId]?.archived) return `session ${threadId} is archived. Run \`codex unarchive ${threadId}\` to unarchive it first.`;
+  const on = providerOf(threadId), given = method === 'thread/fork' ? modelProvider ?? on : on;
+  if (given !== 'openai' && !config?.model_providers?.[given]) return `This chat uses model provider “${given}”, which is no longer configured. Restore this provider’s configuration to continue.`;
+  if (method === 'thread/resume' && modelProvider && modelProvider !== on) return `failed to load configuration: Cannot change this thread's model provider from \`${on}\` to \`${modelProvider}\` on resume.`;
+  return method === 'thread/fork' && !existsSync(rollout) ? `no rollout found for thread id ${threadId}` : null;
+}
 const model = { id: 'fake', model: 'fake', displayName: 'Fake', description: '', isDefault: true, hidden: false,
   defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }], inputModalities: ['text'] };
 const models = process.env.FAKE_CODEX_MODELS ? JSON.parse(process.env.FAKE_CODEX_MODELS) : [model];
@@ -96,14 +113,14 @@ process.stdin.on('data', chunk => {
       continue;
     }
     if (message.method === 'turn/start') appendFileSync(join(process.env.FAKE_CODEX_STATE, 'prompts.ndjson'), JSON.stringify(message.params) + '\n');
-    if (['thread/start', 'thread/resume'].includes(message.method) && !message.params.ephemeral) instructions = message.params.developerInstructions ?? '';
-    if (['thread/start', 'thread/resume', 'thread/name/set'].includes(message.method)) appendFileSync(join(process.env.FAKE_CODEX_STATE, 'threads.ndjson'), JSON.stringify({ method: message.method, params: message.params }) + '\n');
+    if (['thread/start', 'thread/resume', 'thread/fork'].includes(message.method) && !message.params.ephemeral) instructions = message.params.developerInstructions ?? '';
+    if (['thread/start', 'thread/resume', 'thread/fork', 'thread/name/set', 'thread/settings/update', 'thread/archive', 'thread/unarchive'].includes(message.method)) appendFileSync(join(process.env.FAKE_CODEX_STATE, 'threads.ndjson'), JSON.stringify({ method: message.method, params: message.params }) + '\n');
     if (['thread/name/set', 'turn/start'].includes(message.method)) appendFileSync(rollout, '');
     if (message.method === 'turn/start' && !message.params.outputSchema && process.env.FAKE_CODEX_TOOLS) {
       appendFileSync(rollout, JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: JSON.parse(process.env.FAKE_CODEX_TOOLS) } }) + '\n');
     }
     if (message.method === 'thread/read') {
-      const answer = () => send({ id: message.id, result: { thread: { ...thread, path: rollout } } });
+      const answer = () => send({ id: message.id, result: { thread: { ...thread, id: message.params.threadId, modelProvider: providerOf(message.params.threadId), path: rollout } } });
       if (process.env.FAKE_CODEX_HOLD !== 'thread/read') { answer(); continue; }
       const state = process.env.FAKE_CODEX_STATE;
       writeFileSync(join(state, 'held'), '');
@@ -114,12 +131,36 @@ process.stdin.on('data', chunk => {
       writeFileSync(died, '');
       send({ id: message.id, error: { code: -32603, message: process.env.FAKE_CODEX_RPC_ERROR } }); continue;
     }
+    if (message.method === process.env.FAKE_CODEX_DIE_ON && !existsSync(join(process.env.FAKE_CODEX_STATE, 'died-on'))) { writeFileSync(join(process.env.FAKE_CODEX_STATE, 'died-on'), ''); process.exit(7); }
     if (message.method === failing) {
       appendFileSync(failingCalls, '.');
       if (readFileSync(failingCalls, 'utf8').length === Number(failingAt)) { send({ id: message.id, error: { code: -32603, message: `${message.method} failed` } }); continue; }
     }
-    if (['thread/start', 'thread/resume'].includes(message.method) && !message.params.ephemeral) loaded = true;
-    if (message.method === 'turn/start' && !message.params.outputSchema && !loaded) {
+    if (['thread/resume', 'thread/fork'].includes(message.method)) {
+      const refused = refusal(message.method, message.params);
+      if (refused) { send({ id: message.id, error: { code: -32600, message: refused } }); continue; }
+    }
+    if (message.method === 'thread/start' && !message.params.ephemeral) bind(thread.id, { provider: message.params.modelProvider ?? 'openai' });
+    if (message.method === 'thread/resume') thread.id = message.params.threadId;
+    if (message.method === 'thread/fork') {
+      const from = message.params.threadId;
+      thread.id = `${from.replace(/-fork-\d+$/, '')}-fork-${Object.keys(threads).length}`;
+      bind(thread.id, { provider: message.params.modelProvider ?? providerOf(from), from, model: threads[from]?.model });
+      if (process.env.FAKE_CODEX_FORK_TOKENS === 'anew' && existsSync(kept)) unlinkSync(kept);
+      loaded = true;
+      send({ id: message.id, result: { ...session, modelProvider: providerOf(thread.id) } });
+      send({ method: 'thread/started', params: { thread: { ...thread, forkedFromId: from, modelProvider: providerOf(thread.id) } } });
+      continue;
+    }
+    if (['thread/archive', 'thread/unarchive'].includes(message.method)) {
+      const archived = message.method === 'thread/archive', { threadId } = message.params;
+      bind(threadId, { archived });
+      send({ id: message.id, result: {} });
+      send({ method: archived ? 'thread/archived' : 'thread/unarchived', params: { threadId } });
+      continue;
+    }
+    if (['thread/start', 'thread/resume'].includes(message.method) && !message.params.ephemeral) { loaded = true; session.modelProvider = providerOf(thread.id); session.model = threads[thread.id]?.model ?? models[0].model; results['thread/resume'] = { ...session, turnsBackwardsCursor: null }; }
+    if (message.method === 'turn/start' && !message.params.outputSchema && (!loaded || message.params.threadId !== thread.id)) {
       send({ id: message.id, error: { code: -32600, message: `thread not loaded: ${message.params.threadId}` } }); continue;
     }
     if (message.method === 'thread/backgroundTerminals/list') { send({ id: message.id, result: { data: terminals, nextCursor: null } }); continue; }
@@ -138,6 +179,7 @@ process.stdin.on('data', chunk => {
       if (message.method === 'thread/resume' && before) send({ method: 'thread/tokenUsage/updated', params: { threadId: thread.id, turnId: before.turnId, tokenUsage: { last: count, total: before.total, modelContextWindow: 1000 } } });
       continue;
     }
+    if (!message.params.outputSchema && message.params.model) bind(thread.id, { model: message.params.model });
     const turn = { id: `turn-${Date.now()}`, items: [], status: 'inProgress', error: null };
     // FAKE_CODEX_TOKENS: the thread's count told again outside any turn of this process (a `snapshot.json` the test left), as Codex does when a thread is resumed.
     const snapshot = join(process.env.FAKE_CODEX_STATE, 'snapshot.json');

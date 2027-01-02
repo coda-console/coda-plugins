@@ -1,5 +1,6 @@
 // 查询只依赖桶起点、事实行、成员与设备字典和价格表，不读取目录或协议记录。
 import { costOf } from './prices.mjs';
+import { unreported } from './usage.mjs';
 
 export const TOKEN_PARTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 export const DRILL_ORDER = ['person', 'model', 'agent', 'machine', 'tokenPart'];
@@ -20,8 +21,8 @@ export function dimensionLabel(cube, dim, key) {
   return key === 'unknown' ? '未知型号' : key;
 }
 
-const empty = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, totalTokens: 0, cost: 0, unpricedTokens: 0 });
-const partOf = (f, part) => ({ ...f, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, [part]: f[part] });
+const empty = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0, totalTokens: 0, cost: 0, unpricedTokens: 0 });
+const partOf = (f, part) => ({ ...f, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0, [part]: f[part] });
 export function sliceFacts(cube, filters) {
   let facts = cube.facts;
   for (const { dim, value } of filters) {
@@ -95,6 +96,7 @@ export function totals(cube, facts) {
     const m = models.get(f.model);
     for (const part of TOKEN_PARTS) { m[part] += f[part]; m.totalTokens += f[part]; }
     m.turns += f.turns;
+    m.reportedTurns += f.reportedTurns;
   }
   const unpricedModels = [];
   for (const m of [...models.values()].sort(compare)) {
@@ -103,6 +105,13 @@ export function totals(cube, facts) {
     for (const field of Object.keys(sum)) sum[field] += m[field];
   }
   return { ...sum, unpricedModels };
+}
+
+// 没报用量的回合在哪些应用里：`[[名字, 回合数]]`，多的在前。
+function unreportedApps(cube, facts) {
+  const counts = new Map();
+  for (const f of facts) if (unreported(f)) counts.set(f.agent, (counts.get(f.agent) ?? 0) + unreported(f));
+  return [...counts].map(([key, n]) => [dimensionLabel(cube, 'agent', key), n]).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
 }
 
 function measure(cube, f, metric) {
@@ -152,5 +161,5 @@ export function queryCube(cube, { filters = [], groupBy = 'person', metric = 'to
     const untils = tail.map(row => row.until).filter(Boolean);
     series.push({ key: '__other__', label: '其他', otherCount: tail.length, dashed: true, inc, cum, val: tail.reduce((sum, row) => sum + row.val, 0), until: untils.length ? Math.max(...untils) : null, running: tail.reduce((sum, row) => sum + row.running, 0) });
   }
-  return { starts, ends, summary: totals(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
+  return { starts, ends, summary: totals(cube, facts), unreported: unreportedApps(cube, facts), effGroupBy, availableDims, canDrill, metricUnsupported, rows, series };
 }

@@ -61,6 +61,7 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
     liveOpen: 0,               // 此刻开着几条后端的实时流
     usage,
     appUsage: [],              // 插件自报桶（buckets 的 scope: 'app'，每行带 app）；宿主声明 capabilities.bucketScope 才会被读
+    friendUsage: [],           // 好友用本机模型服务的桶（buckets 的 scope: 'friend'）；宿主声明 capabilities.friendScope 才会被读
     bucketReads: [],           // buckets 查询收到的入参
     written: structuredClone(previous),   // 目录里本插件的记录：上次 coda.replace 交出的全集 [{ key, spec }]（重启后留在目录里）
     settingsReads: 0,          // 模块碰了几次设置（读或听）：用量默认公开，没有设置项，应当一直是 0
@@ -237,8 +238,9 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
         }
         if (ref.kind === 'coda/usage@1') {
           host.bucketReads.push(structuredClone(input));
-          if (input.scope === 'app' && host.appUsage instanceof Error) throw host.appUsage;
-          return { buckets: (input.scope === 'app' ? host.appUsage : host.usage).filter(b => b.start >= input.from && b.start < input.to), truncated: false };
+          const rows = { app: host.appUsage, friend: host.friendUsage }[input.scope] ?? host.usage;
+          if (rows instanceof Error) throw rows;
+          return { buckets: rows.filter(b => b.start >= input.from && b.start < input.to), truncated: false };
         }
         assert.deepEqual(ref, { kind: SOCIAL, id: 'local' });
         if (operation === 'friends') {
@@ -2907,6 +2909,55 @@ test('本机记账：访客的 Agent 轮次与插件自报（scope: app，宿主
   assert.equal(guest.totalTokens, 1000 + 40, '访客没签回的也计入');
   assert.deepEqual(guest.apps.map(app => [app.name, app.totalTokens]), [['小蛋标注', 40]]);
   assert.equal(guest.ledger.state, 'unsigned');
+});
+
+test('好友用了我的模型：宿主声明 friendScope 才读，写成只在本机目录里的记录；未署名的与好友用的都不改发布给好友的任何一个字节', async t => {
+  freeze(t);
+  const at = startOfBucket(now), friend = (input, asked = 'gpt-5') => ({ ...appBucketOf(at, input, FRIEND), app: undefined, asked });
+  const usedOf = host => host.written.filter(({ spec }) => spec.record === 'friend-use').map(({ spec }) => spec);
+  const start = async (setup = () => {}) => {
+    const state = mkdir(t);
+    writeFileSync(join(state, 'source.json'), JSON.stringify({ source: 'machine', sourceId: 'mac', legacy: [] }));
+    const host = fake({ state, usage: [bucket(at), bucket(at - 86_400_000, { turns: 3, reportedTurns: 1 })] });
+    host.usageCapabilities = { resourceUsage: true, bucketScope: true };
+    host.executions = [];
+    host.lendingEntries = [{ id: 'l', local: true, status: { lent: [], borrowed: [] } }];
+    setup(host);
+    activate(host.coda);
+    await host.boot();
+    return host;
+  };
+  const plain = await start();
+  assert.ok(!plain.bucketReads.some(input => input.scope === 'friend'), '宿主没声明就不读');
+  const host = await start(host => {
+    host.usageCapabilities.friendScope = true;
+    host.appUsage = [appBucketOf(at, 300, AUTHOR, 'coda')];
+    host.friendUsage = [friend(700), friend(20, 'claude-opus-5-5')];
+  });
+  assert.deepEqual(new Set(kindsOf(host.published)), new Set([dayKind, todayKind, 'coda/token-lending']));
+  assert.equal(JSON.stringify(host.published), JSON.stringify(plain.published));
+  assert.equal(JSON.stringify(host.usageRecords()), JSON.stringify(plain.usageRecords()));
+  assert.deepEqual(host.bucketReads.filter(input => input.scope === 'friend').map(input => 'agent' in input).includes(true), false, '给了 agent 会被拒');
+  assert.deepEqual(usedOf(host).map(({ author, sourceId, body }) => [author, sourceId, body.provider, body.person, body.items.map(item => item.model.a)]), [[AUTHOR, 'mac', 'mac', FRIEND, ['claude-opus-5-5', 'gpt-5']]]);
+  assert.ok(Object.hasOwn(host.written.find(({ spec }) => spec.record === 'prices').spec.models, 'claude-opus-5-5'), '好友用的型号也查价');
+  // 读失败：留着上一份、页脚写明，发布与本机记账照常；恢复后换成新的，宿主降级后清空。
+  host.friendUsage = Object.assign(new Error('宿主忙'), { code: 'internal' });
+  await host.sync();
+  assert.deepEqual([usedOf(host).length, host.state().syncState], [1, 'synced']);
+  assert.match(host.state().error, /读不到好友用我模型的用量/);
+  host.friendUsage = [friend(900)];
+  await host.sync();
+  assert.deepEqual([usedOf(host)[0].body.items[0].slots[0][1], host.state().error], [900, null]);
+  // 重启后第一次就没读成，用的是目录里的上一份。
+  const again = await start(next => {
+    next.written = structuredClone(host.written);
+    next.usageCapabilities.friendScope = true;
+    next.friendUsage = Object.assign(new Error('宿主忙'), { code: 'internal' });
+  });
+  assert.equal(usedOf(again)[0].body.items[0].slots[0][1], 900);
+  again.usageCapabilities = { resourceUsage: true, bucketScope: true };
+  await again.sync();
+  assert.deepEqual([usedOf(again), again.state().error], [[], null]);
 });
 
 test('本机记账：旧宿主（没声明 bucketScope，或 scope 报 invalid_input）跳过插件自报这一路，访客照常计入、不报错、榜单不空', async t => {

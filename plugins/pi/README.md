@@ -102,10 +102,21 @@ Core 通过 `agent/isolated-entry.mjs` 开启独立的 ACP 会话。工作区、
 - 每轮结束和恢复会话后，用 Pi 的 `get_session_stats` 发 `usage_update`（上下文已用 / 总量、累计费用，按 USD）；刚整理完、Pi 暂无用量时不发。
 - 文本、图片与资源输入转成 Pi `prompt`；输出按 `agent_settled` 结束一轮。
 - 工具执行、思考流与可用命令映射为 `session/update`。
+- 每轮的 Token 用量随这一轮的答复报给 Coda（`result.usage`），失败的轮写在错误的 `data._meta.coda.usage`，见下面「每轮的用量」。
 - 会话自动命名：Pi 自己不给会话起名，插件在会话首个正常结束的一轮后，用该会话同款模型起一个不超过 16 字的标题（独立的 `pi --print --no-session` 子进程，不用工具、不进会话、失败静默），经 `set_session_name` 写进 Pi 会话（`pi --resume` 里可见），并随 `session_info_changed` 报给 Coda；用户在 Pi 里手动命名的会话不被覆盖。
 - `_session/steering` 映射为 Pi `steer`；空闲时返回 `promptRequired`。
 - Pi 扩展的确认、选择和输入请求映射为 ACP 审批或表单。
 - 执行失败按 Coda 协议分类：上报额度耗尽（`quota_exhausted`）与临时服务故障（`service_unavailable`，`input: "accepted"`）；短时限流（rate limit）刻意保留为普通错误，不自动重试。
+
+## 每轮的用量
+
+从 1.6.13 起，普通会话和隔离会话都报这一轮新用掉的 Token，成功、失败和用户停止都报；没用掉就不带这个字段。它与 `usage_update` 的上下文占用是两件事。
+
+- **算哪些**：这一轮里 Pi 发出的每次模型请求，各算一次：带工具的多步、Pi 自己重试的、插话后接着跑的、轮内的上下文整理、工具自己调模型的用量（工具结果上的 `usage`），以及轮内的缓存保温。
+- **换算**：Pi 的 `input`、`output`、`cacheRead`、`cacheWrite` 对应未缓存输入、输出、缓存读、缓存写。Pi 的 `output` 已含思考量，`thoughtTokens` 只是其中的部分。
+- **模型身份**：`asked` 是 Pi 请求的模型 ID。`pi.providers` 里选了「来源」（Coda 的模型服务）的行另带 `service`；自填地址和 Pi 自己的登录只带 `asked`。工具和上下文整理的用量 Pi 不说是哪个模型，分别记在发起调用的模型和会话当前模型上。
+- **分项**：一轮用了几个模型时用 `breakdown` 分开，顶层身份是最后一次答复的模型。用量不全在答复时所在的 UTC 10 分钟里时，`breakdown` 各项带 `at`。
+- **不报的**：本机网页 Chat 只有估算数，不报。给会话起标题的 `pi --print` 子进程不报。两轮之间的缓存保温不报。上下文整理中途失败的尝试 Pi 不给用量，也就没有。
 
 ## 限制
 

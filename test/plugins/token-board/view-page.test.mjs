@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { FakeNode, deferred, flush, openPage } from './dom.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorLending, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, friendBucket, friendUseOf, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorLending, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
 const KIND = 'token-board/usage@1';
@@ -1039,6 +1039,106 @@ test('本机记账：访客行标「已签」「未签」，展开写本机已�
   await flush();
   const head = page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注'))[0];
   assert.ok(head && head.textContent.includes('300'), '插件后台用量按插件名列在本人的应用里');
+});
+
+test('走模型服务没带 Key 的写成「未署名」：人物的应用一节与应用那一栏点开都有一句说明，算进「我」', async t => {
+  const nobody = { ...friendBucket('', DAY + 1000, 300), app: 'coda' };
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)]),
+    ...meteredOf(X, { author: A, sourceId: 'x', buckets: [nobody] })]);
+  const NOTE = '走模型服务时没带 Coda 给的 Key';
+  assert.equal(page.all(n => n.attrs?.class === 'amt num')[0].textContent, '1,300');
+  rowButton(page, 0).click();
+  assert.ok(page.text().includes('未署名') && !page.text().includes(NOTE));
+  page.all(n => n.attrs?.class === 'bar-head' && n.textContent.startsWith('未署名'))[0].click();
+  assert.ok(page.text().includes(NOTE));
+  page.button('重置').click();
+  page.button('按应用').click();
+  assert.ok(!page.text().includes(NOTE));
+  drill(page, '未署名');
+  assert.ok(page.text().includes(NOTE));
+  assert.ok(!page.all(n => n.attrs?.class === 'truncate' && n.textContent === 'coda').length);
+});
+
+test('没报用量：跟着正在看的范围写一句，最多两个应用名；一行什么都没报就写「没报用量」，报了一部分的照常写数字；型号明细写几个没报', async t => {
+  const turn = (agent, input, turns, reportedTurns, over) => row({ agent, asked: 'opus', input, turns, reportedTurns, ...over });
+  const mine = [turn('claude', 1000, 12, 11), turn('pi', 0, 2, 0, { asked: 'gpt-5' }), turn('kimi', 0, 1, 0, { asked: 'gpt-5' })];
+  const entries = [stateOf(X, { author: A, friends: [B, C] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mine }),
+    mirrorToday(X, B, 'phone', [turn('pi', 0, 3, 0)]), mirrorToday(X, C, 'tab', [turn('pi', 50, 1, 1)])];
+  const { page } = await open(t, entries);
+  const said = () => texts(page, 'unpriced');
+  assert.deepEqual(said(), ['有 7 个回合没报用量，实际用得更多（pi 5、claude 1…）']);
+  const cells = () => rowsOf(page).map(r => ['amt num', 'sub num'].map(cls => page.all(n => n.attrs?.class === cls, r)[0].textContent));
+  assert.deepEqual(cells(), [['1,000', '≈ $1.00 · 15 回合'], ['50', '≈ $0.05 · 1 回合'], ['没报用量', '3 回合']]);
+  page.button('$').click();
+  assert.deepEqual(cells()[2], ['没报用量', '3 回合']);
+  page.button('回合').click();
+  assert.deepEqual(cells().find(([amt]) => amt === '3'), ['3', '没报用量']);
+  page.button('Token').click();
+  const local = heads(page).map(head => head.textContent);
+  assert.deepEqual(local, ['opus1.00K · $1.00', 'gpt-5没报用量']);
+  heads(page)[1].click();
+  assert.deepEqual(facts(page), ['3 回合（3 个没报用量）']);
+  assert.deepEqual(sections(page).Agent, ['pi没报用量 · 2 回合', 'kimi没报用量 · 1 回合']);
+  assert.equal(page.all(n => n.attrs?.class === 'legend').length, 0, '不写四个 0');
+  heads(page)[1].click();
+  rowButton(page, 0).click();
+  assert.deepEqual(said(), ['有 4 个回合没报用量，实际用得更多（pi 2、claude 1…）']);
+  drill(page, 'opus');
+  assert.deepEqual(said(), ['有 1 个回合没报用量，实际用得更多（claude 1）']);
+  assert.deepEqual(facts(page), ['≈ $1.00 · 12 回合（1 个没报用量） · 占 100.0%']);
+  page.button('重置').click();
+  rowButton(page, 1).click();
+  assert.deepEqual(said(), [], '都报了就不写');
+  page.button('重置').click();
+  rowButton(page, 2).click();
+  drill(page, 'opus');
+  assert.ok(!/(^|[^\d,.])0(?![\d.,:])/.test(rowsOf(page).map(r => page.all(n => n.attrs?.class === 'cells', r)[0].textContent).join('|')) && !page.text().includes('$0'), page.text());
+});
+
+test('借用拆开以后不编出「没报」：借来的回合都报过，没报的留在原来的 Agent 那一行', async t => {
+  const own = [{ ...bucket(DAY + 1000, 500), turns: 3, reportedTurns: 2 }];
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: own }), lendingOfX()]);
+  page.button('重置').click();
+  heads(page)[0].click();
+  const agents = sections(page).Agent;
+  assert.ok(agents[0].endsWith('没报用量 · 1 回合') && !agents[1].includes('没报'), agents.join('|'));
+  const all = await open(t, [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [{ ...own[0], reportedTurns: 3 }] }), lendingOfX()]);
+  all.page.button('重置').click();
+  heads(all.page)[0].click();
+  assert.ok(!all.page.text().includes('没报'), all.page.text());
+});
+
+test('好友用了我的模型：首页和「我」那一页单独一节，一位好友一行、点开分型号；时间段里没有就不画；别处的数都不变', async t => {
+  const base = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), mirrorToday(X, B, 'phone', [bucket(DAY + 3000, 50)])];
+  const used = [...friendUseOf(X, { author: A, sourceId: 'x', buckets: [friendBucket(B, DAY + 1000, 2000), friendBucket(GOLD, DAY + 1000, 500, { asked: 'gpt‮-5' })] }),
+    ...friendUseOf(Y, { author: A, sourceId: 'y', buckets: [friendBucket(B, DAY + 1000, 1000), friendBucket(B, DAY + 1000, 10, { asked: 'ghost' })] })];
+  const plain = await open(t, base), before = plain.page.text();
+  assert.ok(!before.includes('好友用了我的模型'));
+  const { page } = await open(t, [...base, ...used]);
+  const part = () => page.all(n => n.tag === 'section' && n.textContent.startsWith('好友用了我的模型'))[0];
+  assert.equal(page.text().replace(part().textContent, ''), before);
+  assert.equal(part().children[0].textContent, '好友用了我的模型不算进排名');
+  const names = identityTitles([A, B, GOLD]), lines = () => page.all(n => n.attrs?.class === 'bar-head', part());
+  assert.deepEqual(lines().map(line => line.textContent), [`${names.get(B)}3.01K · ≈ $3.00 · 10 未计价`, `${names.get(GOLD)}500 · ≈ $0.50`]);
+  lines()[0].click();
+  assert.deepEqual(page.all(n => n.tag === 'ul' && n.attrs.class === 'items app-models', part())[0].children.map(li => li.textContent), ['gpt-53.00K · ≈ $3.00', 'ghost10 · 未计价']);
+  page.button('按模型').click();
+  assert.equal(part(), undefined, '首页只在按成员看时');
+  page.button('按成员').click();
+  assert.ok(part());
+  rowButton(page, 0).click();
+  assert.equal(page.all(n => n.attrs?.class === 'bar-head', part()).length, 2, '「我」那一页也有');
+  rowButton(page, 0).click();
+  assert.equal(part(), undefined, '再往下钻就没有');
+  page.button('重置').click();
+  rowButton(page, 1).click();
+  assert.equal(part(), undefined, '好友那一页没有');
+  page.button('重置').click();
+  preset(page, '昨天');
+  assert.equal(part(), undefined);
+  // 榜上只有我时页面一打开就在「我」那一页。
+  const alone = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...used]);
+  assert.ok(alone.page.text().includes('好友用了我的模型'), alone.page.text());
 });
 
 // ——— 好友发来的直接对端（借自谁）———

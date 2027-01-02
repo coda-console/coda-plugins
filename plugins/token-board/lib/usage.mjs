@@ -109,6 +109,8 @@ export const ownBuckets = (buckets, identity) => buckets.filter(bucket => !bucke
 // ——— 本机记账（提供方视角，只在本机目录里，不发布） ———
 
 const identityOf = row => Object.fromEntries([['i', row.api], ['a', row.asked], ['s', row.served], ['u', row.same], ['m', row.model]].filter(([, value]) => value != null));
+// 一项归哪个应用或 Agent；好友用本机模型服务的两样都没有。
+const laneOf = ({ app, agent }) => (app ? { app } : agent ? { agent } : {});
 const laneKey = item => JSON.stringify([item.app ?? null, item.agent ?? null]);
 const itemKey = item => JSON.stringify([item.app ?? null, item.agent ?? null, item.model]);
 const sumSlots = slots => [...slots.values()].reduce((sum, counts) => add(sum, counts), zero());
@@ -122,7 +124,7 @@ function foldItems(items, keep) {
     if (!rest.length) continue;
     const slots = new Map();
     for (const item of rest) for (const [at, counts] of item.slots) slots.set(at, add(slots.get(at) ?? zero(), counts));
-    out.push({ ...(rest[0].app == null ? { agent: rest[0].agent } : { app: rest[0].app }), model: { m: 'other' }, slots });
+    out.push({ ...laneOf(rest[0]), model: { m: 'other' }, slots });
   }
   return out;
 }
@@ -135,6 +137,7 @@ const meteredBody = (provider, day, person, items) => ({ v: 1, provider, day, pe
  * `{ v: 1, provider, day, person, items: [{ app | agent, model: { i, a, s, u, m }, slots: [[槽起点, input, output, cacheRead, cacheWrite, turns, reportedTurns]] }] }`：
  * `buckets` 是 Agent 轮次桶里的访客行（person 非空、不是机主）与插件自报桶（带 `app`），`person` 为 null 是机主名下（插件自报桶的 person 为空或是机主）；
  * 插件自报的项带 `app`，Agent 轮次的项带 `agent`；型号身份的 `i` 是 serviceKey（同回执，好和回执对账）；槽是 30 分钟。超过 maxBytes 先把每项折成整日一槽（槽起点是 UTC 零点），再按（app 或 Agent）逐级只留 8、2、1、0 个型号、其余并成 `{ m: 'other' }`，总量不变；仍放不下就抛错。
+ * 好友用本机模型服务的桶（`scope: 'friend'`，写成 `friend-use` 记录）也这样打包：`person` 是那位好友，项里没有 `app` 也没有 `agent`。
  * 返回按日、人排好的 `[{ day, person, body }]`。
  */
 export function buildMeteredBodies(buckets, { provider, owner = null, maxBytes = MAX_BODY_BYTES } = {}) {
@@ -142,7 +145,7 @@ export function buildMeteredBodies(buckets, { provider, owner = null, maxBytes =
   for (const bucket of buckets ?? []) {
     if (!bucket || isEmpty(bucket) || !Number.isSafeInteger(bucket.start)) continue;
     const person = !bucket.person || bucket.person === owner ? null : bucket.person, day = utcDate(bucket.start), row = rowOf(bucket);
-    const item = { ...(bucket.app ? { app: bucket.app } : { agent: bucket.agent }), model: identityOf({ ...row, api: serviceKey(bucket.service) }) }, group = JSON.stringify([day, person]);
+    const item = { ...laneOf(bucket), model: identityOf({ ...row, api: serviceKey(bucket.service) }) }, group = JSON.stringify([day, person]);
     if (!groups.has(group)) groups.set(group, { day, person, items: new Map() });
     const items = groups.get(group).items, key = itemKey(item);
     if (!items.has(key)) items.set(key, { ...item, slots: new Map() });
@@ -188,6 +191,8 @@ export function settleTurns(rows, onMove) {
   return copies.filter(row => !isEmpty(row));
 }
 
+/** 没报用量的回合数：用了多少不知道，不是 0。不带 `reportedTurns` 的（借用、旧数据）看不出来，算没有。 */
+export const unreported = ({ turns, reportedTurns = turns }) => turns - reportedTurns;
 const isEmpty = b => FIELDS.every(field => !(b[field] > 0));
 export const utcDate = at => { const d = new Date(at); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; };
 const add = (to, from) => { for (const field of FIELDS) to[field] = (to[field] ?? 0) + (from[field] ?? 0); return to; };
@@ -349,7 +354,8 @@ const ARCHIVE_ID = /^([^\s/]{1,100})\/(\d{4})-(\d{2})(?:-(1|2|w[1-5]))?$/;
 export const SOURCE_ID = /^[^\s/]{1,100}$/;
 const validRow = row => Array.isArray(row) && row.length === FIELDS.length && row.every(value => Number.isSafeInteger(value) && value >= 0);
 const API_KIND = /^[a-z][a-z0-9-]{0,63}$/;
-const countsOf = row => Object.fromEntries(FIELDS.map((field, i) => [field, row[i]]));
+// 报过用量的不会比回合还多：外来记录写多了的按回合数算，不拿去抵别的行没报的。
+const countsOf = row => { const counts = Object.fromEntries(FIELDS.map((field, i) => [field, row[i]])); return { ...counts, reportedTurns: Math.min(counts.reportedTurns, counts.turns) }; };
 // asked、served、旧标签是身份：记录两端原样保存、按字符串完全相等比较，边界上只验类型与长度（同后端：1–200 字、不含 NUL）；清洗留给渲染层。
 export const validName = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 200 && !value.includes('\0');
 // v3 的一行 `{ a, s, u, i, m, n }`：旧标签 m 单独成立，否则 a、s、i 至少有一个（只带服务的行也合法），`u` 是可选的归并名；任何一项不合格整行丢弃，返回 null。
@@ -524,7 +530,7 @@ export const readResourceUsageRecord = once(record => {
 });
 
 /**
- * 一条本机记账记录（`record: 'metered'`，见 buildMeteredBodies）读回成 `{ provider, day, person, items: [{ app, rows }] }`：Agent 轮次的项 `app` 为 undefined、行带 `agent`；
+ * 一条本机记账记录（`record: 'metered'`，见 buildMeteredBodies）或好友用本机模型服务的记录（`record: 'friend-use'`，项没有 app 与 agent）读回成 `{ provider, day, person, items: [{ app, rows }] }`：Agent 轮次的项 `app` 为 undefined、行带 `agent`；
  * 插件自报的项带 `app`、行的 `agent` 为 null；行同 readResourceUsageRecord 的一行，另带回合。`v`、`provider`、`day`、`person` 不合格整条丢弃（null）；
  * 一项的 app／Agent、型号身份或槽位（空、重复、不是 7 个非负安全整数、没对齐 30 分钟或不在这一天）不合格的丢掉这一项。
  */
@@ -536,7 +542,8 @@ export const readMeteredRecord = once(spec => {
   if (!Number.isSafeInteger(dayStart) || utcDate(dayStart) !== day) return null;
   const items = [];
   for (const item of body.items) {
-    if (!item || typeof item !== 'object' || ('app' in item) === ('agent' in item) || !validName(item.app ?? item.agent)) continue;
+    const lanes = ['app', 'agent'].filter(key => item && typeof item === 'object' && key in item);
+    if (!item || lanes.length !== (spec.record === 'friend-use' ? 0 : 1) || !lanes.every(key => validName(item[key]))) continue;
     const identity = item.model && typeof item.model === 'object' ? wireRead({ ...item.model, n: [0, 0, 0, 0, 0, 0] }, true, { any: true }) : null;
     const slots = item.slots;
     if (!identity || !Array.isArray(slots) || !slots.length || new Set(slots.map(slot => slot?.[0])).size !== slots.length
@@ -720,10 +727,10 @@ function distribute(target, rows, moves, from, to, emit) {
         const row = settled(raw), left = cells.get(usageKey(row));
         if (!left) continue;
         const part = { ...left, start: slot.start };
-        for (const field of FIELDS) {
-          part[field] = Math.min(row[field], left[field]);
-          left[field] -= part[field];
-        }
+        const silent = Math.min(unreported(row), unreported(left));
+        for (const field of FIELDS) part[field] = Math.min(row[field], left[field]);
+        part.reportedTurns = Math.min(part.turns - silent, left.reportedTurns);   // 分项各自截断会让报了的比回合多：先对没报的
+        for (const field of FIELDS) left[field] -= part[field];
         emit(part);
       }
     }

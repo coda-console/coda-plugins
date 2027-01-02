@@ -22,6 +22,8 @@
 //   - A thread not seen before starts from `total - last`, the count before its first response in this process.
 //   - Codex replays the thread's count when it is resumed (a session loaded, or moved to another model service): that notification is
 //     of the turn before, one this process saw no `turn/started` of, so it sets what was seen and counts nothing.
+//   - A session that moves to another model provider goes on in a fork of its thread (threads.mjs), whose count may go on from the
+//     thread's or begin again: what was seen of the one says nothing of the other, which starts as a thread not seen before.
 //   - `total` falls when Codex resets the count as the context fills: what can be confirmed then is that response's own `last`,
 //     never a negative increase.
 // What is counted and not told yet is told as the turn goes too (`unsaid`, toldAsItGoes, live-usage.mjs), as an answer would tell it now; what
@@ -77,6 +79,12 @@ export class SessionUsage {
       increase = Object.fromEntries(FIELDS.map(field => [field, increase[field] - part[field]]));
     }
     this.add(this.spent, threadId, increase, at);
+  }
+  // The thread is another from here on. The responses whose count had not come are counted by what they said: no count of the
+  // thread to come has them in its increase.
+  moved(threadId) {
+    for (const { at, value } of this.early.get(threadId)?.values() ?? []) this.add(this.spent, threadId, value, at);
+    this.early.delete(threadId); this.seen.delete(threadId);
   }
   add(to, threadId, value, at) {
     if (none(value)) return;
@@ -162,6 +170,8 @@ export function codexUsage({ now = Date.now } = {}) {
       if (each) for (const kept of new Set([...each.starts, each.first, ...each.last.values()])) if (kept) safely(() => of(rootThreadId).notice(kept.notification, kept.at));
       if (each) usages.changed?.(rootThreadId);
     },
+    // The session goes on in another thread of Codex's.
+    moved: sessionId => safely(() => of(sessionId).moved(sessionId)),
     // A prompt of the session begins: its state is what the usage told as the process ends (`ended`) is named by.
     began(sessionState) { states.set(sessionState.sessionId, sessionState); },
     // The usage a prompt of the session answers with. Its own model as it is told: the service and model asked of it when this prompt was
