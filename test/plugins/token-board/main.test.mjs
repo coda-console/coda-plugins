@@ -3136,6 +3136,7 @@ async function visit(host, name, { input = {}, caller = {} } = {}) {
   return seen;
 }
 const comes = async done => { for (let i = 0; i < 300 && !done(); i++) await new Promise(resolve => realSetTimeout(resolve, 10)); assert.ok(done(), '没等到'); };
+const READY = { type: 'ready' };
 const visitor = author => ({ friend: { author, machine: 'key', bindingAuthor: author ?? FRIEND, channel: 'node:n1', scope: 's' } });
 
 test('好友来看实时用量：作者为空（证书过期）、不在好友名单里的都是 403；名单里的看得到，不再是好友了就断', async t => {
@@ -3206,13 +3207,13 @@ for (const [what, text] of [['能解析、内容不对', null], ['解析不了',
     await host.friendsChanged(); await host.debounced();
     await new Promise(resolve => realSetTimeout(resolve, 250));
   }
-  assert.deepEqual([leaked, seen.frames, seen.ended, host.liveOpen], [[], [], false, 1]);
+  assert.deepEqual([leaked, seen.frames, seen.ended, host.liveOpen], [[], [READY], false, 1]);
   assert.equal(said.filter(line => line.includes('补算')).length, 1, said.join('\n'));
   assert.deepEqual(today(), before);
   rmSync(file);
   await host.friendsChanged(); await host.debounced();
-  await comes(() => seen.frames.length);
-  assert.deepEqual(seen.frames[0].running, { opus: 1 });
+  await comes(() => seen.frames.length > 1);
+  assert.deepEqual(seen.frames[1].running, { opus: 1 });
   seen.leave();
 });
 
@@ -3233,6 +3234,54 @@ test('实时里先冒出来的新型号：价格记录补写一次，不等下�
   await comes(() => !host.liveOpen);
 });
 
+test('本机第一份实时不等同型号映射现查：查询挂着不回也照样算，用的是目录那边最近查到的名字', async t => {
+  freeze(t);
+  const row = { ...viaMagpie(startOfBucket(now), 'group/ds-flash'), person: AUTHOR, served: null, model: null };
+  const host = fake({ state: mkdir(t), usage: [row] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [row], sessions: [] };
+  host.sameNames = { 'group/ds-flash': 'first-name' };
+  activate(host.coda);
+  await host.boot();
+  host.sameNames = { 'group/ds-flash': 'deepseek-v4.1-flash' };
+  await host.curve();   // 每分钟重算曲线时又查了一次
+  const { query } = host.coda, asked = [];
+  host.coda.query = (ref, ...rest) => (ref.kind === SAME ? (asked.push(ref), new Promise(() => {})) : query(ref, ...rest));
+  const seen = await visit(host, 'live');
+  await comes(() => seen.frames.length > 1);
+  assert.deepEqual(seen.frames.map(frame => frame.type), ['source', 'ready']);
+  const { sourceId, body } = seen.frames[0];
+  assert.deepEqual(readTodayRecord({ id: sourceId, body }).slots.flatMap(slot => slot.rows.map(modelName)), ['deepseek-v4.1-flash']);
+  assert.deepEqual(asked, []);
+  seen.leave();
+});
+
+test('目录那边还没查过映射、第一份实时就有要套映射的行：查询挂着也先发，按请求的型号名；查到了换成映射的名字，总数不变，只查一次', async t => {
+  freeze(t);
+  const plain = { ...bucket(startOfBucket(now)), person: AUTHOR }, row = { ...viaMagpie(startOfBucket(now), 'group/ds-flash'), person: AUTHOR, served: null, model: null };
+  const host = fake({ state: mkdir(t), usage: [plain] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [plain, row], sessions: [] };
+  host.sameNames = { 'group/ds-flash': 'deepseek-v4.1-flash' };
+  activate(host.coda);
+  await host.boot();
+  await host.curve();
+  assert.equal(host.sameReads, 0, '目录里没有要套映射的行');
+  let answer;
+  const { query } = host.coda, held = new Promise(resolve => { answer = resolve; });
+  host.coda.query = async (ref, ...rest) => { if (ref.kind === SAME) await held; return query(ref, ...rest); };
+  const seen = await visit(host, 'live'), mapped = ({ sourceId, body }) => readTodayRecord({ id: sourceId, body }).slots.flatMap(slot => slot.rows.map(modelName)).sort();
+  await comes(() => seen.frames.length > 1);
+  assert.deepEqual(seen.frames.map(frame => frame.type), ['source', 'ready'], '等了映射查询');
+  assert.deepEqual(mapped(seen.frames[0]), ['group/ds-flash', 'opus']);
+  const total = shownTotal(seen);
+  answer();
+  await comes(() => seen.frames.length > 2);
+  assert.deepEqual(mapped(applyFrame(seen.frames[0], seen.frames[2])), ['deepseek-v4.1-flash', 'opus']);
+  assert.deepEqual([shownTotal(seen), host.sameReads], [total, 1]);
+  seen.leave();
+});
+
 test('老后端没有实时流：页面开着也不报错，目录里的记录照常', async t => {
   freeze(t);
   const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });
@@ -3241,14 +3290,14 @@ test('老后端没有实时流：页面开着也不报错，目录里的记录�
   await host.boot();
   const seen = await visit(host, 'live');
   await host.curve();
-  assert.deepEqual([seen.status, seen.frames, seen.ended, host.status().lastError], [200, [], false, null]);
+  assert.deepEqual([seen.status, seen.frames, seen.ended, host.status().lastError], [200, [READY], false, null]);
   seen.leave();
 });
 
 // 看的人此刻手里各份来源加起来的总 Token。
 function shownTotal({ frames }) {
   const sources = new Map();
-  for (const frame of frames) if (frame.type === 'gone') sources.delete(sourceKey(frame)); else sources.set(sourceKey(frame), applyFrame(sources.get(sourceKey(frame)), frame));
+  for (const frame of frames) if (frame.type === 'gone') sources.delete(sourceKey(frame)); else if (frame.type === 'source') sources.set(sourceKey(frame), applyFrame(sources.get(sourceKey(frame)), frame));
   return [...sources.values()].reduce((sum, { sourceId, body }) => sum + slotsTotal({ id: sourceId, body }), 0);
 }
 // 机主带 person 的一行（116 个 Token）在后端实时流里；`say(n)` 是一个会话又用了 n 个、还没入账。
@@ -3269,7 +3318,7 @@ test('看着榜单时好友网关变成还没就绪（插件重启、好友插�
   const both = async total => {
     await comes(() => shownTotal(mine) === total && shownTotal(theirs) === total).catch(() => {});
     assert.deepEqual([shownTotal(mine), shownTotal(theirs)], [total, total], '[自己页面, 好友] 看到的总数');
-    assert.ok([mine, theirs].every(seen => seen.frames.every(frame => frame.type === 'source')), '中途撤走过');
+    assert.ok([mine, theirs].every(seen => seen.frames.every(frame => frame.type !== 'gone')), '中途撤走过');
   };
   await both(116);
   host.listError = gone('service_unavailable');
@@ -3301,10 +3350,10 @@ test('刚启动时好友网关就还没就绪：还不知道机主是谁，不�
   await host.boot();
   const seen = await visit(host, 'live');
   await new Promise(resolve => realSetTimeout(resolve, 500));
-  assert.deepEqual([seen.frames, host.liveOpen], [[], 0]);
+  assert.deepEqual([seen.frames, host.liveOpen], [[READY], 0]);
   host.listError = null;
   await host.sync();
   await comes(() => shownTotal(seen) === 116);
-  assert.equal(seen.frames[0].author, AUTHOR);
+  assert.equal(seen.frames[1].author, AUTHOR);
   seen.leave();
 });

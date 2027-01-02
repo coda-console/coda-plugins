@@ -14,10 +14,10 @@ const cell = (input, over = {}) => ({ start: slotNow(), person: '', agent: 'clau
 const session = (key, over = {}) => ({ key, person: '', agent: 'claude', model: 'opus', running: true, said: null, ...over });
 const said = input => ({ at: Date.now(), usage: { asked: 'opus', inputTokens: input } });
 
-// 一台机器：board 只给 LiveHub 要的那几样；`backend.send` 往它后端的 `live` 里写帧。`open` 是它此刻开着的上游连接。
+// 一台机器：board 只给 LiveHub 要的那几样；`backend.send` 往它后端的 `live` 里写帧。`open` 是它此刻开着的上游连接；`gate(拨谁)` 让这次拨号等着。
 function machine(id, author, world, { friends = [], backend = true } = {}) {
   const open = new Set(), feeds = new Set(), prices = [];
-  const one = { id, author, open, prices, dialed: [], lists: 0, snapshot: { buckets: [], sessions: [] }, failing: false,
+  const one = { id, author, open, prices, dialed: [], lists: 0, gate: null, snapshot: { buckets: [], sessions: [] }, failing: false,
     send(frame) { for (const feed of feeds) feed(frame); } };
   const board = one.board = { identified: true, person: author, currentAuthor: author, sourceId: id, friends, mirror: new Map(),
     liveLabels: async () => ({ same: [], recovery: null }), labelled: rows => rows, priceModels: names => prices.push(...names) };
@@ -27,6 +27,7 @@ function machine(id, author, world, { friends = [], backend = true } = {}) {
     get: async () => ({ status: { friends: [...world.values()].filter(other => other.author !== author).map(other => ({ node: `node:${other.id}`, scope: 's', author: other.author, machine: `key-${other.id}` })) } }),
     async openStream(ref, name, { suffix, search, signal }) {
       one.dialed.push(suffix ?? `${ref.id}${search ?? ''}`);
+      await one.gate?.(suffix ?? ref.id);
       if (one.failing) throw Object.assign(new Error('offline'), { code: 'unavailable' });
       const gone = new AbortController();
       let response;
@@ -61,10 +62,11 @@ function watch(t, one, scope = 'all') {
   const total = () => [...sources.values()].flatMap(source => Object.values(source.body.slots)).flatMap(agents => Object.values(agents).flat()).reduce((sum, row) => sum + row.n[0], 0);
   (async () => { for await (const frame of readFrames(one.hub.serve(scope, ctrl.signal).body)) {
     frames.push(frame); times.push(Date.now());
-    if (frame.type === 'gone') sources.delete(sourceKey(frame)); else sources.set(sourceKey(frame), applyFrame(sources.get(sourceKey(frame)), frame));
+    if (frame.type === 'gone') sources.delete(sourceKey(frame)); else if (frame.type === 'source') sources.set(sourceKey(frame), applyFrame(sources.get(sourceKey(frame)), frame));
   } })().catch(() => {});
   t.after(() => ctrl.abort());
-  return { sources, frames, times, total, leave: () => ctrl.abort(), of: (author, id) => sources.get(JSON.stringify([author, id])) };
+  const ready = () => frames.findIndex(frame => frame.type === 'ready');
+  return { sources, frames, times, total, ready, leave: () => ctrl.abort(), of: (author, id) => sources.get(JSON.stringify([author, id])) };
 }
 const befriend = (one, other) => { one.board.friends.push(other.author); one.board.mirror.set(`${other.author}\0${TODAY}`, [{ author: other.author, id: other.id, body: { live: { id: `state-${other.id}`, machine: `key-${other.id}` } } }]); };
 function setup(t) {
@@ -77,6 +79,78 @@ const connections = (...machines) => machines.map(({ open }) => open.size);
 
 // 各用例各有一套机器，同时跑。
 describe('连接', { concurrency: true }, () => {
+test('第一份到了就发，不等发送间隔；各处都给过了发一次 ready，排在它们后面', async t => {
+  const { a, b, f } = setup(t), began = Date.now();
+  for (const [one, input] of [[a, 100], [b, 200], [f, 3000]]) one.snapshot = { buckets: [cell(input)], sessions: [] };
+  a.gate = async who => { if (who !== 'local') await wait(who.startsWith('/') ? 120 : 60); };   // 本机的先到，自己另一台和好友的晚一点
+  const view = watch(t, a);
+  await until(() => view.sources.size === 3);
+  const late = view.frames.flatMap((frame, i) => (frame.type === 'source' ? [`${frame.sourceId} ${view.times[i] - began}`] : []));
+  assert.ok(Date.now() - began < 600, `三处来源到得太晚（毫秒）：${late.join('、')}`);
+  await until(() => view.ready() >= 0, '没有 ready');
+  assert.deepEqual(view.frames.map(frame => frame.sourceId ?? frame.type), ['a', 'b', 'f', 'ready']);
+  assert.ok(view.times.at(-1) - began < 600, `ready 等了 ${view.times.at(-1) - began} 毫秒`);
+  a.send({ type: 'session', at: Date.now(), ...session(1, { said: said(10) }) });
+  await until(() => view.total() === 3310);
+  assert.equal(view.frames.filter(frame => frame.type === 'ready').length, 1);
+});
+
+test('几台同时互相看着：都收到 ready，不互相等', async t => {
+  const { a, b, f } = setup(t);
+  const views = [a, b, f].map(one => watch(t, one)), began = Date.now();
+  await until(() => views.every(view => view.ready() >= 0), '互相等死了');
+  assert.ok(Date.now() - began < 900);
+  assert.deepEqual(views.map(view => view.frames.slice(0, view.ready()).map(frame => frame.sourceId).sort()), [['a', 'b', 'f'], ['a', 'b', 'f'], ['a', 'b', 'f']]);
+});
+
+for (const [what, break_, expected] of [
+  ['自己这台的后端没有 live', ({ world }) => { Object.assign(world.get('a'), { gate: async who => { if (who === 'local') throw new Error('没有 live'); } }); }, ['b', 'f']],
+  ['自己另一台连不上', ({ a }) => { a.gate = async who => { if (who.startsWith('state-b')) throw new Error('offline'); }; }, ['a', 'f']],
+  ['好友回 403', ({ f }) => { f.board.friends.length = 0; }, ['a', 'b']],
+  ['读不到标签', ({ a }) => { a.board.liveLabels = async () => { throw new Error('读不到标签'); }; }, ['b', 'f']],
+  ['算不出来', ({ a }) => { a.board.labelled = () => { throw new Error('算不出来'); }; }, ['b', 'f']],
+  ['还不知道机主是谁', ({ a }) => { a.board.identified = false; }, []],
+]) test(`${what}：别处的照发，照样有 ready`, async t => {
+  const all = setup(t), { a, b, f } = all;
+  for (const one of [a, b, f]) one.snapshot = { buckets: [cell(1)], sessions: [] };
+  break_(all);
+  const view = watch(t, a), began = Date.now();
+  await until(() => view.ready() >= 0, '没有 ready');
+  assert.ok(Date.now() - began < 900);
+  assert.deepEqual(view.frames.slice(0, view.ready()).map(frame => frame.sourceId).sort(), expected);
+});
+
+test('有一处拨号一直挂着：别处的照发，没有 ready，发过的来源再变仍至少隔 1 秒；它到了不等间隔，随后是 ready', async t => {
+  const { a, b } = setup(t);
+  let open;
+  const held = new Promise(resolve => { open = resolve; });
+  a.gate = who => (who.startsWith('state-b') ? held : undefined);
+  a.snapshot = { buckets: [cell(100)], sessions: [session(1)] };
+  b.snapshot = { buckets: [cell(200)], sessions: [] };
+  const view = watch(t, a), own = () => view.times.filter((at, i) => view.frames[i].sourceId === 'a');
+  await until(() => view.of(A, 'a') && view.of(B, 'f'));
+  for (let n = 1; own().length < 3; n++) { a.send({ type: 'session', at: Date.now(), ...session(1, { said: said(n) }) }); await wait(100); }
+  const gaps = own().slice(1).map((at, i) => at - own()[i]);
+  assert.ok(gaps.every(gap => gap >= 950), `两次隔了 ${gaps} 毫秒`);
+  assert.equal(view.ready(), -1);
+  const began = Date.now();
+  open();
+  await until(() => view.ready() >= 0);
+  assert.ok(Date.now() - began < 500, '又等了发送间隔');
+  assert.deepEqual(view.frames.slice(-2).map(frame => frame.sourceId ?? frame.type), ['b', 'ready']);
+});
+
+test('后来的人要看的更多：还没按他排好该接哪些，不算齐', async t => {
+  const { a, b } = setup(t), first = watch(t, a, 'machine');
+  await until(() => first.ready() >= 0);
+  assert.deepEqual([...first.sources.values()].map(source => source.sourceId), ['a']);
+  const view = watch(t, a);
+  await until(() => view.ready() >= 0);
+  assert.deepEqual(view.frames.map(frame => frame.sourceId ?? frame.type).slice(0, 4).sort(), ['a', 'b', 'f', 'ready']);
+  assert.equal(view.ready(), 3);
+  assert.equal(b.hub.viewers.size, 1);
+});
+
 test('没人看时不接、不查；有人看时接上本机、自己别的机器和好友；最后一个人走了，各处的连接都回到 0', async t => {
   const { a, b, f } = setup(t);
   a.snapshot = { buckets: [cell(100)], sessions: [session(1, { said: said(10) })] };
