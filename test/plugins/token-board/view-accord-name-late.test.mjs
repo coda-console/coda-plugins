@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { flush, openPage } from './dom.mjs';
-import { DAY, NOW, X, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
+import { DAY, NOW, X, Y, bucket, mirrorToday, stateOf, usageOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
 const key28 = tail => `ed25519:24005142202c7fffffffffffffffffffffffffffffffffffffffffff${tail}`;
@@ -15,7 +15,8 @@ const styled = (page, node) => page.all(n => n.attrs['data-accord-style'] !== un
 test('the board and the trend tip are drawn as plain text first, then upgraded in place once accord-name.js has loaded', async t => {
   mock.timers.enable({ apis: ['Date'], now: NOW });
   t.after(() => mock.timers.reset());
-  const entries = [stateOf(X, { author: GOLD, friends: [SILVER] }), ...usageOf(X, { author: GOLD, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }), mirrorToday(X, SILVER, 's', [bucket(DAY + 2000, 50)])];
+  // 状态记录是另一台的：这台没有实时流可开，watch 给完就画，不等。
+  const entries = [stateOf(Y, { author: GOLD, friends: [SILVER] }), ...usageOf(X, { author: GOLD, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }), mirrorToday(X, SILVER, 's', [bucket(DAY + 2000, 50)])];
   const coda = {
     machine: X, machines: [X], getState: () => ({}), on() {}, header: async () => {}, open: async () => {},
     // 记录一条条同步给完，watch 马上完成：第一屏在标准库的文件加载完成之前就画出来。

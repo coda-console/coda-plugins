@@ -185,6 +185,7 @@ class Board {
     this.mirrorCut = new Set();        // 镜像里 coda/resource-usage 被截断、沿用着旧快照的作者
     this.receiptSeq = null;      // 最近一次看到的提供机状态里的 receiptSeq：变了才重读回执
     this.usedNames = new Set();  // 价格记录算过的型号名
+    this.same = null;            // 最近一次 querySameNames 的结果，给实时用；还没查过是 null
     this.live = new LiveHub(coda, KIND, this);
     this.pluginNames = {};       // 本机已安装插件的 `{ [插件 ID]: 显示名 }`，给页面把回执里的 app 换成名字
   }
@@ -363,8 +364,9 @@ class Board {
   get person() { return this.gatewayAvailable ? this.currentAuthor : this.owner; }
   // 网关还没就绪时 person 读出来是空的，照它算会把机主自己的行当成访客。
   get identified() { return this.ready && this.gatewayAvailable !== null && !this.gatewayUnready; }
+  // 映射用最近查到的那一份，没有才查：现查要等 Magpie 起进程，第一份实时会晚一秒。重算曲线每分钟在查，实时和目录用的就是同一份。
   async liveLabels(rows) {
-    const same = await this.sameLoader()(rows);
+    const same = this.same ?? await this.sameLoader()(rows);
     await this.confirmed(rows, same.flatMap(([, services]) => services));
     return { same, recovery: readRecovery(this.dir) };
   }
@@ -592,7 +594,7 @@ class Board {
     return buckets => (!needsSame(buckets) ? Promise.resolve([]) : (pending ??= this.querySameNames()));
   }
   async querySameNames() {
-    return Promise.all(SAME.map(async kind => {
+    return this.same = await Promise.all(SAME.map(async kind => {
       try {
         const entry = (await this.coda.list(kind, { scope: 'local' }))?.[0];
         const { names, services, normalized } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
