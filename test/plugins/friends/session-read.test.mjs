@@ -734,6 +734,9 @@ test('v2 读（接收网关 C）：只收本机客户端；按签发人根身份
     await rejects(t.sessions.outgoing('me', new Request(`http://friends.local/history?${v2Query()}`, { method: 'POST', body: 'x' }), client), 'method_not_allowed');
     await rejects(t.sessions.outgoing('me', get(`/secrets?${v2Query()}`), client), 'not_found');
     assert.equal(opened.length, 1);
+    const bare = streams(t.coda, answer);
+    assert.equal(await t.sessions.outgoing('me', get(`/history?${v2Query().replace(`share=${GRANT}&`, '')}`), client), answer, '不带 share 也能读');
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(bare[0].options.search)), { holder: HOLDER, kind: THREAD.kind, session: 't-a' });
   } finally { await t.cleanup(); }
 });
 

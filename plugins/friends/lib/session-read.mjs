@@ -297,11 +297,11 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return extra => ({ suffix: url.pathname, search: '?' + new URLSearchParams([...url.searchParams, ...Object.entries(extra)]), signal, headers });
   }
 
-  // v2 读取的定位：授权号、持有机与会话记录（kind 只许 SESSION_TARGET_KINDS 里的两种）。
+  // v2 读取的定位：持有机与会话记录（kind 只许 SESSION_TARGET_KINDS 里的两种）。授权号 share 可省：放不放行由持有机按正本现查，不看它。
   function v2Of(searchParams) {
     const share = searchParams.get('share'), holder = searchParams.get('holder'), kind = searchParams.get('kind'), session = searchParams.get('session');
-    if (!textOk(share) || !textOk(holder) || !targetOk({ kind, id: session }))
-      throw invalid(`v2 读取需要有效的授权号、持有机与会话（kind 只许 ${SESSION_TARGET_KINDS.join('、')}）`);
+    if (!textOk(holder) || !targetOk({ kind, id: session }))
+      throw invalid(`v2 读取需要有效的持有机与会话（kind 只许 ${SESSION_TARGET_KINDS.join('、')}）`);
     return { share, holder, kind, session };
   }
   // 持有机此刻不在（目录里没有它，或它离线）：openStream 的 not_found 是因为它，不是持有机答的。
@@ -374,7 +374,7 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
       throw coda.error('forbidden', '你和对方还不是好友，打不开对方分享的会话', { effects: 'none' });
     }
     const first = channels.find(friend => friend.node === last?.node && friend.machine === last?.machine);
-    const { suffix, ...options } = route({ share, holder, kind, session });
+    const { suffix, ...options } = route({ ...(share ? { share } : {}), holder, kind, session });
     for (const friend of first ? [first, ...channels.filter(one => one !== first)] : channels) {
       const prefix = '/' + [friend.node, friend.scope, SHARE, 'local'].map(encodeURIComponent).join('/');
       try {
