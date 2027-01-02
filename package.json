@@ -17,6 +17,7 @@
     "test:all": "node scripts/ci-tests.mjs --all",
     "build:views": "node scripts/build-views.mjs",
     "watch:views": "node scripts/build-views.mjs --watch",
+    "check:page-writes": "node scripts/page-writes.mjs origin/main",
     "check:views": "node scripts/build-views.mjs --check",
     "preview:view": "node scripts/preview-view.mjs",
     "sync:view-kit": "node scripts/sync-view-kit.mjs"

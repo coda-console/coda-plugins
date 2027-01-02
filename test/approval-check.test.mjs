@@ -61,7 +61,7 @@ test('ordinary plugin changes and a patch or minor release need no approval', t 
 
 test('gates, release scripts and agent instructions are protected, renames included', t => {
   for (const path of ['.coda/workflows/new.bpmn', '.coda/review.md', '.github/workflows/publish.yml', 'scripts/approval-check.mjs', 'scripts/wait-release.mjs',
-    'scripts/check-plugins.mjs', 'scripts/check-versions.mjs', 'scripts/publish-npm.mjs', 'scripts/stage-nocturne.mjs', 'scripts/lib/platform-package.mjs',
+    'scripts/check-plugins.mjs', 'scripts/check-versions.mjs', 'scripts/page-writes.mjs', 'scripts/publish-npm.mjs', 'scripts/stage-nocturne.mjs', 'scripts/lib/platform-package.mjs',
     'scripts/ci-tests.mjs', 'Scripts/Approval-Check.test.mjs', 'test/approval-check.test.mjs', 'test/wait-release.test.mjs', 'test/helpers/git-repo.mjs']) {
     only(t, { [path]: 'changed\n' }, '门禁或发布通道有改动');
   }

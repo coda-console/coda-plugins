@@ -34,6 +34,9 @@ jobs:
       - run: npm ci
       - name: 静态校验插件清单与工作流
         run: node scripts/check-plugins.mjs
+      # PR 上另和目标分支的名单比；发布时没有目标分支，只对照源码。
+      - name: 插件页面不走协议操作的写动作只许减少
+        run: node scripts/page-writes.mjs ${GITHUB_BASE_REF:+"origin/$GITHUB_BASE_REF"}
 
   # 只有改动一两份文件的 PR 才需要检出核对。其他 PR 和发布直接启动分片，都不等 prepare。
   rules:

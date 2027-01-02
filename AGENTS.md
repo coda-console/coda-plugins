@@ -13,5 +13,6 @@
 
 - 插件联动用协议 `events` 和 `coda.on`，发布用 `coda.emit`、流程 `publish-event` 或 `coda event`。不另建持久事件总线。
 - 页面走已有的 `window.coda` 授权桥与 `coda-view://record/…`。业务留在插件，数据按归属存放，不要求宿主增加专用路由、页面桥或主库表列。
+- 页面上会改东西的动作登记成协议操作，用 `coda.call` 调。没走协议的存量冻在 `scripts/page-writes.txt`，只许减少，由 `node scripts/page-writes.mjs origin/<目标分支>` 检查。
 - 本人批准走 `userOnly` 卡或控制面待签链，Agent 不代答。
 - 多仓开发按改动查 `self/.coda/construction-rules.md`，独立检出见 [Coda 开发边界](https://github.com/coda-console/coda-env/blob/main/.coda/construction-rules.md)。扩大骨架先交维护者决定，禁止项不可预批。

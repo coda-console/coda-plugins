@@ -13,6 +13,7 @@
 node scripts/check-versions.mjs origin/main
 npm ci --no-audit --no-fund
 node scripts/check-plugins.mjs
+node scripts/page-writes.mjs origin/main
 node scripts/ci-tests.mjs --changed origin/main</script>
     </scriptTask>
     <sequenceFlow id="to-end" sourceRef="check" targetRef="end" />
