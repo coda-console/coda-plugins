@@ -24,14 +24,16 @@ Object.assign(FakeNode.prototype, {
 
 Object.defineProperty(FakeNode.prototype, 'lastChild', { get() { return this.children.at(-1); } });
 
-// 页面开的记录流由测试来答：`page.streams` 按先后是每次的 `{ url, signal, send(...帧), end(), fail(状态码) }`，没答之前一直等着。
-async function openPage(t, path, coda) {
+// 页面开的记录流：默认都回 404（这台没有实时，页面立刻照目录画）；给了 `live` 就由测试来答，没答之前一直等着。
+// `page.streams` 按先后是每次的 `{ url, signal, send(...帧), end(), fail(状态码) }`。
+async function openPage(t, path, coda, { live = false } = {}) {
   const streams = [], real = globalThis.fetch;
   globalThis.fetch = (url, { signal }) => new Promise((resolve, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason));
     let body;
     const answer = () => { if (!body) resolve(new Response(new ReadableStream({ start: controller => { body = controller; signal.addEventListener('abort', () => { try { controller.error(signal.reason); } catch {} }); } }))); };
-    streams.push({ url, signal, send(...frames) { answer(); for (const frame of frames) body.enqueue(new TextEncoder().encode(frame === null ? '\n' : `${JSON.stringify(frame)}\n`)); }, end() { answer(); body.close(); }, fail: status => resolve(new Response('{}', { status })) });
+    streams.push({ url, signal, send(...frames) { answer(); for (const frame of frames) body.enqueue(new TextEncoder().encode(frame === null ? '\n' : `${JSON.stringify(frame)}\n`)); }, end() { answer(); body.close(); }, fail: status => resolve({ ok: false, status }) });
+    if (!live) streams.at(-1).fail(404);
   });
   const page = { streams };
   // 页面看得见、看不见。一个用例开了几页时，收尾的时候全局的 document 已经不是这一页的，先换回来。

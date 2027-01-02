@@ -1,7 +1,7 @@
 // Token 消耗榜页面：目录聚合视图，读目录里本插件的记录（协议 token-board/usage@1），不给模块发消息，不逐台读；看得见、时间段又包含此刻时另开这台模块的流 `live`，
 // 收到的实时来源换掉目录里同一条当天曲线（lib/merge.mjs 的 withLive），其余照旧。
-// 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完才画第一屏，
-// 之后只在记录变化时重画（合到一帧）。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
+// 不带 machine 的 `coda.watch` 把视图里各台的记录都给了：本机用量、这台的状态、镜像来的好友记录；第一次 watch 给完、实时的第一批也到了（最多等半秒，见 live.mjs）才画第一屏，
+// 之后只在记录变化时重画（合到一帧）。看不见时不画，切回来也等这一批，这段时间屏上一直是离开时那一屏。时间窗按看页面这台设备的当地时间，用 rangeWindow 算；每次打开都从「今天」开始。
 // 榜单与曲线查询 Cube；重画时同一个人、同一个型号沿用同一个节点（dom.mjs），只改变了的文字、只挪换了名次的那几栏。
 // 好友发来的借入汇总带直接对端（借自谁）：好友的型号展开后列出，对端是我的写「借自我」，第三方按统一的展示名；已确认的对端照列，没确认出对端的那部分另写「另有 N 对端未确认」，
 // 不伪造对端；版本较旧、预算省略等没有对端明细的，写明原因，不猜。本机已确认方向、对端没确认的借用（格子的好友为空串）写「借入（对端未确认）」，不当作自用，也不记到任何好友名下。
@@ -62,16 +62,18 @@ const clock = at => { const d = new Date(at); return `${pad(d.getHours())}:${pad
 
 // ——— 读记录 ———
 // 现有的先全部给完（await 到），再画第一屏；之后的变化合到一帧里重画。
+// 轮到这一帧时页面看不见、或正在等实时的第一批，就不画，切回来、等完时会再来一次：App 把页面藏着时动画帧照给，
+// 那时没接着实时，画出来是短的那条，切回来就先看到它；在后台排下的那一帧，也可能切回来才轮到。
 function changed() {
   if (!ready || queued) return;
   queued = true;
-  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; refresh(); });
+  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; if (!document.hidden && !live.waiting) refresh(); });
 }
 Promise.resolve(coda.watch(KIND, ({ type, entry }) => {
   const key = `${entry.owner}\n${entry.id}`;
   if (type === 'DELETED') records.delete(key); else records.set(key, entry);
   changed();
-})).catch(error => { loadError = error?.message ?? String(error); }).then(() => { ready = true; refresh(); });
+})).catch(error => { loadError = error?.message ?? String(error); }).then(() => { ready = true; follow(); changed(); });   // 先开流，changed 就会等它的第一批
 // 昵称的统一样式（曜金、铂银、寒霜尾号）异步接入，到了就把已画的昵称换掉；旧版客户端没有这个模块时照旧显示普通文字。
 let nameStyle = 0;
 loadAccordName(() => { nameStyle++; changed(); });
@@ -84,6 +86,8 @@ setInterval(changed, 60_000);
 // 页面看得见、时间段又包含此刻，才开着自己这台模块的流；别的时候关掉，各台机器与好友也就不再往外发。没有这条流（还没升级）就照目录里的记录画。
 const live = liveSources(changed);
 function follow() {
+  now = Date.now();
+  ({ from, to } = resolveWindow(selection, now));
   const state = !document.hidden && from <= now && now < to ? [...records.values()].find(({ owner, spec }) => owner === coda.machine?.id && spec?.record === 'state') : null;
   live.want(state ? `coda-view://record/${KIND}/${encodeURIComponent(state.id)}/streams/live?scope=all` : null);
 }
@@ -191,8 +195,6 @@ function openPicker() {
 // 仅在目录、时钟或时间窗变化时重新聚合。切换维度和高亮复用本次快照。
 let summary;
 function refresh() {
-  now = Date.now();
-  ({ from, to } = resolveWindow(selection, now));
   follow();
   const all = withLive([...records.values()], now < to ? live.sources : new Map(), now);
   prices = mergePrices(all.filter(entry => entry.spec?.record === 'prices').map(entry => entry.spec));

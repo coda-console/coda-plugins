@@ -18,19 +18,24 @@ const entries = () => [stateOf(X, { author: A, friends: [B, C] }), stateOf(Y, { 
 let flashes = 0;
 FakeNode.prototype.animate = () => { flashes++; };
 
-async function open(t, list = entries()) {
+const READY = { type: 'ready' };
+
+// 默认先答一个没有来源的 `ready`：第一屏是目录里的。`waiting` 时停在等第一批，由用例来答；`hidden` 是 watch 给完时页面看不见；`apis` 是要接管的时钟。
+async function open(t, list = entries(), { waiting = false, hidden = false, apis = ['Date'] } = {}) {
   mock.timers.reset();
-  mock.timers.enable({ apis: ['Date'], now: NOW });
+  mock.timers.enable({ apis, now: NOW });
   t.after(() => mock.timers.reset());
   const first = deferred();
   let tell;
   const coda = { machine: X, machines: [X, Y], getState: () => undefined, on() {}, scroll() {}, toolbar: async () => {}, header: async () => {}, watch(kind, fn) { tell = fn; return first.promise; } };
-  const page = await openPage(t, 'plugins/token-board/view/app.mjs', coda);
+  const page = await openPage(t, 'plugins/token-board/view/app.mjs', coda, { live: true });
   const feed = list => { for (const entry of list) tell({ type: 'ADDED', id: entry.id, entry }); };
   feed(list);
+  if (hidden) page.see(false);
   first.resolve({ dispose() {} });
   await flush();
   const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  if (!waiting && !hidden) { page.streams[0].send(READY); await settle(); }
   return { page, feed, settle, state: list[0], rows: () => page.all(n => /^row( |$)/.test(n.attrs?.class ?? '')).map(n => n.textContent),
     pick(label) { page.all(n => n.attrs['aria-haspopup'] === 'dialog')[0].click(); page.button(label).click(); } };
 }
@@ -122,11 +127,11 @@ test('目录里只有已入账的用量，写得再晚、总数更少也不换�
   await step(20, () => page.streams[0].end());
   await step(25, () => page.see(false));
   await step(30, () => { feed(mine(NOW + 30_000)); page.see(true); });
-  await step(35, () => page.streams[1].send(frame));
+  await step(35, () => page.streams[1].send(frame, READY));
   await step(40, () => page.streams[1].end());
   await step(41, () => feed(mine(NOW + 41_000)));
   await step(45, () => { page.see(false); page.see(true); });
-  await step(46, () => page.streams[2].send(frame));
+  await step(46, () => page.streams[2].send(frame, READY));
 });
 
 for (const [how, cut, back] of [
@@ -142,7 +147,7 @@ for (const [how, cut, back] of [
   await step(10, () => feed(rewritten));
   await step(20, () => cut(page));
   await step(25, () => back(page));
-  await step(30, () => page.streams[1].send(frame));
+  await step(30, () => page.streams[1].send(frame, READY));
 });
 
 for (const [what, input, shown] of [['一样多', 40, '1,340'], ['更多', 100, '1,400']]) test(`断开后目录追上了（${what}）就收下：过半点、目录还没重写也不掉；再来一份少了一格的不换；重连换回实时的`, async t => {
@@ -156,17 +161,150 @@ for (const [what, input, shown] of [['一样多', 40, '1,340'], ['更多', 100, 
   await step(31, () => feed([list.at(-1)]), shown);
   await step(32, () => directory([bucket(DAY + 1000, 5000), bucket(NOW - 1000, input - 1)], 32), shown);
   await step(33, () => { page.see(false); page.see(true); }, shown);
-  await step(34, () => page.streams[1].send(live(200)), '1,500');
+  await step(34, () => page.streams[1].send(live(200), READY), '1,500');
   has(rows()[0], '1 个在跑');
 });
 
 test('这台还没升级、没有这条流：照目录里的画，不报错', async t => {
-  const { page, rows, settle } = await open(t);
-  const before = rows();
+  const { page, rows, settle } = await open(t, entries(), { waiting: true });
+  assert.deepEqual(rows(), []);
   page.streams[0].fail(404);
   await settle();
-  assert.deepEqual(rows(), before);
+  has(rows()[0], '1,300', '刚刚更新');
+  has(rows()[1], '50', '7 分钟前更新');
   assert.equal(page.streams.length, 1, '慢慢重试，不连着问');
+});
+
+// ——— 第一眼 ———
+
+const more = (running = { opus: 2 }) => source('x', A, [...mac, bucket(NOW - 1000, 40)], running);
+
+test('打开：watch 给完、第一批没到齐之前什么都不画；到齐了，第一屏的总数、几个在跑和曲线终点就带着实时的', async t => {
+  const { page, rows, settle } = await open(t, entries(), { waiting: true });
+  page.streams[0].send(more());
+  await settle();
+  assert.equal(page.text(), '', '只到了一处');
+  page.streams[0].send(source('y', A, rig, { opus: 1 }), source('phone', B, [...phone, bucket(NOW - 1000, 5)], { opus: 1 }), READY);
+  await settle();
+  has(rows()[0], '1,340', '3 个在跑');
+  has(rows()[1], '55', '1 个在跑');
+  assert.equal(page.all(n => n.attrs?.class === 'line').length, 2);
+  page.streams[0].send(source('y', A, [...rig, bucket(NOW - 1000, 7)], { opus: 1 }));
+  await settle();
+  has(rows()[0], '1,347');
+});
+
+test('只到了一部分：满 500 毫秒画已经到的，晚到的到了再补', async t => {
+  const { page, rows, settle } = await open(t, entries(), { waiting: true, apis: ['Date', 'setTimeout'] });
+  page.streams[0].send(more());
+  await settle();
+  mock.timers.tick(499);
+  await settle();
+  assert.equal(page.text(), '');
+  mock.timers.tick(1);
+  await settle();
+  has(rows()[0], '1,340', '2 个在跑');
+  has(rows()[1], '50', '7 分钟前更新');
+  page.streams[0].send(source('phone', B, [...phone, bucket(NOW - 1000, 5)], { opus: 1 }));
+  await settle();
+  has(rows()[1], '55', '1 个在跑');
+});
+
+test('等第一批的时候流断了：当场画已经到的；之后断线重连不再等，来一份画一份', async t => {
+  const { page, rows, settle } = await open(t, entries(), { waiting: true, apis: ['Date', 'setTimeout'] });
+  page.streams[0].send(more());
+  page.streams[0].end();
+  await settle();
+  has(rows()[0], '1,340', '刚刚更新');
+  mock.timers.tick(5_000);
+  await settle();
+  page.streams[1].send(source('x', A, [...mac, bucket(NOW - 1000, 60)], { opus: 1 }));
+  await settle();
+  has(rows()[0], '1,360', '1 个在跑');
+});
+
+test('切走再回来：第一批到齐之前屏上还是离开时那一屏，到齐了一次换成最新的', async t => {
+  const { page, rows, settle, feed } = await open(t), frames = [];
+  // 浏览器在后台不给动画帧，攒到切回来才给。
+  const real = globalThis.requestAnimationFrame;
+  t.after(() => { globalThis.requestAnimationFrame = real; });
+  globalThis.requestAnimationFrame = fn => { frames.push(fn); };
+  const paint = async () => { await settle(); for (const fn of frames.splice(0)) fn(); await settle(); };
+  page.streams[0].send(more());
+  await paint();
+  const left = page.text();
+  has(rows()[0], '1,340', '2 个在跑');
+  page.see(false);
+  mock.timers.setTime(NOW + 15 * 60_000);   // 断开超过 10 分钟，这时重画就会退回目录里的
+  feed([pricesOf(X, { opus: [2000, 2000, 2000, 2000] })]);
+  page.see(true);
+  await paint();
+  assert.equal(page.text(), left, '刚切回来');
+  page.streams[1].send(source('x', A, [...mac, bucket(NOW - 1000, 90)], { opus: 1 }));
+  for (const tick of page.intervals) tick();
+  await paint();
+  assert.equal(page.text(), left, '只到了一处');
+  page.streams[1].send(source('y', A, [...rig, bucket(NOW - 1000, 10)], { opus: 3 }), READY);
+  await paint();
+  has(rows()[0], '1,400', '4 个在跑');
+});
+
+test('藏着但动画帧照给（App 把页面留在视线外，WebView 不知道）：目录变了、每分钟那一跳照来、断开满 10 分钟，屏上都不变；切回来到齐后一次换成最新的', async t => {
+  const { page, rows, settle, feed } = await open(t);
+  page.streams[0].send(more());
+  await settle();
+  const left = page.text();
+  has(rows()[0], '1,340', '2 个在跑');
+  page.see(false);
+  for (let minute = 1; minute <= 11; minute++) {
+    mock.timers.setTime(NOW + minute * 60_000);
+    feed([pricesOf(X, { opus: [1000 + minute, 1000, 1000, 1000] })]);
+    for (const tick of page.intervals) tick();
+    await settle();
+    assert.equal(page.text(), left, `藏了 ${minute} 分钟`);
+  }
+  page.see(true);
+  await settle();
+  assert.equal(page.text(), left, '刚切回来');
+  page.streams[1].send(source('x', A, [...mac, bucket(NOW - 1000, 90)], { opus: 1 }), source('y', A, rig, { opus: 3 }), READY);
+  await settle();
+  has(rows()[0], '1,390', '4 个在跑');
+});
+
+test('第一屏在看不见时加载完：不开流、不画；看得见了等第一批，第一眼就带着实时的', async t => {
+  const { page, rows, settle } = await open(t, entries(), { hidden: true });
+  assert.deepEqual([page.streams.length, page.text()], [0, '']);
+  page.see(true);
+  await settle();
+  assert.equal(page.text(), '', '第一批还没到');
+  page.streams[0].send(more(), READY);
+  await settle();
+  has(rows()[0], '1,340', '2 个在跑');
+});
+
+test('等第一批的时候又切走：计时清掉，不在后台画；再回来重新等', async t => {
+  const { page, settle } = await open(t, entries(), { waiting: true, apis: ['Date', 'setTimeout'] });
+  mock.timers.tick(400);
+  page.see(false);
+  mock.timers.tick(1000);
+  await settle();
+  assert.equal(page.text(), '');
+  page.see(true);
+  mock.timers.tick(400);
+  await settle();
+  assert.equal(page.text(), '');
+  mock.timers.tick(100);
+  await settle();
+  assert.ok(page.text().includes('1,300'));
+});
+
+test('手动切时间段不等：点了当场就画，切回包含此刻的也一样', async t => {
+  const { page, rows, pick } = await open(t);
+  pick('昨天');
+  assert.ok(!rows().join().includes('1,300'));
+  pick('近 24 小时');
+  assert.equal(page.streams.length, 2);
+  has(rows()[0], '1,300');
 });
 
 test('点开一个人：各型号写各自几个在跑；在跑、还没有用量的型号也列一栏，数字是 0，没有下一层', async t => {

@@ -1,13 +1,14 @@
 // 实时榜单的读写：有人看时把各处的实时用量接进来，合成一份份来源（lib/live-source.mjs），再发给看的人。
 // 来看的有三种（scope）：`machine` 是自己别的机器，只给这台的；`all` 是自己的页面，给自己各台加好友；`shared` 是好友，给自己各台、且在当前好友身份名下的。
 // 接进来的也有三种：本机后端的 coda/usage@1 `live`、自己别的机器的 `live?scope=machine`、好友的 `shared`。
+// 看得到的各处都给过第一份了（或者接不上），发一帧 `{ type: 'ready' }`，每个来看的人只发一次；等不等它、等多久由页面定（view/live.mjs），这里不设上限。
 // 没人看时一条也不接、不查、不计时，最后一个人走了全部关掉。连接只由 run() 这个随模块启动的循环去开：宿主按发起的一方核对权限，
 // 好友来访的处理函数里开不了本机的流，所以处理函数只登记「有人要看」、叫醒循环，再读它维护的来源。
 import { LiveUsage } from './live-usage.mjs';
 import { applyFrame, frameOf, friendSource, settle, sourceKey } from './live-source.mjs';
 import { SLOT_MS, TODAY_CURVE_KIND, buildTodayBody, modelName, needsSame, ownBuckets, readTodayRecord, recoverBuckets } from './usage.mjs';
 
-export const GAP_MS = { machine: 500, all: 1000, shared: 1000 };   // 给一个人的两次发送至少隔这么久；空闲后的第一笔立刻发
+export const GAP_MS = { machine: 500, all: 1000, shared: 1000 };   // 给一个人发过的来源再变了，离上次发送至少隔这么久；没发过的来源和 `ready` 到了就发
 export const LOCAL_GAP_MS = 200;        // 本机两次重算至少隔这么久
 export const RETRY_FIRST_MS = 5_000, RETRY_MAX_MS = 60_000;
 export const CHECK_MS = 60_000;         // 有人看时，每隔这么久重看一遍有哪些机器与好友
@@ -31,7 +32,7 @@ export class LiveHub {
   constructor(coda, kind, board) {
     Object.assign(this, { coda, kind, board });
     this.viewers = new Set();
-    this.links = new Map();      // 名字 → { name, ctrl, error }：此刻接着（或正在重试）的各条
+    this.links = new Map();      // 名字 → { name, ctrl, error, arrived }：此刻接着（或正在重试）的各条；`arrived` 是第一份到过了，或者接不上、断过
     this.sources = new Map();    // sourceKey → { link, source }
     this.local = null;           // 本机这条接着时：{ usage, same, recovery, rows }
     this.failures = new Map();   // 定时器与后台循环里的一件事 → 上次报的错
@@ -55,7 +56,7 @@ export class LiveHub {
   // ——— 来看的人 ———
 
   serve(scope, signal, open = () => true) {
-    const ended = new AbortController(), viewer = { scope, open, ended, fresh: true, wake: null };
+    const ended = new AbortController(), viewer = { scope, open, ended, planned: false, fresh: true, wake: null };
     ended.signal.addEventListener('abort', () => { this.viewers.delete(viewer); viewer.wake?.(); this.kick(); });
     signal.addEventListener('abort', () => ended.abort());
     if (signal.aborted) ended.abort();
@@ -65,22 +66,34 @@ export class LiveHub {
   // 一帧一帧交出去：被取走一帧才算下一帧，算的是此刻和上次发过的差别，所以读得慢的人只会少收几次，不会攒下一队旧数。
   async *#frames(viewer) {
     const sent = new Map(), { signal } = viewer.ended;
+    let told = false, due = 0;   // `ready` 发过没有；发过的来源最早什么时候能再发
     try {
       while (!signal.aborted && viewer.open()) {
         viewer.fresh = false;
-        let any = false;
+        const ready = !told && this.#settled(viewer), early = performance.now() < due;   // 先看齐没齐再取来源：齐了，该排在 `ready` 前面的就都在手里了
+        let any = false, held = false;
         for (const key of new Set([...sent.keys(), ...this.sources.keys()])) {
           const source = this.#shown(viewer.scope, this.sources.get(key)), frame = frameOf(sent.get(key), source);
           if (!frame) continue;
+          if (early && sent.has(key)) { held = true; continue; }
           if (source) sent.set(key, source); else sent.delete(key);
           any = true;
           yield frame;
         }
-        if (any) await sleep(GAP_MS[viewer.scope], signal);
-        else if (!viewer.fresh && !signal.aborted) await new Promise(resolve => { viewer.wake = resolve; });
+        if (any) due = performance.now() + GAP_MS[viewer.scope];
+        if (ready) { told = true; yield { type: 'ready' }; }
+        if (!viewer.fresh && !signal.aborted) await new Promise(resolve => {
+          const timer = held ? setTimeout(resolve, due - performance.now()) : null;
+          viewer.wake = () => { clearTimeout(timer); resolve(); };
+        });
       }
     } finally { viewer.ended.abort(); }
   }
+  // 各处的第一份齐了没有：只看会给这个人看的那几条。两台机器互相看着时，各自等的都只是对方本机的，不会互相等死。
+  #settled({ scope, planned }) {
+    return planned && [...this.links.values()].every(({ name, arrived }) => arrived || (scope === 'machine' ? name !== 'local' : scope === 'shared' && name.startsWith('friend\n')));
+  }
+  #arrived(link) { if (!link.arrived) { link.arrived = true; this.#wake(); } }
   #shown(scope, held) {
     if (!held || (scope === 'machine' && held.link.name !== 'local')) return undefined;
     return scope === 'shared' && !(held.source.own && held.source.author && held.source.author === this.#who?.author) ? undefined : held.source;
@@ -110,15 +123,17 @@ export class LiveHub {
     this.kick();
   }
   async #reconcile() {
-    const wanted = this.stopped ? new Map() : await this.#plan();
+    const viewers = [...this.viewers], wanted = this.stopped ? new Map() : await this.#plan();
     for (const [name, link] of this.links) if (!wanted.has(name) || !this.viewers.size) { link.ctrl.abort(); this.links.delete(name); }
     if (!this.viewers.size) return;
     for (const [name, follow] of wanted) if (!this.links.has(name)) {
-      const link = { name, ctrl: new AbortController(), error: null };
+      const link = { name, ctrl: new AbortController(), error: null, arrived: false };
       this.links.set(name, link);
       this.#keep(link, follow).catch(e => this.#failed('接不上实时用量', e));
     }
     if (this.local) this.#relabel(this.local);
+    for (const viewer of viewers) viewer.planned = true;   // 排的时候才来的人不算，等下一遍
+    this.#wake();
   }
   async #plan() {
     const wanted = new Map(), scopes = new Set([...this.viewers].map(viewer => viewer.scope));
@@ -141,6 +156,7 @@ export class LiveHub {
       }
       this.#release(link, () => true);
       if (signal.aborted) return;
+      this.#arrived(link);
       await sleep(link.delay, signal);
       link.delay = Math.min(link.delay * 2, RETRY_MAX_MS);
     }
@@ -151,7 +167,7 @@ export class LiveHub {
       if (link.ctrl.signal.aborted) return;
       link.delay = RETRY_FIRST_MS;
       link.error = null;
-      await take(frame);
+      if (frame.type === 'ready') this.#arrived(link); else await take(frame);
     }
   }
   #release(link, test) {
@@ -187,13 +203,13 @@ export class LiveHub {
       });
     } finally { clearTimeout(local.due); local.due = null; if (this.local === local) this.local = null; }
   }
-  // 同型号映射、服务的接口与补算文件：接上时读一次，之后每分钟在后台读一次；读的时候、读不成时照旧用上一份，一份也没读成过（`recovery` 还是 undefined）就先不算。
+  // 同型号映射、服务的接口与补算文件：接上时读一次（映射用目录那边最近查到的，见 main.mjs 的 liveLabels），之后每分钟在后台读一次；读的时候、读不成时照旧用上一份，一份也没读成过（`recovery` 还是 undefined）就先不算。
   #relabel(local) {
     return local.labeling ??= this.board.liveLabels([...local.usage.counted, ...local.usage.pending]).then(labels => {
       Object.assign(local, labels, { rows: new WeakMap() });
       this.failures.delete(LABELS);
       if (this.local === local) this.#computeSoon(local);
-    }).catch(e => this.#failed(LABELS, e)).finally(() => { local.labeling = null; });
+    }).catch(e => { this.#failed(LABELS, e); if (local.recovery === undefined) this.#arrived(local.link); }).finally(() => { local.labeling = null; });
   }
   // 算不出来（补算文件坏了）：这次不算，手里有的那份照旧；一次也没算成就是这台没有实时，页面用目录里的。
   #computeSoon(local) {
@@ -202,6 +218,7 @@ export class LiveHub {
       local.due = null;
       local.at = Date.now();
       try { this.#compute(local); this.failures.delete(COMPUTE); } catch (e) { this.#failed(COMPUTE, e); }
+      this.#arrived(local.link);
     }, Math.max(0, local.at + LOCAL_GAP_MS - Date.now()));
   }
   #compute(local) {
@@ -209,7 +226,7 @@ export class LiveHub {
     usage.drop(now - WINDOW_MS);
     const own = list => {
       const mine = ownBuckets(list, who.person), unseen = mine.filter(row => !rows.has(row));
-      if (!local.same.length && needsSame(unseen)) this.#relabel(local);
+      if (!local.same.length && needsSame(unseen)) board.askSame();
       board.labelled(unseen, local.same).forEach((row, i) => rows.set(unseen[i], row));
       return mine.map(row => rows.get(row));
     };
