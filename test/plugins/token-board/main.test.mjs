@@ -3256,6 +3256,32 @@ test('本机第一份实时不等同型号映射现查：查询挂着不回也�
   seen.leave();
 });
 
+test('目录那边还没查过映射、第一份实时就有要套映射的行：查询挂着也先发，按请求的型号名；查到了换成映射的名字，总数不变，只查一次', async t => {
+  freeze(t);
+  const plain = { ...bucket(startOfBucket(now)), person: AUTHOR }, row = { ...viaMagpie(startOfBucket(now), 'group/ds-flash'), person: AUTHOR, served: null, model: null };
+  const host = fake({ state: mkdir(t), usage: [plain] });
+  host.machine = 'machine-1';
+  host.live = { buckets: [plain, row], sessions: [] };
+  host.sameNames = { 'group/ds-flash': 'deepseek-v4.1-flash' };
+  activate(host.coda);
+  await host.boot();
+  await host.curve();
+  assert.equal(host.sameReads, 0, '目录里没有要套映射的行');
+  let answer;
+  const { query } = host.coda, held = new Promise(resolve => { answer = resolve; });
+  host.coda.query = async (ref, ...rest) => { if (ref.kind === SAME) await held; return query(ref, ...rest); };
+  const seen = await visit(host, 'live'), mapped = ({ sourceId, body }) => readTodayRecord({ id: sourceId, body }).slots.flatMap(slot => slot.rows.map(modelName)).sort();
+  await comes(() => seen.frames.length > 1);
+  assert.deepEqual(seen.frames.map(frame => frame.type), ['source', 'ready'], '等了映射查询');
+  assert.deepEqual(mapped(seen.frames[0]), ['group/ds-flash', 'opus']);
+  const total = shownTotal(seen);
+  answer();
+  await comes(() => seen.frames.length > 2);
+  assert.deepEqual(mapped(applyFrame(seen.frames[0], seen.frames[2])), ['deepseek-v4.1-flash', 'opus']);
+  assert.deepEqual([shownTotal(seen), host.sameReads], [total, 1]);
+  seen.leave();
+});
+
 test('老后端没有实时流：页面开着也不报错，目录里的记录照常', async t => {
   freeze(t);
   const host = fake({ state: mkdir(t), usage: [bucket(startOfBucket(now))] });

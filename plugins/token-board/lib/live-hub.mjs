@@ -226,7 +226,7 @@ export class LiveHub {
     usage.drop(now - WINDOW_MS);
     const own = list => {
       const mine = ownBuckets(list, who.person), unseen = mine.filter(row => !rows.has(row));
-      if (!local.same.length && needsSame(unseen)) this.#relabel(local);
+      if (!local.same.length && needsSame(unseen)) board.askSame();
       board.labelled(unseen, local.same).forEach((row, i) => rows.set(unseen[i], row));
       return mine.map(row => rows.get(row));
     };
