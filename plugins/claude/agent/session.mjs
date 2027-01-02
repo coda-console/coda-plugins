@@ -392,7 +392,7 @@ export class ClaudeSession {
         // In Nocturne Claude's own tools take the place of the controller's.
         this.borrowed.root = !this.lent && !!this.borrowed.server && !this.borrowed.noWorkspace;
         if (!this.lent && this.borrowed.probeRoot && !Array.isArray(offered) && !_meta?.coda?.probe) {
-          const timeout = AbortSignal.timeout(retryBudget(this.env, 10_000));
+          const timeout = AbortSignal.timeout(retryBudget(this.env, 30_000));
           const signal = this.borrowed.isolated?.signal;
           try { this.borrowed.root = await workspaceOffered(this.borrowed.server.url, signal ? AbortSignal.any([signal, timeout]) : timeout); }
           catch { throw new RequestError(-32603, UNREADY, { code: 'service_unavailable', effects: 'none' }); }
@@ -659,7 +659,7 @@ export class ClaudeSession {
   // connected anew, which cuts off the calls under way to it.
   async mcpReady(signal, { opening = false, again = false } = {}) {
     if (!this.required.length) return;
-    const deadline = AbortSignal.any([AbortSignal.timeout(retryBudget(this.env, 10_000)), ...signal ? [signal] : []]);
+    const deadline = AbortSignal.any([AbortSignal.timeout(retryBudget(this.env, 30_000)), ...signal ? [signal] : []]);
     // What the loopback of another process meets comes in as it meets it, for as long as the servers are waited for (entry.mjs);
     // that it cannot be told is no failure of the session's. What it had met first (`synced`) is waited for before a server
     // is connected again, which one the controller refused never is.
