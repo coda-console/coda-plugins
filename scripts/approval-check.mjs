@@ -16,7 +16,7 @@ const GATE = [
   /^\.github\/(workflows|actions)\//i,
   /^scripts\/(approval-check|wait-release|check-plugins|publish-npm|stage-)/i,
   // 上面这些脚本和块检查流程实际执行、引用的部分：版本与测试门禁、首发与废弃通道、发布前的归档核对与二进制锁定。
-  /^scripts\/(check-versions|ci-tests|build-views|install-plugins|npm-|observe-vm-lock\.json$|lib\/)/i,
+  /^scripts\/(check-versions|page-writes\.mjs$|ci-tests|build-views|install-plugins|npm-|observe-vm-lock\.json$|lib\/)/i,
   // 这两道流程自己的回归单测与它们用的临时仓。
   /^test\/((approval-check|wait-release)\.test|helpers\/git-repo)\.mjs$/i,
 ];

@@ -1,0 +1,85 @@
+# 插件页面上会改东西、却没走协议操作的动作。由 node scripts/page-writes.mjs 对照源码核对。
+# 走协议的操作有登记、审批和 Agent 入口，这里的只有人能点。名单只许减少：改成协议操作、删掉原来的入口以后，把那一行也删掉。
+#
+# 一行一条，用「 | 」隔开：插件 | 动作名 | 做什么。几个动作合起来才是一条的，动作名用「 + 」连着。
+#   页面消息   动作名就是消息的 type，如 grants.grant
+#   插件服务   「方法 服务名/路径」；按请求体再分派的加「#子动作」，如 POST page/act#clear。路径是正则的照写原文
+#   客户端的桥 「coda.成员」，如 coda.inviteFriend
+
+[冻结]
+friends | grants.grant | 授予远程执行
+friends | grants.restrict | 修改远程执行的范围
+friends | grants.revoke | 撤销远程执行
+friends | agents.grant | 借出 Agent
+friends | agents.edit | 修改借出 Agent 的展示名
+friends | agents.revoke | 撤销借出的 Agent
+friends | sessions.revoke | 撤销旧版单机会话授权
+friends | sessions.announce | 补发会话授权的发现通知
+friends | packets.issue | 发红包
+friends | packets.revoke | 收回红包
+friends | packets.writeOff | 人工核销待核算的轮次
+friends | packets.claim | 领红包
+friends | coda.inviteFriend | 生成入网邀请码
+friends | coda.removeFriendNode | 删除网络节点
+friend-chat | groupCreate | 新建群聊
+friend-chat | groupRename | 改群名
+friend-chat | groupInvite | 邀请好友入群
+friend-chat | groupLeave | 退出群聊
+friend-chat | groupBlock | 拉黑
+friend-chat | groupUnblock | 解除拉黑
+friend-chat | friend-request-send | 发好友申请
+friend-chat | friend-request-approve + coda.sealFriendInvite | 同意加好友：客户端封好入网凭据，模块发出
+friend-chat | friend-request-dismiss | 忽略好友申请
+# 同一个请求管着表单上的几件事，按事情分行，条数也冻住。
+model-router | POST source-admin/sources | 新建来源
+model-router | POST source-admin/sources | 保存来源
+model-router | POST source-admin/sources | 作为空间模型服务提供
+model-router | POST source-admin/sources | 启用或停用来源
+model-router | POST source-admin/sources | 清除已配置的 Key
+model-router | POST source-admin/sources/delete | 删除来源
+remote-browser | POST page/install | 安装浏览器
+remote-browser | POST page/act#clear | 退出所有网站并清除数据
+remote-browser | POST page/act#close | 关闭浏览器
+remote-browser | POST page/connect | 重新连接，把占用权接过来
+space-butler | prepareProject | 准备管家目录（模块转成经控制面提议）
+
+# 不算写的动作，第三格是理由。新动作默认算写，归到这里要写清为什么；新增的检查会单独列出来给人看，上面冻结的不能挪过来。
+# 理由以「页面没用」开头的，检查会核对页面里确实没有出现这个名字。插件写 * 的是客户端给每个页面的桥成员，客户端加了新成员要先归类。
+[不算]
+friends | sessions.list + sessions.lookup + models.targets + models.received + grants.list + grants.lookup + grants.targets + ledger.list | 只读
+friends | agents.list + agents.lookup + agents.targets + packets.list + packets.lookup + packets.sources + proxies.list + borrowed.list | 只读
+friends | packets.preview | 领之前验码，不领取
+friends | packets.estimate | 估价，不签发
+friends | borrowed.refresh | 重读借入额度
+friends | sessions.targets | 页面没用，只读
+friends | packets.unresolved | 页面没用，只读
+friends | sessions.grant | 旧版单机会话授权的入口。页面只拿这个名字记账，授权走 coda/resource-grant@1:issue
+friends | sessions.unannounce | 撤销会话授权走 coda/resource-grant@1:revoke，之后页面自动撤回发现通知，没有单独的按钮
+friends | POST graph-sync/v1 | 页面没用，原生客户端同步好友事实的入口
+friend-chat | groupSnapshot | 只读
+friend-chat | friend-request-prepare | 只读，取出申请原件交给客户端封邀请
+friend-chat | groupRoutes + readGroupAttachmentChunk | 页面没用，只读
+friend-chat | registerGroupAttachment + beginGroupAttachment + appendGroupAttachment + commitGroupAttachment + fetchGroupAttachment | 页面没用，群附件的收发入口
+model-router | POST source-admin/sources/models | 拉取型号列表，不改配置
+model-router | POST source-admin/sources/test | 测试连接，不改配置
+remote-browser | POST page/input + POST page/ack | 点按与键盘输入、画面回执：在用浏览器，不改机器上的东西
+remote-browser | POST page/act#goto + POST page/act#back + POST page/act#forward + POST page/act#reload + POST page/act#stop | 浏览
+remote-browser | POST page/act#new-tab + POST page/act#switch-tab + POST page/act#close-tab | 开关标签页
+remote-browser | POST page/act#dialog + POST page/act#select | 答网页弹窗、选下拉项
+remote-browser | POST page/act#selection + POST page/act#reveal | 只读
+remote-browser | POST page/act#viewport + POST page/act#desktop + POST page/act#quality | 这次连接的画面
+space-butler | hello + refresh | 取状态
+space-butler | selectProject | 换看哪个目录，只记在内存里
+desktop-pet | hello | 取状态
+desktop-pet | put-away | 关掉这台设备上的浮窗
+git | POST repository /^\/sources\/([a-zA-Z0-9_-]{1,100})(?:\/(delete))?$/ | 页面没用，只收本机的调用；同义操作是 git/registry@1 的 register、delete
+* | coda.context + coda.args + coda.session + coda.project + coda.workEnvironment + coda.machine + coda.machines + coda.plugin + coda.view + coda.platform + coda.lib + coda.inline + coda.float | 页面的属性
+* | coda.query + coda.get + coda.list + coda.watch + coda.refresh + coda.items + coda.friendNodes + coda.on | 只读
+* | coda.back + coda.toolbar + coda.header + coda.scroll + coda.scrollTo + coda.layout + coda.close + coda.place + coda.screens + coda.keyboard + coda.relay + coda.warm | 页面与窗口的外观、通道
+* | coda.open + coda.copy + coda.share + coda.embed + coda.menu + coda.paste + coda.scanCode + coda.choose + coda.describe + coda.deliver | 打开、剪贴板、选择，或把结果交回打开它的页面
+* | coda.getState + coda.setState | 页面自己的状态
+* | coda.completePacketClaim | 把领红包的结果告诉客户端，领取本身是 packets.claim
+
+# 脚本认不出的写法：插件 | 文件 | 原文 | 理由。一行一处，也只许减少。
+[认不出]
+remote-browser | view/src/main.mjs | fetch(...given) | 转交给 link.mjs 的 Link；地址同一个调用里写死成 coda-view://service/page，路由在 lib/remote.mjs 认
