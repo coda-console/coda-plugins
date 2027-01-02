@@ -640,7 +640,10 @@ npm ci
 node scripts/install-plugins.mjs          # 在每个带 package-lock.json 的插件目录里 npm ci（照 Coda 装版本目录的参数）
 npm test                                  # 只跑本次改动涉及的测试
 node scripts/check-plugins.mjs            # 静态校验清单与工作流
+npm run check:page-writes                 # 插件页面不走协议操作的写动作只许减少
 ```
+
+`scripts/page-writes.txt` 列着插件页面上会改东西、却没走协议操作的动作。检查从源码里读出页面消息、插件自己的 HTTP 服务和客户端桥上的动作，新动作默认算写，判红；改成协议操作、删掉原来的入口后，把那一行也删掉。确实不改东西的写进 `[不算]` 并说明理由，新增的会在输出里单独列出。已有的动作里多加按钮或字段查不出来，要靠评审。
 
 仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
@@ -650,7 +653,7 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 本地每轮最多并行跑 3 个测试文件。默认测试、手动全量复跑（`npm run test:all`）、块检查和分组、分片复跑共用当前 Git 工作树的锁。重复启动会报错退出，等前一轮结束再重试。不同工作树可以同时跑。
 
-GitHub PR CI 始终检查插件版本和所有插件的清单与工作流，结果汇总到 `check`。如果能确认整个 PR 只改了仓库根 `AGENTS.md` 或 `.coda/review.md` 的普通文本（可同时修改），就跳过测试分片。增删、改名、文件模式变化或无法确认范围时照跑全量。发布时始终跑全量。
+GitHub PR CI 始终检查插件版本、所有插件的清单与工作流，以及插件页面的写动作名单，结果汇总到 `check`。如果能确认整个 PR 只改了仓库根 `AGENTS.md` 或 `.coda/review.md` 的普通文本（可同时修改），就跳过测试分片。增删、改名、文件模式变化或无法确认范围时照跑全量。发布时始终跑全量。
 
 全量测试把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
 新增的测试文件自动进分片，没有实测数字的先按半秒估；分片之间差得多了，就照日志里的 `[文件耗时]` 行更新 `ci-durations.json`。
