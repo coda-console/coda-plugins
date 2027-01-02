@@ -4,19 +4,19 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.10.6",
+  "version": "0.11.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "uses": {
     "coda/machine@1": ["read"],
-    "model-router/policy@1": ["read", "write", "manage-sources"],
+    "model-router/policy@1": ["read", "write"],
     "model-router/source@1": ["read", "invoke"]
   },
   "contributes": {
-    "capabilities": ["save-policy", "list-sources", "save-source"],
-    "instructions": "用 workflow_run：list-sources 查持有机与来源；save-source 预填来源配置，用户在卡上核对并填 API Key（勿在对话索要）；save-policy 的 groups 是完整 JSON 文本（非增量），base 可选（null=还没有策略）。",
+    "capabilities": ["save-policy", "list-sources"],
+    "instructions": "用 workflow_run：list-sources 查持有机与来源；save-policy 的 groups 是完整 JSON 文本（非增量），base 可选（null=还没有策略）。新建、修改来源经控制面调 create-source、update，apiKey 写 {\"secret\": true}，由用户在批准的卡片上填，勿在对话索要。",
     "configuration": {
       "title": "本机网页模型",
       "properties": {
@@ -279,19 +279,54 @@
               "required": ["version"],
               "additionalProperties": false
             }
-          }
-        },
-        "streams": {
-          "source-ops": {
-            "description": "仅接受 model-router 插件自身在空间内对持有机 node 策略记录发起的内部来源管理请求（get 读非密完整配置、save 写入配置与可选 API Key），请求体上限 256 KiB，响应 Cache-Control: no-store 且绝不回显 API Key。",
-            "shape": "write",
-            "input": { "type": "object" }
+          },
+          "create-source": {
+            "description": "在这台机器上新建一条模型来源（上游连接）。已有同一个标识的会拒绝，不覆盖，要改用那条来源的 update（model-router/source@1）。需要 Key 而没有填的存成未就绪。是否作为空间模型服务提供只在管理页改。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "title": "标识", "description": "这台机器上唯一，不分大小写。建好后不能改。" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 100, "title": "名称" },
+                "protocol": { "enum": ["openai-responses", "openai-completions", "anthropic-messages", "google-gemini", "decisions", "system-one"], "title": "协议" },
+                "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2000, "title": "接口地址", "description": "http 或 https 的完整地址，不带查询串、片段和用户名密码。" },
+                "authMode": { "enum": ["default", "bearer", "header", "none"], "title": "鉴权", "description": "default 按协议的惯例，none 不带凭据，header 放进 authHeader 写的头。不写是 default。" },
+                "authHeader": { "type": "string", "minLength": 1, "maxLength": 64, "title": "鉴权头", "description": "只与 authMode 为 header 同用。" },
+                "models": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 200 }, "title": "静态型号", "description": "空数组表示由持有机去问上游。" },
+                "capabilities": { "type": "array", "maxItems": 4, "items": { "enum": ["text", "structured", "vision", "decision"] }, "title": "能力", "description": "不写取协议的默认。" },
+                "headers": { "type": "object", "maxProperties": 32, "additionalProperties": { "type": "string" }, "title": "额外请求头", "description": "不能放凭据。" },
+                "extraBody": { "type": "object", "title": "额外请求体" },
+                "enabled": { "type": "boolean", "title": "启用", "description": "不写是启用。" },
+                "apiKey": { "type": "string", "maxLength": 4096, "writeOnly": true, "title": "新来源的 API Key", "description": "写 {\"secret\": true}，由人在批准的卡片上填。不写就先存成没有 Key 的。" }
+              },
+              "required": ["id", "name", "protocol", "baseUrl"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "recordId": { "type": ["string", "null"], "description": "这条来源的 model-router/source@1 记录 ID。" },
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "protocol": { "type": "string" },
+                "baseUrlHost": { "type": "string" },
+                "authMode": { "enum": ["none", "configured"] },
+                "models": { "type": "array", "items": { "type": "string" } },
+                "capabilities": { "type": "array", "items": { "type": "string" } },
+                "enabled": { "type": "boolean" },
+                "spaceService": { "type": "boolean" },
+                "keySet": { "type": "boolean" },
+                "configRevision": { "type": "integer" },
+                "ready": { "type": "boolean" }
+              },
+              "required": ["recordId", "id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "spaceService", "keySet", "configRevision", "ready"],
+              "additionalProperties": false
+            }
           }
         },
         "capabilities": {
           "read": { "title": "查看本机的路由状态（策略版本、组名、叶子、冷却与最近的路由记录）、叶子的型号名与各机的策略记录", "read": true, "operations": ["status", "models"], "audiences": { "plugin": {} } },
           "write": { "title": "修改模型路由策略", "operations": ["save"], "audiences": { "plugin": {} } },
-          "manage-sources": { "title": "代表本机用户经 model-router 确认单读写指定持有机的模型来源（含 API Key）", "streams": ["source-ops"], "audiences": { "plugin": {} } }
+          "create-sources": { "title": "在这台机器上新建模型来源（含 API Key）", "operations": ["create-source"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -416,6 +451,47 @@
               "required": ["receipts"],
               "additionalProperties": false
             }
+          },
+          "update": {
+            "description": "改这条模型来源，没写的保持原样；只改地址、不换 API Key 时，已存的 Key 会发往新地址。是否作为空间模型服务提供只在管理页改。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 100, "title": "名称" },
+                "protocol": { "enum": ["openai-responses", "openai-completions", "anthropic-messages", "google-gemini", "decisions", "system-one"], "title": "协议" },
+                "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2000, "title": "接口地址", "description": "http 或 https 的完整地址，不带查询串、片段和用户名密码。" },
+                "authMode": { "enum": ["default", "bearer", "header", "none"], "title": "鉴权", "description": "default 按协议的惯例，none 不带凭据，header 放进 authHeader 写的头。改成别的时，原来的 authHeader 一并去掉。" },
+                "authHeader": { "type": "string", "minLength": 1, "maxLength": 64, "title": "鉴权头", "description": "只与 authMode 为 header 同用。" },
+                "models": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 200 }, "title": "静态型号", "description": "空数组表示由持有机去问上游。" },
+                "capabilities": { "type": "array", "maxItems": 4, "items": { "enum": ["text", "structured", "vision", "decision"] }, "title": "能力", "description": "换了协议也不会跟着变，要改就一起写。" },
+                "headers": { "type": "object", "maxProperties": 32, "additionalProperties": { "type": "string" }, "title": "额外请求头", "description": "不能放凭据。整份替换。" },
+                "extraBody": { "type": "object", "title": "额外请求体", "description": "整份替换。" },
+                "enabled": { "type": "boolean", "title": "启用" },
+                "apiKey": { "type": ["string", "null"], "maxLength": 4096, "writeOnly": true, "title": "API Key", "description": "写 {\"secret\": true}，由人在批准的卡片上填。不写保留现有的，写 null 清掉。" }
+              },
+              "minProperties": 1,
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "recordId": { "type": ["string", "null"], "description": "这条来源的 model-router/source@1 记录 ID。" },
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "protocol": { "type": "string" },
+                "baseUrlHost": { "type": "string" },
+                "authMode": { "enum": ["none", "configured"] },
+                "models": { "type": "array", "items": { "type": "string" } },
+                "capabilities": { "type": "array", "items": { "type": "string" } },
+                "enabled": { "type": "boolean" },
+                "spaceService": { "type": "boolean" },
+                "keySet": { "type": "boolean" },
+                "configRevision": { "type": "integer" },
+                "ready": { "type": "boolean" }
+              },
+              "required": ["recordId", "id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "spaceService", "keySet", "configRevision", "ready"],
+              "additionalProperties": false
+            }
           }
         },
         "streams": {
@@ -428,6 +504,7 @@
         },
         "capabilities": {
           "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"], "audiences": { "plugin": {} } },
+          "write": { "title": "修改这台机器上的模型来源（含 API Key）", "operations": ["update"], "audiences": { "plugin": {} } },
           "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"], "audiences": { "plugin": {} } }
         }
       }
@@ -445,7 +522,7 @@
       }
     ]
   },
-  "engines": { "node": ">=24", "coda": 108 },
+  "engines": { "node": ">=24", "coda": 120 },
   "license": "MIT",
   "repository": {
     "type": "git",

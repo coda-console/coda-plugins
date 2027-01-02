@@ -22,7 +22,7 @@ plugins/git/             Git 源与快照：本机仓库 provider、运行关联
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/gemini-bridge/   Gemini Bridge：自动准备并按需托管本机网页桥，也可连接外置网页桥，提供纯文本 OpenAI Chat 模型服务，默认关闭
 plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务提供给 Pi 等插件，安装时装好 Magpie 并让网关常驻
-plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可预填来源配置、由用户在确认卡上核对并填 API Key 后保存（list-sources、save-source），策略在各机之间无中心同步
+plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可经控制面新建、修改来源，API Key 由用户在批准的卡片上填（create-source、update），策略在各机之间无中心同步
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史
 plugins/backend-watch/   后端巡检：从另一台获授权的机器探测后端，查看会话体验与版本趋势，接收异常与恢复提醒
 plugins/observe/         观测：在本机托管 VictoriaMetrics 时序引擎（鉴权、探活、退避重启、换版本核对），按磁盘预算暂停或恢复入库；上报协议与持久账本、查询（含会话里的 Agent 工具）与看板；生产方辅助库待后续版本

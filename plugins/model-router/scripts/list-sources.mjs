@@ -1,12 +1,17 @@
 #!/usr/bin/env node
-// list-sources 的唯一一步：只读列出候选持有机与来源的非密摘要，供 Agent 在 save-source 之前核对目标与现状。
+// list-sources 的唯一一步：只读列出候选持有机与来源的非密摘要，供 Agent 在新建、修改来源之前核对目标与现状。
 import { pathToFileURL } from 'node:url';
-import { PROTOCOL_NAMES } from '../lib/source-card.mjs';
 import { failureOf, runCoda, writeOutputs } from '../lib/step.mjs';
 
+const PROTOCOL_NAMES = {
+  'openai-completions': 'OpenAI Chat', 'openai-responses': 'OpenAI Responses', 'anthropic-messages': 'Anthropic Messages',
+  'google-gemini': 'Google Gemini', decisions: 'OpenRouter Decisions', 'system-one': 'vLLM-SR System One',
+};
 const MAX_PAGES = 1000;
 const stateOf = source => !source.enabled ? '已停用' : source.ready ? '已就绪' : '未就绪';
 const sourceLabel = source => `${source.id}（${PROTOCOL_NAMES[source.protocol] ?? source.protocol}，${stateOf(source)}，v${source.configRevision}）`;
+
+const HOW = '新建来源：在那台机器的 model-router/policy@1 记录（holders 的 recordId）上调 create-source；改已有的：在来源的 model-router/source@1 记录（sources 的 recordId）上调 update。都经控制面发起，apiKey 写 {"secret": true}，由用户在批准的卡片上填。';
 
 // 回 { ok, holders, sources, message }：holders、sources 是 JSON 文本；失败时是 ok=false 与原因，不抛。
 export async function listSources(payload, run = runCoda) {
@@ -32,7 +37,7 @@ export async function listSources(payload, run = runCoda) {
       const mine = sources.filter(source => source.holder === one.machine);
       return `- ${one.name}（机器 ID ${one.machine}${one.local ? '，本机' : ''}${one.offline ? '，离线' : ''}）：${mine.length ? mine.map(sourceLabel).join('、') : '还没有来源'}`;
     });
-    const message = `${holders.length} 台持有机、${sources.length} 条来源（只含非密摘要，完整配置在 save-source 的确认卡上核对）：\n${lines.join('\n')}`;
+    const message = `${holders.length} 台持有机、${sources.length} 条来源（只含非密摘要）：\n${lines.join('\n')}\n${HOW}`;
     return { ok: true, holders: JSON.stringify(holders), sources: JSON.stringify(sources), message };
   } catch (error) {
     return fail(String(error.message).slice(0, 200));

@@ -3,7 +3,7 @@
 // 打开了 spaceService 的来源经 coda.modelServices.provide 登记成本机的空间模型服务（地址是路由器回环上的 /sources/<id>，由 serveProvided 接），登记结果写进记录的 status。
 import { createHash, randomUUID } from 'node:crypto';
 import { LIMITS as LISTING, fetchModelIds } from './models.mjs';
-import { PROTOCOLS, SOURCE, authOf, modalitiesOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
+import { PROTOCOLS, SOURCE, authOf, modalitiesOf, normalizeApiKey, normalizeSource, publicConfig, requestHeaders } from './protocols.mjs';
 import { Receipts } from './receipts.mjs';
 import { SourceStore } from './source-store.mjs';
 import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
@@ -55,7 +55,7 @@ async function withModalities(response, modalities, limit, signal) {
   return new Response(JSON.stringify({ ...body, data }), { ...init, headers });
 }
 
-// 来源的非密摘要投影：持有机记录的 spec、source-save 回执与 list 摘要共用这一处计算。
+// 来源的非密摘要投影：持有机记录的 spec 与 create-source、update 的结果共用这一处计算。
 export function projectSourceSummary(source) {
   const { id, name, protocol, baseUrl, models, capabilities, enabled, spaceService, keySet, configRevision } = source, open = authOf(source).kind === 'none';
   return { id, name, protocol, baseUrlHost: new URL(baseUrl).host, authMode: open ? 'none' : 'configured', models, capabilities, enabled, spaceService, keySet, configRevision, ready: enabled && (open || keySet) };
@@ -136,19 +136,27 @@ export class SourceService {
   entry(source) { return { recordId: this.recordIds.get(source.id) ?? null, ...source }; }
   list() { return this.store.list().map(source => this.entry(source)); }
 
-  // 配置不合规则抛 TypeError；落盘后发布记录，发布失败时配置已存下，下次启动会补发。
-  save(config, key) { return this.saveDetail(config, key).then(({ entry }) => entry); }
+  // 配置不合规则抛 TypeError。
+  save(config, key) { return this.exclusive(() => this.written(config, key)); }
 
-  // 同 save，另回 created（在串行区里、落盘前判定，并发保存不会都当成新建）。落盘之后（发布记录时）的任何失败都抛 persisted: true、effects: 'unknown' 的普通 Error：配置已经存下。
-  saveDetail(config, key) {
+  // 只改 `changes` 给出的几项，其余（含 Key）照旧；在串行区里读现值再合并，不会盖掉期间的别的改动。authMode 离开 header 时旧的 authHeader 一并去掉。没有这个 id 返回 null。
+  change(id, changes, key) {
     return this.exclusive(async () => {
-      const created = !this.store.has(config?.id);
-      const saved = this.store.save(config, key);   // 它抛的错（TypeError、409、effects）原样透传
-      this.errors.delete(saved.id);
-      await this.offer(saved.id);
-      try { await this.publish(saved.id); } catch (error) { throw Object.assign(new Error(message(error)), { persisted: true, effects: 'unknown' }); }
-      return { created, entry: this.entry(saved) };
+      const now = this.store.toPublicRecord(id);
+      if (!now) return null;
+      const config = { ...publicConfig(now), ...changes };
+      if (config.authMode !== 'header' && !Object.hasOwn(changes, 'authHeader')) delete config.authHeader;
+      return this.written(config, key);
     });
+  }
+
+  // 落盘并发布。落盘之后（发布记录时）的任何失败都抛 persisted: true、effects: 'unknown' 的普通 Error：配置已经存下，下次启动会补发。
+  async written(config, key) {
+    const saved = this.store.save(config, key);   // 它抛的错（TypeError、409、effects）原样透传
+    this.errors.delete(saved.id);
+    await this.offer(saved.id);
+    try { await this.publish(saved.id); } catch (error) { throw Object.assign(new Error(message(error)), { persisted: true, effects: 'unknown' }); }
+    return this.entry(saved);
   }
 
   // 没有这个 id 返回 null。给了 expectedRevision（用户确认删除时看到的配置版本）就在串行区里、撤记录与动 Key、配置之前核对：

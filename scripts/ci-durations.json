@@ -135,7 +135,7 @@
  "test/plugins/model-router/metadata.test.mjs": 10.8,
  "test/plugins/model-router/modalities.test.mjs": 3.4,
  "test/plugins/model-router/router.test.mjs": 1.0,
- "test/plugins/model-router/save-source.test.mjs": 1.2,
+ "test/plugins/model-router/list-sources.test.mjs": 1.2,
  "test/plugins/model-router/source-routing.test.mjs": 2.6,
  "test/plugins/model-router/view-page.test.mjs": 4.1,
  "test/plugins/model-router/webchat.test.mjs": 1.4,
