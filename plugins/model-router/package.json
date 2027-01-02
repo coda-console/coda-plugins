@@ -453,7 +453,7 @@
             }
           },
           "update": {
-            "description": "改这条模型来源，没写的保持原样，包括已存的 API Key。改了地址，已存的 Key 会发往新地址。是否作为空间模型服务提供只在管理页改。",
+            "description": "改这条模型来源，没写的保持原样；只改地址、不换 API Key 时，已存的 Key 会发往新地址。是否作为空间模型服务提供只在管理页改。",
             "input": {
               "type": "object",
               "properties": {

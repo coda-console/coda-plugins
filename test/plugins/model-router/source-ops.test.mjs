@@ -148,7 +148,9 @@ test('清单：两个操作都标了 apiKey 是密钥、要审批，宿主至少
   assert.deepEqual([policy.streams, manifest.uses[POLICY]], [undefined, ['read', 'write']]);
   // 卡片上「做什么」取说明的第一句。
   assert.match(asked.description, /^在这台机器上新建一条模型来源/);
-  assert.match(changed.description, /^改这条模型来源，没写的保持原样，包括已存的 API Key。/);
+  assert.match(changed.description.split('。')[0], /^改这条模型来源，没写的保持原样；/);
+  // 会把已存的 Key 发往别处，批准的人要在卡片上看到：留在第一句里。
+  assert.match(changed.description.split('。')[0], /已存的 Key 会发往新地址/);
 });
 
 test('create-source：存下配置与 Key、发布记录，只回非密摘要；Key 只在它自己的密文文件里', async t => {
