@@ -257,7 +257,7 @@ test('prepare proposes the directory once, and the approved directory turns it r
   await tick();
   assert.deepEqual(h.calls, [{ ref: { kind: 'coda/control@1', id: 'm1' }, operation: 'invoke', input: {
     kind: 'coda/machine@1', id: 'm1', operation: 'create-project', input: { provider: 'empty', name: '空间管家', plugins: ON },
-    reason: '准备一个可使用控制面工具的管家会话目录', mode: 'propose' } }]);
+    reason: '准备一个可使用控制面工具的管家会话目录' } }]);
   assert.deepEqual(prepared(), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   h.queue([proposal('a1')]);
   page.tell({ type: 'prepareProject', request: 7 });
@@ -337,10 +337,20 @@ test('a refused or failed proposal is reported', async t => {
       `${failure.message}: it may have reached the control plane`);
     deactivate();
   }
-  const unknown = await started({ invoke: () => ({ state: 'completed' }) }, t);
+  const unknown = await started({ invoke: () => ({ state: 'pending' }) }, t);
   unknown.page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(unknown.page.got.at(-1).status, 'unknown');
+});
+
+test('a proposal a grant covers is done at once: nothing is left to approve, and the directory it made turns it ready', async t => {
+  const { h, page, state } = await started({ invoke: () => ({ actionId: 'a1', state: 'completed', grantId: 'g1', result: { id: 'p1' } }) }, t);
+  page.tell({ type: 'prepareProject', request: 7 });
+  await tick();
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: true, status: 'exists', project: { status: 'missing' } });
+  h.put('coda/project@1', GOOD);
+  await tick();
+  assert.equal(state().project.status, 'ready');
 });
 
 test('the pending count tells 0 from unknown and is read again when the control record moves', async t => {

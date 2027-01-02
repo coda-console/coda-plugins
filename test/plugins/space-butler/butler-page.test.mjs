@@ -155,12 +155,12 @@ test('在途锁：Esc 的两条按键路径、轻点、长按换菜单、拖动�
 
 // 结果不明的面板：点之前就要读得到重试可能新提一条待签、以及要本人签署才建目录；读不到待签不能说成没有待签。
 const UNKNOWN = text => `结果不明（${text}）：可能已经提交，请先看 Coda 的信箱。「核对并重试准备」会先查待签：有可复用的就沿用那一条；`
-  + '读不到待签就不提议；目录仍缺且没有可复用的，会提交一条新的待签提议。只有你本人在信箱里批准后才会创建管家目录。';
+  + '读不到待签就不提议；目录仍缺且没有可复用的，会重新发起一次：有授权盖住就直接创建，没有就等你在信箱里批准。';
 const tellsTheRetry = note => {
   assert.match(note, /请先看 Coda 的信箱/);
   assert.match(note, /会先查待签：有可复用的就沿用那一条/);
-  assert.match(note, /目录仍缺且没有可复用的，会提交一条新的待签提议/);
-  assert.match(note, /只有你本人在信箱里批准后才会创建管家目录/);
+  assert.match(note, /目录仍缺且没有可复用的，会重新发起一次/);
+  assert.match(note, /有授权盖住就直接创建，没有就等你在信箱里批准/);
   assert.doesNotMatch(note, /没有待签/, 'a failed read is not an empty queue');
 };
 

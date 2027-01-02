@@ -196,12 +196,14 @@ export async function activate(coda) {
     let called;
     try {
       called = await coda.call(control(), 'invoke', { kind: MACHINE, id: machineId, operation: 'create-project',
-        input: { provider: 'empty', name: NAME, plugins: Object.fromEntries(NEEDED.map(id => [id, { enabled: true }])) }, reason: '准备一个可使用控制面工具的管家会话目录', mode: 'propose' });
+        input: { provider: 'empty', name: NAME, plugins: Object.fromEntries(NEEDED.map(id => [id, { enabled: true }])) }, reason: '准备一个可使用控制面工具的管家会话目录' });
     } catch (error) {
       // 明确拒绝（forbidden）或确定没调成（effects: none）可以直接重试；超时、断线等可能已经送达，是 unknown，要先看信箱核对。
       const status = error?.code === 'forbidden' ? 'rejected' : error?.effects === 'none' ? 'error' : 'unknown';
       return { ok: false, status, error: { code: error?.code ?? 'error', message: error?.message ?? String(error) } };
     }
+    // 有授权盖住的当场就做完了，目录由 watch 收到。
+    if (called?.state === 'completed' && called.actionId) return { ok: true, status: 'exists', project: snapshot().project };
     if (called?.state === 'pending' && called.actionId) { proposed = called.actionId; return { ok: true, status: 'pending', actionId: proposed }; }
     return { ok: false, status: 'unknown', error: { code: 'unknown', message: '控制面没有给出明确的结果，请看 Coda 的信箱确认' } };
   };
